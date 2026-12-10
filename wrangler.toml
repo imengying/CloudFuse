@@ -1,0 +1,85 @@
+#:schema node_modules/wrangler/config-schema.json
+#
+# CloudFuse — Cloudflare Workers 配置
+# ============================================================================
+# 部署方式：Cloudflare Dashboard 连接 GitHub，推送即自动发布。
+#   1. Workers & Pages → Create → Workers → Connect to Git
+#        Build command : bun run build
+#        Deploy command: bun run deploy      ← 自动建库 + 迁移 + 发布
+#   2. Settings → Variables and Secrets
+#        MASTER_KEY       openssl rand -hex 32
+#        ADMIN_USERNAME   管理员用户名
+#        ADMIN_PASSWORD   管理员密码
+#
+# 其余业务配置（云账号、Turnstile、Telegram、Bark、日报、时区、Cloudflare DNS）
+# 全部存 D1，在网页「设置」里改，即时生效。
+# ============================================================================
+
+name = "cloudfuse"
+
+# 由 bun run build 生成，不要手改
+main = "build/worker/shim.mjs"
+
+compatibility_date = "2026-10-01"
+
+# 强制全局 fetch 只走公网：本 Worker 要访问阿里云、AWS、Telegram、Bark 等
+# 第三方服务，走公网才是预期行为，避免误命中同账号内的私有来源。
+# worker::Delay 使用 Web 标准的数字 timer ID，禁用 Node.js Timeout 对象。
+compatibility_flags = ["global_fetch_strictly_public", "no_nodejs_global_timers"]
+
+workers_dev = true
+
+# 关闭 Preview URLs：预览域名会把未发布的版本暴露到公网，而这里存的是云凭据。
+preview_urls = false
+
+# ---------------------------------------------------------------------------
+# D1：刻意不写 database_id
+# wrangler 按 database_name 自动发现并绑定；首次部署时 scripts/deploy.ts
+# 会先 `d1 create` 再 `d1 migrations apply`。
+# ---------------------------------------------------------------------------
+[[d1_databases]]
+binding = "DB"
+database_name = "cloudfuse"
+migrations_dir = "migrations"
+
+# ---------------------------------------------------------------------------
+# 前端静态资源：产物在 web/dist。
+# `run_worker_first = ["/api/*"]` 只让 API 进 Worker，其余静态资源由边缘
+# 直接返回 —— 不消耗 Worker 请求配额，也没有冷启动等待。
+# ---------------------------------------------------------------------------
+[assets]
+directory = "./web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+# 每 5 分钟巡检：多云用量采样 → 配额熔断 → （仅阿里云）定时开关机 → 日报
+[triggers]
+crons = ["*/5 * * * *"]
+
+# 每条消息处理一个账号，避免单次调用打满共享的 D1 / 子请求额度。
+[[queues.producers]]
+binding = "TASKS"
+queue = "cloudfuse-tasks"
+
+[[queues.consumers]]
+queue = "cloudfuse-tasks"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 3
+retry_delay = 60
+max_concurrency = 2
+dead_letter_queue = "cloudfuse-tasks-dlq"
+
+# ---------------------------------------------------------------------------
+# 可观测性：保留应用错误日志，关闭逐请求调用日志以控制写入量。
+# ---------------------------------------------------------------------------
+[observability.logs]
+enabled = true
+invocation_logs = false
+head_sampling_rate = 1
+
+# ---------------------------------------------------------------------------
+# 无 [vars] 段：运行时只读取三个 Secret（MASTER_KEY / ADMIN_USERNAME /
+# ADMIN_PASSWORD），其余全部存 D1。
+# ---------------------------------------------------------------------------

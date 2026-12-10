@@ -1,0 +1,147 @@
+/**
+ * 配额与阈值编辑器
+ * ============================================================================
+ * **超限动作的候选项完全来自 `provider.allowed_over_limit_actions`**。
+ *
+ * AWS 光帆只会看到「仅通知」与「摘除 DNS 并通知」；
+ * 「停机并通知」这一项在这些厂商下根本不会被创建成 `<option>`。
+ * 后端还会再校验一次（403 capability_unsupported），
+ * 所以即使有人手工构造请求也无法越权。
+ */
+
+import { api, type AccountOverview, type ProviderMeta, type QuotaInfo, type SettingsResponse } from '@/api/client'
+import { OVER_LIMIT_ACTION_LABELS, can } from '@/lib/capabilities'
+import { el } from '@/lib/dom'
+import { reportError } from '@/lib/actions'
+import { toast } from '@/lib/store'
+import {
+  field,
+  ghostButton,
+  openModal,
+  primaryButton,
+  selectInput,
+  textInput,
+  toggle,
+} from '@/components/Modal'
+
+/** 打开配额规则编辑器。 */
+export function openQuotaEditor(
+  account: AccountOverview,
+  quota: QuotaInfo | undefined,
+  settings: SettingsResponse,
+  onSaved: () => void,
+): void {
+  const found = settings.providers.find((item) => item.id === account.provider)
+  if (!found) {
+    toast('未知的云厂商', 'danger')
+    return
+  }
+  const provider: ProviderMeta = found
+  if (!quota) {
+    toast('该账号还没有配额主体，请先刷新一次', 'warn')
+    return
+  }
+  const target = quota
+
+  const thresholdGb = textInput(String(target.threshold_bytes > 0 ? (target.threshold_bytes / 1e9).toFixed(2) : '0'), {
+    type: 'number',
+    placeholder: '0 表示不告警',
+  })
+  const quotaGb = textInput(
+    target.quota_bytes !== null ? (target.quota_bytes / 1e9).toFixed(2) : '',
+    { type: 'number', placeholder: '留空使用套餐默认值' },
+  )
+
+  // 候选项来自能力矩阵 —— 这是本文件最关键的一行
+  const actionOptions = provider.allowed_over_limit_actions.map((value) => ({
+    value,
+    label: OVER_LIMIT_ACTION_LABELS[value] ?? value,
+  }))
+  const actionSelect = selectInput(actionOptions, target.over_limit_action)
+
+  const alertToggle = toggle('达到阈值时发送通知', target.alert_enabled)
+  // DNS 联动只对支持 dns_linkage 的厂商出现
+  const dnsToggle = can(provider.capabilities, 'dns_linkage')
+    ? toggle('达到阈值时摘除 Cloudflare DNS 记录', target.dns_enabled)
+    : null
+
+  const body = el(
+    'div',
+    {},
+    el('h3', { class: 'form-title', text: target.label }),
+    el('p', { class: 'field-hint', text: `账期口径：${provider.period_label} · 当前已用 ${target.used_human}` }),
+    field('告警阈值（GB）', thresholdGb, '填 0 关闭告警与自动化动作'),
+    // 配额覆盖：仅实例级（套餐）才有意义
+    provider.capabilities.quota_scope === 'instance'
+      ? field(
+          '套餐月度额度（GB）',
+          quotaGb,
+          target.quota_bytes === null
+            ? '未能识别套餐，请手动填写；不同区域额度可能不同'
+            : '留空则使用按套餐与区域推导的值',
+        )
+      : null,
+    field('超限动作', actionSelect, capabilityHint(provider)),
+    alertToggle,
+    dnsToggle,
+  )
+
+  const footer = el(
+    'div',
+    { class: 'modal-actions' },
+    ghostButton('取消', () => modal.close()),
+    primaryButton('保存', () => void save()),
+  )
+
+  const modal = openModal('配额与阈值', body, footer)
+
+  async function save(): Promise<void> {
+    const thresholdBytes = Math.round(Number(thresholdGb.value || 0) * 1e9)
+    if (!Number.isFinite(thresholdBytes) || thresholdBytes < 0) {
+      toast('阈值不合法', 'warn')
+      return
+    }
+    const overrideRaw = quotaGb.value.trim()
+    const overrideBytes =
+      provider.capabilities.quota_scope === 'instance' && overrideRaw !== ''
+        ? Math.round(Number(overrideRaw) * 1e9)
+        : null
+    if (overrideBytes !== null && (!Number.isFinite(overrideBytes) || overrideBytes < 0)) {
+      toast('套餐额度不合法', 'warn')
+      return
+    }
+
+    try {
+      await api.saveQuotaRule(account.id, {
+        scope: target.scope,
+        subject: target.subject,
+        label: target.label,
+        quota_override_bytes: overrideBytes,
+        threshold_bytes: thresholdBytes,
+        over_limit_action: actionSelect.value,
+        alert_enabled: alertToggle.querySelector('input')?.checked ?? true,
+        dns_enabled: dnsToggle?.querySelector('input')?.checked ?? false,
+      })
+      toast('已保存', 'ok')
+      modal.close()
+      onSaved()
+    } catch (error) {
+      reportError(error, '保存失败')
+    }
+  }
+}
+
+/** 把「这个厂商为什么没有停机选项」讲清楚。 */
+function capabilityHint(provider: ProviderMeta): string {
+  const caps = provider.capabilities
+  const parts: string[] = ['仅通知：只推送，不改变任何资源']
+  if (can(caps, 'threshold_stop')) parts.push('停机并通知：自动 stop 实例')
+  if (can(caps, 'threshold_dns_withdraw')) {
+    parts.push(
+      can(caps, 'instance_power')
+        ? '摘除 DNS：把记录从 Cloudflare 移除，让流量切走'
+        : '摘除 DNS：本厂商不能停机，摘除记录是唯一的熔断手段',
+    )
+  }
+  return parts.join('；')
+}

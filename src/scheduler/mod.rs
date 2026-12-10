@@ -1,0 +1,1457 @@
+//! # 调度与自动化
+//!
+//! 三条自动化链路，**全部受能力矩阵门控**：
+//!
+//! | 链路 | 能力要求 | AWS 光帆 |
+//! |---|---|---|
+//! | 配额阈值告警 | 阈值告警（所有厂商） | ✅ |
+//! | 阈值自动停机 | `threshold_stop` | ❌ 不执行 |
+//! | 定时开关机 | `scheduled_power` | ❌ 不执行 |
+//! | 阈值摘除 DNS | `threshold_dns_withdraw` | ✅ |
+//!
+//! 不支持的链路在**进入任何网络调用之前**被跳过，计入
+//! [`CronReport::skipped_unsupported`]，不产生告警噪音。
+//!
+//! ## 为什么把「能力判断」和「执行」分开
+//!
+//! 判断写成纯函数（[`due_schedule`]、[`dns_wants_published`]），执行才碰网络。
+//! 这样「AWS 永远不会被下发启停指令」可以被单测钉死，而不依赖集成测试。
+
+pub mod cron;
+
+use crate::collector::{
+    CollectOutcome, SubjectUsage, alert_dedupe_key, collect_account, record_collect_failure,
+    should_alert_collect_failure, threshold_dedupe_key,
+};
+use crate::db::Db;
+use crate::dns::{CloudflareDns, CloudflareDnsConfig, DesiredState, DnsRecordState};
+use crate::models::{
+    AccountRow, DailyReportConfig, InstanceRow, QuotaRuleRow, UsageCurrentRow, now_ms,
+};
+use crate::notifier::{Channels, Message, NotifyOutcome};
+use crate::provider::{
+    AccountContext, Capabilities, InstanceStatus, OverLimitAction, PowerAction, ProviderClient,
+    ProviderConfig, ProviderError, ProviderId, QuotaScope,
+};
+
+/// 定时开关机的补执行窗口（分钟）。比 Cron 间隔宽，让一次失败能在后续几轮
+/// 补上；配合 `last_schedule_at` 去重，不会重复执行。
+pub const SCHEDULE_WINDOW_MINUTES: u32 = 10;
+
+/// 日报的补发窗口（分钟）。
+pub const REPORT_WINDOW_MINUTES: u32 = 10;
+
+/// 实例操作互斥锁 TTL（分钟）。
+pub const INSTANCE_LOCK_TTL_MINUTES: i64 = 30;
+
+// ===========================================================================
+// 报告
+// ===========================================================================
+
+/// 一轮巡检的汇总。
+#[derive(Debug, Clone, Default)]
+pub struct CronReport {
+    pub accounts_total: usize,
+    pub accounts_refreshed: usize,
+    pub accounts_failed: usize,
+    pub thresholds_fired: usize,
+    pub actions_taken: usize,
+    /// 因能力不支持而跳过的自动化条数。
+    pub skipped_unsupported: usize,
+    pub retry_needed: bool,
+    pub notes: Vec<String>,
+}
+
+impl CronReport {
+    pub fn summary(&self) -> String {
+        let mut parts = vec![format!(
+            "巡检 {} 个账号（成功 {}，失败 {}）",
+            self.accounts_total, self.accounts_refreshed, self.accounts_failed
+        )];
+        if self.thresholds_fired > 0 {
+            parts.push(format!("阈值触发 {} 次", self.thresholds_fired));
+        }
+        if self.actions_taken > 0 {
+            parts.push(format!("执行动作 {} 次", self.actions_taken));
+        }
+        if self.skipped_unsupported > 0 {
+            parts.push(format!("跳过不支持的能力 {} 项", self.skipped_unsupported));
+        }
+        parts.join("，")
+    }
+}
+
+// ===========================================================================
+// 通知闸门
+// ===========================================================================
+
+/// 通知闸门：把「按渠道去重」与「发送」绑在一起。
+///
+/// 渠道失败**不占用**该渠道的去重键，因此下一轮会自动补发；
+/// 已成功的渠道因键已占用而不会重复。
+#[derive(Clone, Default)]
+pub struct NotifyGate {
+    channels: Channels,
+}
+
+impl std::fmt::Debug for NotifyGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifyGate")
+            .field("telegram", &self.channels.telegram.is_some())
+            .field("bark", &self.channels.bark.is_some())
+            .finish()
+    }
+}
+
+impl NotifyGate {
+    pub fn new(channels: Channels) -> Self {
+        Self { channels }
+    }
+
+    /// 空闸门：测试与「明确不发通知」的路径使用。
+    #[allow(dead_code)]
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// 是否配置了至少一个渠道（供日报摘要与测试断言）。
+    #[allow(dead_code)]
+    pub fn has_channels(&self) -> bool {
+        !self.channels.is_empty()
+    }
+
+    /// 无去重的发送（用于测试通知、日报等一次性消息）。
+    pub async fn send(&self, message: Message) -> NotifyOutcome {
+        if self.channels.is_empty() {
+            return NotifyOutcome { results: Vec::new() };
+        }
+        crate::notifier::dispatch(&self.channels, &message).await
+    }
+
+    /// 按渠道去重后发送。每个渠道独立占用 `alert_sent:<channel>:...` 键。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_once(
+        &self,
+        db: &Db,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        period: &str,
+        message: Message,
+        now: i64,
+    ) -> NotifyOutcome {
+        if self.channels.is_empty() {
+            return NotifyOutcome { results: Vec::new() };
+        }
+
+        let mut eligible = Channels::default();
+        if self.channels.telegram.is_some()
+            && reserve_alert_key(db, "telegram", account_id, scope, subject, period, now).await
+        {
+            eligible.telegram = self.channels.telegram.clone();
+        }
+        if self.channels.bark.is_some()
+            && reserve_alert_key(db, "bark", account_id, scope, subject, period, now).await
+        {
+            eligible.bark = self.channels.bark.clone();
+        }
+
+        if eligible.is_empty() {
+            return NotifyOutcome { results: Vec::new() };
+        }
+        crate::notifier::dispatch(&eligible, &message).await
+    }
+}
+
+/// 原子占用某渠道的送达键。返回 `true` 表示本账期该渠道尚未送达。
+async fn reserve_alert_key(
+    db: &Db,
+    channel: &str,
+    account_id: i64,
+    scope: QuotaScope,
+    subject: &str,
+    period: &str,
+    now: i64,
+) -> bool {
+    let key = alert_dedupe_key(channel, account_id, scope, subject, period);
+    db.add_event(
+        Some(account_id),
+        scope.as_str(),
+        subject,
+        "alert_sent",
+        Some(&key),
+        period,
+        &format!("{channel} 已送达"),
+        now,
+    )
+    .await
+    .unwrap_or(false)
+}
+
+// ===========================================================================
+// 通知渠道装配
+// ===========================================================================
+
+/// 从 D1 配置装配通知渠道（解密 Token）。任一步失败都视为未配置该渠道。
+pub async fn channels_from_env(env: &worker::Env) -> worker::Result<Channels> {
+    let db = Db::new(env);
+    let crypto = crate::crypto::Crypto::new(
+        crate::crypto::MasterKey::from_env(env)
+            .map_err(|e| worker::Error::RustError(e.to_string()))?,
+    );
+    let mut channels = Channels::default();
+
+    if let Some(raw) = db
+        .get_setting(crate::models::setting_key::TELEGRAM)
+        .await?
+        && let Ok(config) = serde_json::from_str::<crate::models::TelegramConfig>(&raw)
+        && config.enabled
+        && let (Some(token_enc), Some(chat_id)) = (config.token_enc.as_deref(), config.chat_id)
+        && let Some(token) =
+            crypto.try_decrypt(token_enc, &crate::crypto::aad("telegram", "token"))
+    {
+        channels.telegram = Some(crate::notifier::TelegramChannel { token, chat_id });
+    }
+
+    if let Some(raw) = db
+        .get_setting(crate::models::setting_key::BARK)
+        .await?
+        && let Ok(config) = serde_json::from_str::<crate::models::BarkConfig>(&raw)
+        && config.enabled
+        && let Some(device_key_enc) = config.device_key_enc.as_deref()
+        && let Some(device_key) =
+            crypto.try_decrypt(device_key_enc, &crate::crypto::aad("bark", "device_key"))
+    {
+        channels.bark = Some(crate::notifier::BarkChannel {
+            server_url: config.server_url,
+            device_key,
+            normal_level: config.normal_level,
+            alert_level: config.alert_level,
+        });
+    }
+
+    Ok(channels)
+}
+
+// ===========================================================================
+// 账号客户端构造
+// ===========================================================================
+
+/// 已解密的账号运行上下文。
+pub struct AccountRuntime {
+    /// 供将来「按账号」的运行时状态（指标、追踪）使用；
+    /// 目前调用方都直接持有 `account`，因此仅保留不读。
+    #[allow(dead_code)]
+    pub account_id: i64,
+    pub provider: ProviderId,
+    pub capabilities: Capabilities,
+    pub ctx: AccountContext,
+    pub client: ProviderClient,
+}
+
+/// 从账号行构造运行上下文。凭据解密失败时返回 `Config` 错误。
+pub fn build_runtime(
+    crypto: &crate::crypto::Crypto,
+    account: &AccountRow,
+) -> Result<AccountRuntime, ProviderError> {
+    let provider = account
+        .provider_id()
+        .ok_or_else(|| ProviderError::Config(format!("未知的云厂商：{}", account.provider)))?;
+    let config = ProviderConfig::parse(provider, &account.provider_config)?;
+    let ctx = AccountContext {
+        id: account.id,
+        provider,
+        config,
+        cloud_account_id: account.cloud_account_id.clone(),
+    };
+    let credentials =
+        crate::provider::decrypt_credentials(crypto, provider, &account.credentials_enc)?;
+    let client = ProviderClient::new(&ctx, credentials)?;
+    Ok(AccountRuntime {
+        account_id: account.id,
+        provider,
+        capabilities: provider.capabilities(),
+        ctx,
+        client,
+    })
+}
+
+// ===========================================================================
+// 采集 + 阈值判定
+// ===========================================================================
+
+/// 采集一个账号并执行阈值判定。
+pub async fn refresh_account(
+    db: &Db,
+    crypto: &crate::crypto::Crypto,
+    account: &AccountRow,
+    gate: &NotifyGate,
+) -> CollectOutcome {
+    let started = now_ms();
+    let runtime = match build_runtime(crypto, account) {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            let message = err.short();
+            let _ = db
+                .set_account_verified(account.id, Some(&message), started)
+                .await;
+            if should_alert_collect_failure(db, account.id, started).await {
+                record_collect_failure(db, account.id, &message, started).await;
+                gate
+                    .send(
+                        Message::alert(format!("{} 凭据不可用", account.name), message)
+                            .with_group("CloudFuse"),
+                    )
+                    .await;
+            }
+            return CollectOutcome::default();
+        }
+    };
+
+    // 首次采集顺带确认云侧身份（识别「换号」而非「换密钥」）
+    if runtime.ctx.cloud_account_id.is_none()
+        && let Ok(identity) = runtime.client.probe().await
+        && !identity.is_empty()
+    {
+        let _ = db.set_cloud_account_id(account.id, &identity).await;
+    }
+
+    let outcome = collect_account(db, &runtime.ctx, &runtime.client, runtime.capabilities).await;
+
+    if outcome.success {
+        let _ = db.set_account_verified(account.id, None, now_ms()).await;
+    } else if should_alert_collect_failure(db, account.id, now_ms()).await {
+        let detail = outcome.warnings.join("；");
+        record_collect_failure(db, account.id, &detail, now_ms()).await;
+        gate
+            .send(
+                Message::alert(format!("{} 采集失败", account.name), detail)
+                    .with_group("CloudFuse"),
+            )
+            .await;
+    }
+
+    evaluate_thresholds(db, crypto, account, &runtime, &outcome, gate).await;
+    outcome
+}
+
+/// 阈值判定与动作执行。
+async fn evaluate_thresholds(
+    db: &Db,
+    crypto: &crate::crypto::Crypto,
+    account: &AccountRow,
+    runtime: &AccountRuntime,
+    outcome: &CollectOutcome,
+    gate: &NotifyGate,
+) {
+    if !outcome.success {
+        return;
+    }
+    let caps = runtime.capabilities;
+    let rules = db.list_quota_rules(account.id).await.unwrap_or_default();
+    let stored = db.list_usage(account.id).await.unwrap_or_default();
+
+    // 已不存在的主体：清掉阈值状态，避免「幽灵告警」
+    for row in &stored {
+        if row.threshold_fired_period.is_some()
+            && !outcome
+                .readings
+                .iter()
+                .any(|r| r.subject == row.subject && r.scope.as_str() == row.scope)
+            && let Some(scope) = QuotaScope::parse(&row.scope)
+        {
+            let _ = db.clear_threshold(account.id, scope, &row.subject, now_ms()).await;
+        }
+    }
+
+    for reading in &outcome.readings {
+        let Some(rule) = rules.iter().find(|rule| {
+            rule.subject == reading.subject && rule.scope == reading.scope.as_str()
+        }) else {
+            continue;
+        };
+        if !rule.alert_on() || rule.threshold_bytes <= 0 {
+            continue;
+        }
+
+        if reading.used_bytes < rule.threshold_bytes {
+            // 回落到阈值以下（例如用户调高了阈值）：清除状态，允许再次触发
+            if let Some(row) = stored
+                .iter()
+                .find(|row| row.subject == reading.subject && row.scope == reading.scope.as_str())
+                && row.threshold_fired_this_period()
+            {
+                let _ = db
+                    .clear_threshold(account.id, reading.scope, &reading.subject, now_ms())
+                    .await;
+                let _ = db
+                    .add_event(
+                        Some(account.id),
+                        reading.scope.as_str(),
+                        &reading.subject,
+                        "threshold_cleared",
+                        None,
+                        &reading.period,
+                        "用量已低于阈值，熔断状态重置",
+                        now_ms(),
+                    )
+                    .await;
+            }
+            continue;
+        }
+
+        handle_threshold_hit(db, crypto, account, &caps, runtime, rule, reading, gate).await;
+    }
+}
+
+/// 处理一次「达到阈值」。
+#[allow(clippy::too_many_arguments)]
+async fn handle_threshold_hit(
+    db: &Db,
+    crypto: &crate::crypto::Crypto,
+    account: &AccountRow,
+    caps: &Capabilities,
+    runtime: &AccountRuntime,
+    rule: &QuotaRuleRow,
+    reading: &SubjectUsage,
+    gate: &NotifyGate,
+) {
+    let now = now_ms();
+    // 原子占位：本账期该主体只「首次」判定一次
+    let key = threshold_dedupe_key(account.id, reading.scope, &reading.subject, &reading.period);
+    let first = db
+        .add_event(
+            Some(account.id),
+            reading.scope.as_str(),
+            &reading.subject,
+            "threshold_fired",
+            Some(&key),
+            &reading.period,
+            &format!(
+                "{} 已用 {}，阈值 {}",
+                reading.label,
+                crate::models::human_bytes(reading.used_bytes),
+                crate::models::human_bytes(rule.threshold_bytes)
+            ),
+            now,
+        )
+        .await
+        .unwrap_or(false);
+
+    if first {
+        let _ = db
+            .mark_threshold_fired(
+                account.id,
+                reading.scope,
+                &reading.subject,
+                &reading.period,
+                now,
+            )
+            .await;
+    } else {
+        // 本账期已判定。若动作当时失败，后续轮次可以补做一次。
+        let needs_retry = db
+            .get_usage_row(account.id, reading.scope, &reading.subject)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.threshold_fired_this_period() && row.threshold_action_done == 0);
+        if !needs_retry {
+            return;
+        }
+    }
+
+    let action_detail =
+        execute_threshold_action(db, crypto, account, caps, runtime, rule, reading, now).await;
+
+    // 应当重试的动作失败时保留 action_done = 0，下一轮再试
+    let action_failed = action_detail.as_deref().is_some_and(|detail| detail.contains("失败"));
+    if !action_failed {
+        let _ = db
+            .mark_threshold_action_done(account.id, reading.scope, &reading.subject, now)
+            .await;
+    }
+
+    if first {
+        send_threshold_alert(db, account, rule, reading, action_detail.as_deref(), gate, now).await;
+    }
+}
+
+/// 执行超限动作。**能力不匹配时降级为仅通知**，绝不硬执行。
+///
+/// 返回 `Some(说明)` 表示执行过动作（或明确跳过），`None` 表示无需动作。
+#[allow(clippy::too_many_arguments)]
+async fn execute_threshold_action(
+    db: &Db,
+    crypto: &crate::crypto::Crypto,
+    account: &AccountRow,
+    caps: &Capabilities,
+    runtime: &AccountRuntime,
+    rule: &QuotaRuleRow,
+    reading: &SubjectUsage,
+    now: i64,
+) -> Option<String> {
+    let action = rule.action();
+    let detail = match action {
+        OverLimitAction::StopAndNotify => {
+            if !caps.threshold_stop {
+                // 保存时已校验，但历史数据/手改 SQL 仍可能出现 —— 必须拦住
+                "当前云厂商不支持阈值自动停机，已降级为仅通知。".to_string()
+            } else {
+                match stop_for_rule(db, runtime, account, reading).await {
+                    Ok(message) => message,
+                    Err(err) => format!("停机失败：{err}"),
+                }
+            }
+        }
+        OverLimitAction::WithdrawDns => {
+            if !caps.threshold_dns_withdraw {
+                "当前云厂商不支持 DNS 熔断，已降级为仅通知。".to_string()
+            } else {
+                match withdraw_dns(db, crypto, account.id, reading.scope, &reading.subject).await {
+                    Ok(message) => message,
+                    Err(err) => format!("摘除 DNS 失败：{err}"),
+                }
+            }
+        }
+        OverLimitAction::NotifyOnly => return None,
+    };
+
+    if !detail.is_empty() {
+        let _ = db
+            .add_event(
+                Some(account.id),
+                reading.scope.as_str(),
+                &reading.subject,
+                "threshold_action",
+                None,
+                &reading.period,
+                &detail,
+                now,
+            )
+            .await;
+    }
+    Some(detail)
+}
+
+/// 阈值触发的停机（调用前已确认 `threshold_stop`）。
+///
+/// **账号级配额（阿里云）的 subject 是流量池名，不是实例 ID**：
+/// 这时停机对象是账号绑定的那台 ECS。实例级配额才用 subject 当实例键。
+async fn stop_for_rule(
+    db: &Db,
+    runtime: &AccountRuntime,
+    account: &AccountRow,
+    reading: &SubjectUsage,
+) -> Result<String, String> {
+    let instance_key = match reading.scope {
+        // 实例级：subject 就是实例键
+        QuotaScope::Instance => reading.subject.clone(),
+        // 账号级：取账号绑定的实例（阿里云一账号一实例）
+        QuotaScope::Account => {
+            let instances = db.list_instances(account.id).await.unwrap_or_default();
+            match instances.first() {
+                Some(instance) => instance.instance_key.clone(),
+                None => return Err("账号未绑定任何实例，无法停机".into()),
+            }
+        }
+    };
+    if instance_key.is_empty() {
+        return Err("无法确定要停机的实例".into());
+    }
+    let lock = format!("instance:{}:{instance_key}", account.id);
+    let owner = crate::crypto::random_hex(8).map_err(|e| e.to_string())?;
+    if !db
+        .acquire_lock(&lock, &owner, now_ms(), INSTANCE_LOCK_TTL_MINUTES * 60_000)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("实例正在执行其它操作，稍后重试".into());
+    }
+    let result = async {
+        runtime
+            .client
+            .set_power(&instance_key, PowerAction::Stop)
+            .await
+            .map_err(|err| err.short())?;
+        let _ = db
+            .set_instance_status(
+                account.id,
+                &instance_key,
+                crate::db::status_key(&InstanceStatus::Stopping),
+                Some(now_ms() + 180_000),
+                now_ms(),
+            )
+            .await;
+        Ok::<String, String>(format!("已下发停机指令（{instance_key}）"))
+    }
+    .await;
+    let _ = db.release_lock(&lock, &owner).await;
+    result
+}
+
+/// 阈值触发的 DNS 摘除。
+async fn withdraw_dns(
+    db: &Db,
+    crypto: &crate::crypto::Crypto,
+    account_id: i64,
+    scope: QuotaScope,
+    subject: &str,
+) -> Result<String, String> {
+    let config = load_dns_config_row(db).await.unwrap_or_default();
+    if !config.configured() {
+        return Err("未配置 Cloudflare DNS".into());
+    }
+    let token = decrypt_dns_token(crypto, &config)?;
+    let client = CloudflareDns {
+        zone_id: &config.zone_id,
+        token: &token,
+    };
+    let name = format!(
+        "{}.{}",
+        crate::dns::instance_label_to_record(subject),
+        config.name_suffix
+    );
+    let mut state = db
+        .get_dns_record(account_id, scope, subject)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| DnsRecordState::new(&config.zone_id, &name));
+
+    let removed = if let Some(record_id) = state.record_id.clone() {
+        client.delete(&record_id).await?;
+        state.record_id = None;
+        state.published_ip = None;
+        true
+    } else {
+        false
+    };
+    state.desired_state = DesiredState::Withdrawn;
+    state.pending_ip = None;
+    state.last_error = None;
+    state.updated_at = now_ms();
+    db.save_dns_record(account_id, scope, subject, &state)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(if removed {
+        format!("已摘除 DNS 记录 {name}")
+    } else {
+        "DNS 记录本就不存在".to_string()
+    })
+}
+
+/// 发送阈值告警（每渠道每账期一次；失败渠道下一轮补发）。
+async fn send_threshold_alert(
+    db: &Db,
+    account: &AccountRow,
+    rule: &QuotaRuleRow,
+    reading: &SubjectUsage,
+    action_detail: Option<&str>,
+    gate: &NotifyGate,
+    now: i64,
+) {
+    let percent = crate::provider::quota::usage_percent(reading.used_bytes, reading.quota_bytes);
+    let mut message = Message::alert(
+        format!("{} 流量超限", account.name),
+        format!(
+            "{} 本账期已用 {}，超过阈值 {}",
+            reading.label,
+            crate::models::human_bytes(reading.used_bytes),
+            crate::models::human_bytes(rule.threshold_bytes)
+        ),
+    )
+    .with_detail(format!("账期：{}", reading.period))
+    .with_group("CloudFuse");
+
+    if let Some(percent) = percent {
+        message = message.with_detail(format!("配额占用：{percent:.1}%"));
+    }
+    if let Some(detail) = action_detail.filter(|d| !d.is_empty()) {
+        message = message.with_detail(detail);
+    }
+
+    let outcome = gate
+        .send_once(
+            db,
+            account.id,
+            reading.scope,
+            &reading.subject,
+            &reading.period,
+            message,
+            now,
+        )
+        .await;
+    if !outcome.results.is_empty() && !outcome.any_success() {
+        log_warn!(
+            "{}",
+            serde_json::json!({
+                "event": "alert_failed",
+                "account_id": account.id,
+                "failures": outcome.failures(),
+            })
+        );
+    }
+}
+
+// ===========================================================================
+// DNS 配置
+// ===========================================================================
+
+/// 解密 DNS Token 的入口。
+///
+/// DNS 配置是全局的（跨账号共享），因此需要主密钥而不只是单个账号的凭据。
+/// 这里把 `Crypto` 通过 [`AccountRuntime`] 之外的方式传入会更清晰，
+/// 因此单独提供这个工具函数。
+pub fn decrypt_dns_token(
+    crypto: &crate::crypto::Crypto,
+    config: &CloudflareDnsConfig,
+) -> Result<String, String> {
+    let ciphertext = config
+        .token_enc
+        .as_deref()
+        .ok_or_else(|| "未配置 DNS Token".to_string())?;
+    crypto
+        .try_decrypt(ciphertext, &crate::crypto::aad("cloudflare_dns", "token"))
+        .ok_or_else(|| "DNS Token 解密失败（MASTER_KEY 可能已更换）".to_string())
+}
+
+// ===========================================================================
+// DNS 收敛
+// ===========================================================================
+
+/// DNS 期望状态（纯函数，可单测）。
+///
+/// * `instance_power` 为真（阿里云）：跟随实例运行状态 —— 停机的实例不该留在 DNS。
+/// * `instance_power` 为假（光帆）：跟随阈值 —— 超限即摘除，这是「熔断」。
+pub fn dns_wants_published(
+    caps: &Capabilities,
+    instance: &InstanceRow,
+    usage: Option<&UsageCurrentRow>,
+    rule: Option<&QuotaRuleRow>,
+) -> bool {
+    if !caps.dns_linkage {
+        return false;
+    }
+    let Some(rule) = rule else {
+        return false;
+    };
+    if !rule.dns_on() || instance.public_ip.is_none() {
+        return false;
+    }
+
+    if caps.instance_power {
+        instance.status_enum().is_running()
+    } else {
+        // 超限判定：本账期触发过阈值且用量仍高于阈值
+        let over_limit = usage.is_some_and(|usage| {
+            usage.threshold_fired_this_period()
+                && rule.threshold_bytes > 0
+                && usage.used_bytes >= rule.threshold_bytes
+        });
+        !over_limit
+    }
+}
+
+/// 把 Cloudflare 侧收敛到期望状态。已收敛时**不产生任何调用**。
+pub async fn reconcile_dns(
+    db: &Db,
+    account_id: i64,
+    instance: &InstanceRow,
+    want_published: bool,
+    config: &CloudflareDnsConfig,
+    token: &str,
+) -> Result<String, String> {
+    let scope = QuotaScope::Instance;
+    let subject = instance.instance_key.as_str();
+    let expected_name = format!(
+        "{}.{}",
+        crate::dns::instance_label_to_record(subject),
+        config.name_suffix
+    );
+    let now = now_ms();
+
+    let mut state = db
+        .get_dns_record(account_id, scope, subject)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| DnsRecordState::new(&config.zone_id, &expected_name));
+
+    // 域名或 Zone 改了：旧状态不再适用
+    if state.zone_id != config.zone_id || !state.name.eq_ignore_ascii_case(&expected_name) {
+        state = DnsRecordState::new(&config.zone_id, &expected_name);
+    }
+
+    let client = CloudflareDns {
+        zone_id: &config.zone_id,
+        token,
+    };
+
+    if !want_published {
+        if let Some(record_id) = state.record_id.clone() {
+            match client.delete(&record_id).await {
+                Ok(()) => {
+                    state.record_id = None;
+                    state.published_ip = None;
+                    state.desired_state = DesiredState::Withdrawn;
+                    state.last_error = None;
+                    state.updated_at = now;
+                    db.save_dns_record(account_id, scope, subject, &state)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok("DNS 已摘除".into())
+                }
+                Err(err) => {
+                    // 保留 record_id，否则下次会漏删
+                    state.last_error = Some(err.clone());
+                    state.updated_at = now;
+                    let _ = db.save_dns_record(account_id, scope, subject, &state).await;
+                    Err(err)
+                }
+            }
+        } else {
+            state.published_ip = None;
+            state.desired_state = DesiredState::Withdrawn;
+            state.last_error = None;
+            state.updated_at = now;
+            let _ = db.save_dns_record(account_id, scope, subject, &state).await;
+            Ok("DNS 已摘除".into())
+        }
+    } else {
+        let Some(ip) = instance.public_ip.clone().filter(|ip| !ip.is_empty()) else {
+            state.last_error = Some("实例没有公网 IPv4".into());
+            state.updated_at = now;
+            let _ = db.save_dns_record(account_id, scope, subject, &state).await;
+            return Ok("实例没有公网 IPv4".into());
+        };
+
+        // 已发布且 IP 一致 → 无需调用
+        if state.record_id.is_some() && state.published_ip.as_deref() == Some(ip.as_str()) {
+            state.desired_state = DesiredState::Published;
+            state.last_error = None;
+            state.updated_at = now;
+            let _ = db.save_dns_record(account_id, scope, subject, &state).await;
+            return Ok("DNS 已是最新".into());
+        }
+
+        match client.find(&state.name, &ip).await {
+            Ok(Some(record)) => {
+                let needs_update = record.needs_update;
+                state.record_id = Some(record.id.clone());
+                state.published_ip = Some(ip.clone());
+                state.pending_ip = None;
+                state.last_error = None;
+                state.desired_state = DesiredState::Published;
+                state.updated_at = now;
+                if needs_update {
+                    client.normalize(&record.id, &state.name, &ip).await?;
+                }
+                let _ = db.save_dns_record(account_id, scope, subject, &state).await;
+                Ok(format!("DNS 已发布 {ip}"))
+            }
+            Ok(None) => {
+                // 先记 pending_ip 再创建：创建结果未知时下轮可核实，不会重复创建
+                state.pending_ip = Some(ip.clone());
+                state.updated_at = now;
+                let _ = db.save_dns_record(account_id, scope, subject, &state).await;
+                match client.publish(state.record_id.as_deref(), &state.name, &ip).await {
+                    Ok(id) => {
+                        state.record_id = Some(id);
+                        state.published_ip = Some(ip.clone());
+                        state.pending_ip = None;
+                        state.desired_state = DesiredState::Published;
+                        state.last_error = None;
+                        state.updated_at = now_ms();
+                        let _ = db.save_dns_record(account_id, scope, subject, &state).await;
+                        Ok(format!("DNS 已发布 {ip}"))
+                    }
+                    Err(err) => {
+                        state.last_error = Some(err.clone());
+                        state.updated_at = now_ms();
+                        let _ = db.save_dns_record(account_id, scope, subject, &state).await;
+                        Err(err)
+                    }
+                }
+            }
+            Err(err) => {
+                state.last_error = Some(err.clone());
+                state.updated_at = now;
+                let _ = db.save_dns_record(account_id, scope, subject, &state).await;
+                Err(err)
+            }
+        }
+    }
+}
+
+// ===========================================================================
+// 定时开关机（仅 scheduled_power）
+// ===========================================================================
+
+/// 判断定时开关机是否到期（纯函数）。
+///
+/// 关机优先于开机：避免「本该停机却又被拉起」多花一份钱。
+pub fn due_schedule(instance: &InstanceRow, now: i64, tz: &str) -> Option<PowerAction> {
+    let mode = instance.schedule_mode.as_deref().unwrap_or("");
+    if mode != "advanced" {
+        return None;
+    }
+    let last = instance.last_schedule_at.unwrap_or(0);
+    let window = SCHEDULE_WINDOW_MINUTES as i64 * 60_000;
+    let status = instance.status_enum();
+
+    for (expression, action) in [
+        (instance.schedule_stop_cron.as_deref(), PowerAction::Stop),
+        (instance.schedule_start_cron.as_deref(), PowerAction::Start),
+    ] {
+        let Some(expression) = expression.filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        let Some(occurrence) = cron::last_occurrence_within(expression, tz, now, window) else {
+            continue;
+        };
+        // 该触发时刻之后已经执行过
+        if occurrence <= last {
+            continue;
+        }
+        // 已处于目标状态就不必下发
+        let already = match action {
+            PowerAction::Start => status.is_running(),
+            PowerAction::Stop => matches!(status, InstanceStatus::Stopped),
+        };
+        if already {
+            // 记录已处理，避免窗口内反复检查
+            continue;
+        }
+        return Some(action);
+    }
+    None
+}
+
+/// 执行定时开关机（调用方已确认 `caps.scheduled_power`）。
+pub async fn run_scheduled_power(
+    db: &Db,
+    runtime: &AccountRuntime,
+    account: &AccountRow,
+    instance: &InstanceRow,
+    action: PowerAction,
+    tz: &str,
+) -> Result<String, String> {
+    if !runtime.capabilities.scheduled_power {
+        // 第二道闸门：即使上游判断出错，也绝不发出启停请求
+        return Err("当前云厂商不支持定时开关机".into());
+    }
+    let lock = format!("instance:{}:{}", account.id, instance.instance_key);
+    let owner = crate::crypto::random_hex(8).map_err(|e| e.to_string())?;
+    if !db
+        .acquire_lock(&lock, &owner, now_ms(), INSTANCE_LOCK_TTL_MINUTES * 60_000)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("实例正在执行其它操作，稍后重试".into());
+    }
+
+    let outcome = async {
+        runtime
+            .client
+            .set_power(&instance.instance_key, action)
+            .await
+            .map_err(|err| err.short())?;
+        let next = match action {
+            PowerAction::Start => InstanceStatus::Starting,
+            PowerAction::Stop => InstanceStatus::Stopping,
+        };
+        let _ = db
+            .set_instance_status(
+                account.id,
+                &instance.instance_key,
+                crate::db::status_key(&next),
+                Some(now_ms() + 180_000),
+                now_ms(),
+            )
+            .await;
+        let _ = db
+            .mark_schedule_done(account.id, &instance.instance_key, now_ms())
+            .await;
+        let _ = db
+            .add_event(
+                Some(account.id),
+                QuotaScope::Instance.as_str(),
+                &instance.instance_key,
+                "scheduled_power",
+                None,
+                crate::models::local_date(now_ms(), tz).as_str(),
+                match action {
+                    PowerAction::Start => "按定时计划开机",
+                    PowerAction::Stop => "按定时计划关机",
+                },
+                now_ms(),
+            )
+            .await;
+        Ok::<String, String>(match action {
+            PowerAction::Start => "已按计划启动".into(),
+            PowerAction::Stop => "已按计划停止".into(),
+        })
+    }
+    .await;
+
+    let _ = db.release_lock(&lock, &owner).await;
+    outcome
+}
+
+// ===========================================================================
+// 一轮账号巡检
+// ===========================================================================
+
+/// 一个账号的一轮完整巡检（Cron 队列消息的处理体）。
+pub async fn run_account_cron(
+    db: &Db,
+    crypto: &crate::crypto::Crypto,
+    account: &AccountRow,
+    gate: &NotifyGate,
+    tz: &str,
+) -> CronReport {
+    let mut report = CronReport {
+        accounts_total: 1,
+        ..CronReport::default()
+    };
+    if !account.is_enabled() {
+        return report;
+    }
+
+    let runtime = match build_runtime(crypto, account) {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            report.accounts_failed = 1;
+            report.notes.push(err.short());
+            // 凭据问题无法做任何自动化，但仍要告警
+            if should_alert_collect_failure(db, account.id, now_ms()).await {
+                record_collect_failure(db, account.id, &err.short(), now_ms()).await;
+                gate.send(
+                    Message::alert(format!("{} 凭据不可用", account.name), err.short())
+                        .with_group("CloudFuse"),
+                )
+                .await;
+            }
+            return report;
+        }
+    };
+    let caps = runtime.capabilities;
+
+    let outcome = collect_account(db, &runtime.ctx, &runtime.client, caps).await;
+    if outcome.success {
+        report.accounts_refreshed = 1;
+        let _ = db.set_account_verified(account.id, None, now_ms()).await;
+    } else {
+        report.accounts_failed = 1;
+        report.retry_needed = true;
+        if should_alert_collect_failure(db, account.id, now_ms()).await {
+            record_collect_failure(db, account.id, &outcome.warnings.join("；"), now_ms()).await;
+        }
+    }
+    report.notes.extend(outcome.warnings.clone());
+
+    evaluate_thresholds(db, crypto, account, &runtime, &outcome, gate).await;
+
+    // 定时开关机：能力不支持时直接跳过，不产生任何调用
+    let instances = db.list_instances(account.id).await.unwrap_or_default();
+    if caps.scheduled_power {
+        for instance in &instances {
+            let Some(action) = due_schedule(instance, now_ms(), tz) else {
+                continue;
+            };
+            match run_scheduled_power(db, &runtime, account, instance, action, tz).await {
+                Ok(message) => {
+                    report.actions_taken += 1;
+                    report.notes.push(format!("{}：{message}", instance.instance_key));
+                }
+                Err(err) => {
+                    report.retry_needed = true;
+                    report.notes.push(format!("{}：{err}", instance.instance_key));
+                }
+            }
+        }
+    } else {
+        report.skipped_unsupported += instances
+            .iter()
+            .filter(|instance| {
+                instance.schedule_start_cron.is_some() || instance.schedule_stop_cron.is_some()
+            })
+            .count();
+    }
+
+    // DNS 收敛
+    if caps.dns_linkage {
+        let config = load_dns_config_row(db).await.unwrap_or_default();
+        if config.configured() {
+            match decrypt_dns_token(crypto, &config) {
+                Ok(token) if !token.is_empty() => {
+                    let rules = db.list_quota_rules(account.id).await.unwrap_or_default();
+                    let usage = db.list_usage(account.id).await.unwrap_or_default();
+                    for instance in &instances {
+                        let rule = rules.iter().find(|rule| {
+                            rule.scope == QuotaScope::Instance.as_str()
+                                && rule.subject == instance.instance_key
+                        });
+                        // 未开启 DNS 的主体完全不参与收敛（零调用）
+                        if rule.is_none_or(|rule| !rule.dns_on()) {
+                            continue;
+                        }
+                        let row = usage.iter().find(|row| {
+                            row.scope == QuotaScope::Instance.as_str()
+                                && row.subject == instance.instance_key
+                        });
+                        let want = dns_wants_published(&caps, instance, row, rule);
+                        match reconcile_dns(db, account.id, instance, want, &config, &token).await {
+                            Ok(message) => {
+                                if message != "DNS 已是最新" {
+                                    report
+                                        .notes
+                                        .push(format!("{}：{message}", instance.instance_key));
+                                }
+                            }
+                            Err(err) => {
+                                report.retry_needed = true;
+                                report
+                                    .notes
+                                    .push(format!("{}：DNS {err}", instance.instance_key));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    report
+}
+
+/// 读取 DNS 配置（不解密）。
+pub async fn load_dns_config_row(db: &Db) -> Result<CloudflareDnsConfig, String> {
+    db.get_setting(crate::models::setting_key::CLOUDFLARE_DNS)
+        .await
+        .map_err(|e| e.to_string())?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .ok_or_else(|| "未配置 Cloudflare DNS".to_string())
+}
+
+// ===========================================================================
+// 日报
+// ===========================================================================
+
+/// 日报是否到期。返回当天的日期串（用于去重）。
+pub fn report_due(config: &DailyReportConfig, now: i64) -> Option<String> {
+    if !config.enabled {
+        return None;
+    }
+    let tz = if config.timezone.is_empty() {
+        crate::models::DEFAULT_TIMEZONE
+    } else {
+        config.timezone.as_str()
+    };
+    let target = crate::models::parse_hhmm(&config.time)?;
+    let minutes = crate::models::local_minutes_of_day(now, tz);
+    let today = crate::models::local_date(now, tz);
+
+    let diff = (minutes + 1440 - target) % 1440;
+    if diff > REPORT_WINDOW_MINUTES {
+        return None;
+    }
+    if config.last_sent_date.as_deref() == Some(today.as_str()) {
+        return None;
+    }
+    Some(today)
+}
+
+/// 构造日报正文。
+pub async fn build_daily_report(db: &Db, now: i64, tz: &str) -> Option<Message> {
+    let accounts = db.list_accounts().await.ok()?;
+    let enabled: Vec<&AccountRow> = accounts.iter().filter(|a| a.is_enabled()).collect();
+    if enabled.is_empty() {
+        return None;
+    }
+    let usage = db.list_all_usage().await.ok()?;
+    let rules = db.list_all_quota_rules().await.ok()?;
+
+    let mut details = Vec::new();
+    let mut alerts = 0usize;
+    for account in &enabled {
+        let rows: Vec<&UsageCurrentRow> = usage
+            .iter()
+            .filter(|row| row.account_id == account.id)
+            .collect();
+        if rows.is_empty() {
+            details.push(format!("{}：暂无采样数据", account.name));
+            continue;
+        }
+        for row in rows {
+            let rule = rules
+                .iter()
+                .find(|rule| rule.account_id == account.id && rule.subject == row.subject);
+            let label = rule
+                .map(|rule| rule.label.clone())
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| row.subject.clone());
+            let percent = crate::provider::quota::usage_percent(row.used_bytes, row.quota_bytes);
+            let amount = crate::models::human_bytes(row.used_bytes);
+            let line = match percent {
+                Some(percent) => format!("{label} {amount}（{percent:.1}%）"),
+                None => format!("{label} {amount}"),
+            };
+            if rule.is_some_and(|rule| rule.threshold_reached(row.used_bytes)) {
+                alerts += 1;
+                details.push(format!("⚠️ {} · {line}", account.name));
+            } else {
+                details.push(format!("{} · {line}", account.name));
+            }
+        }
+    }
+
+    let title = if alerts > 0 {
+        format!("CloudFuse 日报（{alerts} 项超限）")
+    } else {
+        "CloudFuse 日报".to_string()
+    };
+    let body = format!(
+        "{} · {} 个账号",
+        crate::models::local_datetime(now, tz).format("%Y-%m-%d %H:%M"),
+        enabled.len()
+    );
+    Some(
+        Message::info(title, body)
+            .with_details(details)
+            .with_group("CloudFuse"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instance(status: InstanceStatus, start: Option<&str>, stop: Option<&str>) -> InstanceRow {
+        InstanceRow {
+            account_id: 1,
+            instance_key: "web-1".into(),
+            name: "web-1".into(),
+            region: "cn-hongkong".into(),
+            zone: String::new(),
+            bundle_id: None,
+            monthly_quota_bytes: None,
+            status: crate::db::status_key(&status).to_string(),
+            public_ip: Some("47.0.0.1".into()),
+            public_ipv6: None,
+            private_ip: None,
+            spot: 0,
+            keep_alive: 0,
+            stop_mode: None,
+            schedule_mode: Some("advanced".into()),
+            schedule_start_cron: start.map(str::to_string),
+            schedule_stop_cron: stop.map(str::to_string),
+            last_schedule_at: None,
+            transition_until: None,
+            raw_json: "{}".into(),
+            updated_at: 0,
+        }
+    }
+
+    fn rule(dns_on: bool, threshold: i64) -> QuotaRuleRow {
+        QuotaRuleRow {
+            account_id: 1,
+            scope: "instance".into(),
+            subject: "web-1".into(),
+            label: "web-1".into(),
+            quota_override_bytes: None,
+            threshold_bytes: threshold,
+            over_limit_action: "withdraw_dns".into(),
+            alert_enabled: 1,
+            dns_enabled: if dns_on { 1 } else { 0 },
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn usage_row(used: i64, fired: bool) -> UsageCurrentRow {
+        UsageCurrentRow {
+            account_id: 1,
+            scope: "instance".into(),
+            subject: "web-1".into(),
+            period: "2026-12".into(),
+            used_bytes: used,
+            in_bytes: 0,
+            out_bytes: used,
+            quota_bytes: Some(1_000),
+            sampled_at: Some(1),
+            sample_status: "ok".into(),
+            sample_error: None,
+            threshold_fired_period: if fired { Some("2026-12".into()) } else { None },
+            threshold_action_done: 0,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn report_summary_is_readable() {
+        let report = CronReport {
+            accounts_total: 3,
+            accounts_refreshed: 2,
+            accounts_failed: 1,
+            thresholds_fired: 1,
+            actions_taken: 1,
+            skipped_unsupported: 2,
+            retry_needed: true,
+            notes: vec![],
+        };
+        let summary = report.summary();
+        assert!(summary.contains("巡检 3 个账号"));
+        assert!(summary.contains("成功 2"));
+        assert!(summary.contains("阈值触发 1 次"));
+        assert!(summary.contains("跳过不支持的能力 2 项"));
+    }
+
+    // -----------------------------------------------------------------------
+    // 定时开关机
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn due_schedule_requires_advanced_mode() {
+        let now = 1_797_000_000_000;
+        let mut row = instance(InstanceStatus::Stopped, Some("* * * * *"), None);
+        row.schedule_mode = Some("simple".into());
+        assert!(due_schedule(&row, now, "UTC+8").is_none());
+
+        row.schedule_mode = None;
+        assert!(due_schedule(&row, now, "UTC+8").is_none());
+    }
+
+    #[test]
+    fn due_schedule_skips_when_already_in_target_state() {
+        let now = 1_797_000_000_000;
+        let running = instance(InstanceStatus::Running, Some("* * * * *"), None);
+        assert!(due_schedule(&running, now, "UTC+8").is_none());
+    }
+
+    #[test]
+    fn due_schedule_fires_for_stopped_instance() {
+        let now = 1_797_000_000_000;
+        let stopped = instance(InstanceStatus::Stopped, Some("* * * * *"), None);
+        assert_eq!(due_schedule(&stopped, now, "UTC+8"), Some(PowerAction::Start));
+    }
+
+    #[test]
+    fn due_schedule_deduplicates_by_last_run() {
+        let now = 1_797_000_000_000;
+        let mut row = instance(InstanceStatus::Stopped, Some("* * * * *"), None);
+        row.last_schedule_at = Some(now);
+        assert!(
+            due_schedule(&row, now, "UTC+8").is_none(),
+            "同一触发时刻不应重复执行"
+        );
+    }
+
+    #[test]
+    fn stop_takes_priority_over_start() {
+        let now = 1_797_000_000_000;
+        let row = instance(InstanceStatus::Running, Some("* * * * *"), Some("* * * * *"));
+        assert_eq!(due_schedule(&row, now, "UTC+8"), Some(PowerAction::Stop));
+    }
+
+    // -----------------------------------------------------------------------
+    // DNS 期望状态
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn aliyun_dns_follows_running_state() {
+        let caps = ProviderId::AliyunCdt.capabilities();
+        let running = instance(InstanceStatus::Running, None, None);
+        let stopped = instance(InstanceStatus::Stopped, None, None);
+        let rule = rule(true, 0);
+
+        assert!(dns_wants_published(&caps, &running, None, Some(&rule)));
+        assert!(!dns_wants_published(&caps, &stopped, None, Some(&rule)));
+
+        let no_ip = InstanceRow {
+            public_ip: None,
+            ..running
+        };
+        assert!(!dns_wants_published(&caps, &no_ip, None, Some(&rule)));
+    }
+
+    #[test]
+    fn lightsail_dns_follows_threshold() {
+        let caps = ProviderId::AwsLightsail.capabilities();
+        let running = instance(InstanceStatus::Running, None, None);
+        let rule = rule(true, 900);
+
+        assert!(dns_wants_published(
+            &caps,
+            &running,
+            Some(&usage_row(500, false)),
+            Some(&rule)
+        ));
+        assert!(
+            !dns_wants_published(&caps, &running, Some(&usage_row(1000, true)), Some(&rule)),
+            "超限后必须摘除 DNS —— 光帆唯一的熔断手段"
+        );
+    }
+
+    #[test]
+    fn dns_requires_rule_switch() {
+        let caps = ProviderId::AwsLightsail.capabilities();
+        let running = instance(InstanceStatus::Running, None, None);
+        assert!(!dns_wants_published(
+            &caps,
+            &running,
+            Some(&usage_row(0, false)),
+            Some(&rule(false, 900))
+        ));
+        assert!(!dns_wants_published(&caps, &running, None, None));
+    }
+
+    // -----------------------------------------------------------------------
+    // 日报
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn daily_report_due_window() {
+        // 2026-12-10T01:00:00Z == 北京时间 09:00
+        let now = 1_796_864_400_000;
+        let config = DailyReportConfig {
+            enabled: true,
+            time: "09:00".into(),
+            timezone: "UTC+8".into(),
+            last_sent_date: None,
+        };
+        assert_eq!(report_due(&config, now), Some("2026-12-10".to_string()));
+
+        let sent = DailyReportConfig {
+            last_sent_date: Some("2026-12-10".into()),
+            ..config.clone()
+        };
+        assert!(report_due(&sent, now).is_none());
+
+        let disabled = DailyReportConfig {
+            enabled: false,
+            ..config
+        };
+        assert!(report_due(&disabled, now).is_none());
+    }
+
+    #[test]
+    fn daily_report_outside_window_is_not_due() {
+        // 北京时间 12:00，配置的 09:00 已过窗口
+        let now = 1_796_875_200_000;
+        let config = DailyReportConfig {
+            enabled: true,
+            time: "09:00".into(),
+            timezone: "UTC+8".into(),
+            last_sent_date: None,
+        };
+        assert!(report_due(&config, now).is_none());
+    }
+
+    #[test]
+    fn notify_gate_disabled_is_inert() {
+        let gate = NotifyGate::disabled();
+        assert!(!gate.has_channels());
+    }
+}

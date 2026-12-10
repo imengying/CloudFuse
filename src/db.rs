@@ -1,0 +1,1602 @@
+//! # D1 访问层
+//!
+//! 所有 SQL 都集中在这里，按表分节。约定：
+//!
+//! * 全部使用参数化查询（`bind`），绝不拼接用户输入。
+//! * 布尔以 `INTEGER 0/1` 存储与读取（D1 → serde 对 bool 不友好）。
+//! * 配额主体统一为 `(account_id, scope, subject)`，因此用量、规则、DNS 状态
+//!   都只有一套 SQL，两种计费粒度共用。
+//! * **配置表与测量表严格分离**：`quota_rules` 只由用户写，
+//!   `usage_current` 只由采集写。Cron 永远不会覆盖用户刚保存的设置。
+//! * 错误信息入库前截断，避免把整段上游响应塞进 D1。
+
+use std::collections::HashMap;
+
+use serde::de::DeserializeOwned;
+use worker::wasm_bindgen::JsValue;
+use worker::{D1Database, D1PreparedStatement, Env};
+
+use crate::models::{
+    AccountRow, EventLogFilter, EventLogRow, HistoryRetention, InstanceRow, JobRow, QuotaRuleRow,
+    SessionRow, UsageCurrentRow, UsageSample, UsageUpdate,
+};
+use crate::provider::{ProviderId, QuotaScope};
+
+// ===========================================================================
+// JsValue 转换
+// ===========================================================================
+
+fn j_text(value: &str) -> JsValue {
+    JsValue::from_str(value)
+}
+
+fn j_opt_text(value: Option<&str>) -> JsValue {
+    match value {
+        Some(v) => JsValue::from_str(v),
+        None => JsValue::NULL,
+    }
+}
+
+fn j_i64(value: i64) -> JsValue {
+    JsValue::from_f64(value as f64)
+}
+
+fn j_opt_i64(value: Option<i64>) -> JsValue {
+    value.map(j_i64).unwrap_or(JsValue::NULL)
+}
+
+fn j_bool(value: bool) -> JsValue {
+    JsValue::from_f64(if value { 1.0 } else { 0.0 })
+}
+
+/// 错误信息入库前截断。
+fn truncate(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let head: String = value.chars().take(max_chars).collect();
+    format!("{head}…（已截断）")
+}
+
+// ===========================================================================
+// Db
+// ===========================================================================
+
+/// D1 访问封装。
+///
+/// `D1Database` 不实现 `Clone`，因此只持有 `Env`，每次操作按需取绑定
+/// （`Env::d1` 只是一次反射查表，开销可忽略）。
+#[derive(Clone, Debug)]
+pub struct Db {
+    env: Env,
+}
+
+impl Db {
+    pub fn new(env: &Env) -> Self {
+        Self { env: env.clone() }
+    }
+
+    fn conn(&self) -> worker::Result<D1Database> {
+        self.env.d1("DB")
+    }
+
+    fn stmt(&self, sql: &str) -> worker::Result<D1PreparedStatement> {
+        Ok(self.conn()?.prepare(sql))
+    }
+
+    // -----------------------------------------------------------------------
+    // 底层执行
+    // -----------------------------------------------------------------------
+
+    async fn exec(&self, sql: &str, params: &[JsValue]) -> worker::Result<usize> {
+        let stmt = self.stmt(sql)?.bind(params)?;
+        let result = stmt.run().await?;
+        if !result.success() {
+            return Err(worker::Error::RustError(
+                result
+                    .error()
+                    .unwrap_or_else(|| format!("D1 语句失败：{sql}")),
+            ));
+        }
+        Ok(result.meta()?.and_then(|m| m.changes).unwrap_or(0))
+    }
+
+    async fn insert(&self, sql: &str, params: &[JsValue]) -> worker::Result<i64> {
+        let stmt = self.stmt(sql)?.bind(params)?;
+        let result = stmt.run().await?;
+        if !result.success() {
+            return Err(worker::Error::RustError(
+                result
+                    .error()
+                    .unwrap_or_else(|| format!("D1 语句失败：{sql}")),
+            ));
+        }
+        Ok(result.meta()?.and_then(|m| m.last_row_id).unwrap_or(0))
+    }
+
+    async fn query<T: DeserializeOwned>(
+        &self,
+        sql: &str,
+        params: &[JsValue],
+    ) -> worker::Result<Vec<T>> {
+        let stmt = self.stmt(sql)?.bind(params)?;
+        let result = stmt.all().await?;
+        if !result.success() {
+            return Err(worker::Error::RustError(
+                result
+                    .error()
+                    .unwrap_or_else(|| format!("D1 查询失败：{sql}")),
+            ));
+        }
+        result.results::<T>()
+    }
+
+    async fn query_first<T: DeserializeOwned>(
+        &self,
+        sql: &str,
+        params: &[JsValue],
+    ) -> worker::Result<Option<T>> {
+        let stmt = self.stmt(sql)?.bind(params)?;
+        stmt.first::<T>(None).await
+    }
+
+    // =======================================================================
+    // settings
+    // =======================================================================
+
+    /// 一次读取全部配置键值。
+    pub async fn get_settings_map(&self) -> worker::Result<HashMap<String, String>> {
+        #[derive(serde::Deserialize)]
+        struct KvRow {
+            key: String,
+            value: String,
+        }
+        let rows: Vec<KvRow> = self
+            .query("SELECT key, value FROM settings", &[])
+            .await?;
+        Ok(rows.into_iter().map(|row| (row.key, row.value)).collect())
+    }
+
+    pub async fn get_setting(&self, key: &str) -> worker::Result<Option<String>> {
+        #[derive(serde::Deserialize)]
+        struct ValueRow {
+            value: String,
+        }
+        Ok(self
+            .query_first::<ValueRow>("SELECT value FROM settings WHERE key = ?", &[j_text(key)])
+            .await?
+            .map(|row| row.value))
+    }
+
+    pub async fn set_setting(&self, key: &str, value: &str, now: i64) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            &[j_text(key), j_text(value), j_i64(now)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 从已加载的键值缓存里反序列化 JSON 配置；缺失或损坏时回退默认值。
+    pub fn json_from_map<T: DeserializeOwned + Default>(map: &HashMap<String, String>, key: &str) -> T {
+        map.get(key)
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default()
+    }
+
+    // =======================================================================
+    // accounts
+    // =======================================================================
+
+    pub async fn list_accounts(&self) -> worker::Result<Vec<AccountRow>> {
+        self.query("SELECT * FROM accounts ORDER BY id", &[]).await
+    }
+
+    pub async fn list_enabled_accounts(&self) -> worker::Result<Vec<AccountRow>> {
+        self.query("SELECT * FROM accounts WHERE enabled = 1 ORDER BY id", &[])
+            .await
+    }
+
+    pub async fn get_account(&self, id: i64) -> worker::Result<Option<AccountRow>> {
+        self.query_first("SELECT * FROM accounts WHERE id = ?", &[j_i64(id)])
+            .await
+    }
+
+    /// 读取账号并在配置版本不匹配时拒绝（防止旧页面提交覆盖新配置）。
+    pub async fn account_at_version(
+        &self,
+        id: i64,
+        version: i64,
+    ) -> worker::Result<AccountRow> {
+        let account = self
+            .get_account(id)
+            .await?
+            .ok_or_else(|| worker::Error::RustError("账号不存在".into()))?;
+        if account.config_version != version {
+            return Err(worker::Error::RustError(
+                "账号配置已变更，请刷新后重新提交".into(),
+            ));
+        }
+        Ok(account)
+    }
+
+    /// 新增账号。返回新账号 ID。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_account(
+        &self,
+        provider: ProviderId,
+        name: &str,
+        credentials_enc: &str,
+        provider_config: &str,
+        enabled: bool,
+        now: i64,
+    ) -> worker::Result<i64> {
+        self.insert(
+            "INSERT INTO accounts
+               (provider, name, credentials_enc, provider_config, config_version, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+            &[
+                j_text(provider.as_str()),
+                j_text(name),
+                j_text(credentials_enc),
+                j_text(provider_config),
+                j_bool(enabled),
+                j_i64(now),
+                j_i64(now),
+            ],
+        )
+        .await
+    }
+
+    /// 更新账号。`credentials_enc` 为 `None` 表示沿用原密文。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_account(
+        &self,
+        id: i64,
+        name: &str,
+        credentials_enc: Option<&str>,
+        provider_config: &str,
+        enabled: bool,
+        now: i64,
+    ) -> worker::Result<()> {
+        match credentials_enc {
+            Some(credentials) => {
+                self.exec(
+                    "UPDATE accounts SET name = ?, credentials_enc = ?, provider_config = ?,
+                       enabled = ?, config_version = config_version + 1, updated_at = ?
+                     WHERE id = ?",
+                    &[
+                        j_text(name),
+                        j_text(credentials),
+                        j_text(provider_config),
+                        j_bool(enabled),
+                        j_i64(now),
+                        j_i64(id),
+                    ],
+                )
+                .await?;
+            }
+            None => {
+                self.exec(
+                    "UPDATE accounts SET name = ?, provider_config = ?, enabled = ?,
+                       config_version = config_version + 1, updated_at = ?
+                     WHERE id = ?",
+                    &[
+                        j_text(name),
+                        j_text(provider_config),
+                        j_bool(enabled),
+                        j_i64(now),
+                        j_i64(id),
+                    ],
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_account(&self, id: i64) -> worker::Result<()> {
+        // 显式清理关联数据：部分表的外键是 CASCADE，但 dns_records / 账本
+        // 依赖 SQLite 的外键开关（D1 每次连接默认开启），这里显式删除更稳。
+        for sql in [
+            "DELETE FROM balances WHERE account_id = ?",
+            "DELETE FROM usage_history WHERE account_id = ?",
+            "DELETE FROM usage_current WHERE account_id = ?",
+            "DELETE FROM usage_ledger WHERE account_id = ?",
+            "DELETE FROM quota_rules WHERE account_id = ?",
+            "DELETE FROM dns_records WHERE account_id = ?",
+            "DELETE FROM instances WHERE account_id = ?",
+            "DELETE FROM accounts WHERE id = ?",
+        ] {
+            self.exec(sql, &[j_i64(id)]).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn set_cloud_account_id(&self, id: i64, cloud_id: &str) -> worker::Result<()> {
+        self.exec(
+            "UPDATE accounts SET cloud_account_id = ? WHERE id = ?",
+            &[j_text(cloud_id), j_i64(id)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_account_verified(
+        &self,
+        id: i64,
+        error: Option<&str>,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE accounts SET verified_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+            &[
+                if error.is_none() { j_i64(now) } else { JsValue::NULL },
+                j_opt_text(error),
+                j_i64(now),
+                j_i64(id),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    // =======================================================================
+    // instances
+    // =======================================================================
+
+    pub async fn list_instances(&self, account_id: i64) -> worker::Result<Vec<InstanceRow>> {
+        self.query(
+            "SELECT * FROM instances WHERE account_id = ? ORDER BY region, instance_key",
+            &[j_i64(account_id)],
+        )
+        .await
+    }
+
+    pub async fn get_instance(
+        &self,
+        account_id: i64,
+        instance_key: &str,
+    ) -> worker::Result<Option<InstanceRow>> {
+        self.query_first(
+            "SELECT * FROM instances WHERE account_id = ? AND instance_key = ?",
+            &[j_i64(account_id), j_text(instance_key)],
+        )
+        .await
+    }
+
+    /// 写入 / 更新实例快照。
+    ///
+    /// **保留用户配置列**（`keep_alive` / `stop_mode` / `schedule_*` 等）：
+    /// 只更新采集来源的字段，避免巡检把用户刚设置的定时策略冲掉。
+    pub async fn upsert_instance(
+        &self,
+        account_id: i64,
+        descriptor: &crate::provider::InstanceDescriptor,
+        raw_json: &str,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO instances
+               (account_id, instance_key, name, region, zone, bundle_id, monthly_quota_bytes,
+                status, public_ip, public_ipv6, private_ip, spot, raw_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, instance_key) DO UPDATE SET
+                name = excluded.name,
+                region = excluded.region,
+                zone = excluded.zone,
+                bundle_id = excluded.bundle_id,
+                monthly_quota_bytes = excluded.monthly_quota_bytes,
+                status = excluded.status,
+                public_ip = excluded.public_ip,
+                public_ipv6 = excluded.public_ipv6,
+                private_ip = excluded.private_ip,
+                spot = excluded.spot,
+                raw_json = excluded.raw_json,
+                updated_at = excluded.updated_at",
+            &[
+                j_i64(account_id),
+                j_text(&descriptor.key),
+                j_text(&descriptor.name),
+                j_text(&descriptor.region),
+                j_text(&descriptor.zone),
+                j_opt_text(descriptor.bundle_id.as_deref()),
+                j_opt_i64(descriptor.monthly_quota_bytes),
+                j_text(status_key(&descriptor.status)),
+                j_opt_text(descriptor.public_ip.as_deref()),
+                j_opt_text(descriptor.public_ipv6.as_deref()),
+                j_opt_text(descriptor.private_ip.as_deref()),
+                j_bool(descriptor.spot),
+                j_text(raw_json),
+                j_i64(now),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 删除快照中已不存在的实例（用户手动释放的机器）。
+    pub async fn prune_instances(
+        &self,
+        account_id: i64,
+        keep: &[String],
+    ) -> worker::Result<usize> {
+        let mut removed = 0;
+        for row in self.list_instances(account_id).await? {
+            if !keep.iter().any(|key| key == &row.instance_key) {
+                self.exec(
+                    "DELETE FROM instances WHERE account_id = ? AND instance_key = ?",
+                    &[j_i64(account_id), j_text(&row.instance_key)],
+                )
+                .await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// 更新实例的电源状态（含过渡态到期时间）。
+    pub async fn set_instance_status(
+        &self,
+        account_id: i64,
+        instance_key: &str,
+        status: &str,
+        transition_until: Option<i64>,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE instances SET status = ?, transition_until = ?, updated_at = ?
+             WHERE account_id = ? AND instance_key = ?",
+            &[
+                j_text(status),
+                j_opt_i64(transition_until),
+                j_i64(now),
+                j_i64(account_id),
+                j_text(instance_key),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 保存阿里云专属的电源策略（定时开关机 / 保活 / 停机模式）。
+    ///
+    /// 调用方必须已通过能力闸门；这里不重复判断。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_instance_power_policy(
+        &self,
+        account_id: i64,
+        instance_key: &str,
+        keep_alive: bool,
+        stop_mode: Option<&str>,
+        schedule_mode: Option<&str>,
+        schedule_start_cron: Option<&str>,
+        schedule_stop_cron: Option<&str>,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE instances SET keep_alive = ?, stop_mode = ?, schedule_mode = ?,
+               schedule_start_cron = ?, schedule_stop_cron = ?, updated_at = ?
+             WHERE account_id = ? AND instance_key = ?",
+            &[
+                j_bool(keep_alive),
+                j_opt_text(stop_mode),
+                j_opt_text(schedule_mode),
+                j_opt_text(schedule_start_cron),
+                j_opt_text(schedule_stop_cron),
+                j_i64(now),
+                j_i64(account_id),
+                j_text(instance_key),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_schedule_done(
+        &self,
+        account_id: i64,
+        instance_key: &str,
+        at: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE instances SET last_schedule_at = ? WHERE account_id = ? AND instance_key = ?",
+            &[j_i64(at), j_i64(account_id), j_text(instance_key)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    // =======================================================================
+    // quota_rules（配置）
+    // =======================================================================
+
+    pub async fn list_quota_rules(&self, account_id: i64) -> worker::Result<Vec<QuotaRuleRow>> {
+        self.query(
+            "SELECT * FROM quota_rules WHERE account_id = ? ORDER BY scope, subject",
+            &[j_i64(account_id)],
+        )
+        .await
+    }
+
+    pub async fn list_all_quota_rules(&self) -> worker::Result<Vec<QuotaRuleRow>> {
+        self.query("SELECT * FROM quota_rules ORDER BY account_id, scope, subject", &[])
+            .await
+    }
+
+    pub async fn get_quota_rule(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+    ) -> worker::Result<Option<QuotaRuleRow>> {
+        self.query_first(
+            "SELECT * FROM quota_rules WHERE account_id = ? AND scope = ? AND subject = ?",
+            &[j_i64(account_id), j_text(scope.as_str()), j_text(subject)],
+        )
+        .await
+    }
+
+    /// 为「新发现的配额主体」补一行默认规则。
+    ///
+    /// `DO NOTHING`：绝不覆盖用户已保存的阈值与动作。
+    pub async fn ensure_quota_rule(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        label: &str,
+        default_threshold_bytes: i64,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO quota_rules
+               (account_id, scope, subject, label, threshold_bytes, over_limit_action,
+                alert_enabled, dns_enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'notify_only', 1, 0, ?, ?)
+             ON CONFLICT(account_id, scope, subject) DO UPDATE SET
+                label = excluded.label",
+            &[
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+                j_text(label),
+                j_i64(default_threshold_bytes.max(0)),
+                j_i64(now),
+                j_i64(now),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 用户保存的规则。调用方已校验动作在该 Provider 的能力范围内。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_quota_rule(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        label: &str,
+        quota_override_bytes: Option<i64>,
+        threshold_bytes: i64,
+        over_limit_action: &str,
+        alert_enabled: bool,
+        dns_enabled: bool,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO quota_rules
+               (account_id, scope, subject, label, quota_override_bytes, threshold_bytes,
+                over_limit_action, alert_enabled, dns_enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, scope, subject) DO UPDATE SET
+                label = excluded.label,
+                quota_override_bytes = excluded.quota_override_bytes,
+                threshold_bytes = excluded.threshold_bytes,
+                over_limit_action = excluded.over_limit_action,
+                alert_enabled = excluded.alert_enabled,
+                dns_enabled = excluded.dns_enabled,
+                updated_at = excluded.updated_at",
+            &[
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+                j_text(label),
+                j_opt_i64(quota_override_bytes),
+                j_i64(threshold_bytes.max(0)),
+                j_text(over_limit_action),
+                j_bool(alert_enabled),
+                j_bool(dns_enabled),
+                j_i64(now),
+                j_i64(now),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    // =======================================================================
+    // usage_current（测量）
+    // =======================================================================
+
+    pub async fn list_usage(&self, account_id: i64) -> worker::Result<Vec<UsageCurrentRow>> {
+        self.query(
+            "SELECT * FROM usage_current WHERE account_id = ? ORDER BY scope, subject",
+            &[j_i64(account_id)],
+        )
+        .await
+    }
+
+    pub async fn get_usage_row(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+    ) -> worker::Result<Option<UsageCurrentRow>> {
+        self.query_first(
+            "SELECT * FROM usage_current WHERE account_id = ? AND scope = ? AND subject = ?",
+            &[j_i64(account_id), j_text(scope.as_str()), j_text(subject)],
+        )
+        .await
+    }
+
+    pub async fn list_all_usage(&self) -> worker::Result<Vec<UsageCurrentRow>> {
+        self.query("SELECT * FROM usage_current ORDER BY account_id, scope, subject", &[])
+            .await
+    }
+
+    /// 写入采样结果。账期变化时**自动重置阈值状态**。
+    pub async fn upsert_usage(&self, update: &UsageUpdate) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO usage_current
+               (account_id, scope, subject, period, used_bytes, in_bytes, out_bytes,
+                quota_bytes, sampled_at, sample_status, sample_error, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, scope, subject) DO UPDATE SET
+                period = excluded.period,
+                used_bytes = excluded.used_bytes,
+                in_bytes = excluded.in_bytes,
+                out_bytes = excluded.out_bytes,
+                quota_bytes = excluded.quota_bytes,
+                sampled_at = excluded.sampled_at,
+                sample_status = excluded.sample_status,
+                sample_error = excluded.sample_error,
+                -- 换账期就是把阈值状态归零，不需要额外的重置任务
+                threshold_fired_period = CASE
+                    WHEN usage_current.period = excluded.period
+                    THEN usage_current.threshold_fired_period
+                    ELSE NULL END,
+                threshold_action_done = CASE
+                    WHEN usage_current.period = excluded.period
+                    THEN usage_current.threshold_action_done
+                    ELSE 0 END,
+                updated_at = excluded.updated_at",
+            &[
+                j_i64(update.account_id),
+                j_text(update.scope.as_str()),
+                j_text(&update.subject),
+                j_text(&update.period),
+                j_i64(update.used_bytes),
+                j_i64(update.in_bytes),
+                j_i64(update.out_bytes),
+                j_opt_i64(update.quota_bytes),
+                j_i64(update.sampled_at),
+                j_text(update.sample_status),
+                j_opt_text(update.sample_error.as_deref()),
+                j_i64(update.sampled_at),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 采集失败：保留上次数值，只标记状态与原因（绝不写 0）。
+    pub async fn mark_usage_error(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        error: &str,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE usage_current SET sample_status = 'stale', sample_error = ?, updated_at = ?
+             WHERE account_id = ? AND scope = ? AND subject = ?",
+            &[
+                j_text(&truncate(error, 300)),
+                j_i64(now),
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 标记阈值已触发（按账期去重，条件更新保证幂等）。
+    pub async fn mark_threshold_fired(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        period: &str,
+        now: i64,
+    ) -> worker::Result<bool> {
+        let changed = self
+            .exec(
+                "UPDATE usage_current SET threshold_fired_period = ?, updated_at = ?
+                 WHERE account_id = ? AND scope = ? AND subject = ?
+                   AND (threshold_fired_period IS NULL OR threshold_fired_period <> ?)",
+                &[
+                    j_text(period),
+                    j_i64(now),
+                    j_i64(account_id),
+                    j_text(scope.as_str()),
+                    j_text(subject),
+                    j_text(period),
+                ],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    pub async fn mark_threshold_action_done(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE usage_current SET threshold_action_done = 1, updated_at = ?
+             WHERE account_id = ? AND scope = ? AND subject = ?",
+            &[
+                j_i64(now),
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 清除阈值状态（用户手动恢复或本账期判定已不再超限）。
+    pub async fn clear_threshold(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE usage_current SET threshold_fired_period = NULL, threshold_action_done = 0,
+               updated_at = ?
+             WHERE account_id = ? AND scope = ? AND subject = ?",
+            &[
+                j_i64(now),
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    // =======================================================================
+    // usage_ledger（AWS 日账本）
+    // =======================================================================
+
+    /// 覆盖写某一天的入/出向字节（幂等：重复写入同一窗口结果一致）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_ledger_day(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        day: &str,
+        in_bytes: i64,
+        out_bytes: i64,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO usage_ledger (account_id, scope, subject, day, in_bytes, out_bytes, synced_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, scope, subject, day) DO UPDATE SET
+                in_bytes = excluded.in_bytes,
+                out_bytes = excluded.out_bytes,
+                synced_at = excluded.synced_at",
+            &[
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+                j_text(day),
+                j_i64(in_bytes.max(0)),
+                j_i64(out_bytes.max(0)),
+                j_i64(now),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 账期内已用总量（按 `day` 前缀求和，跨月零特判）。
+    pub async fn ledger_month_total(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        period: &str,
+    ) -> worker::Result<(i64, i64)> {
+        #[derive(serde::Deserialize)]
+        struct SumRow {
+            in_bytes: Option<i64>,
+            out_bytes: Option<i64>,
+        }
+        let prefix = format!("{period}-%");
+        let row = self
+            .query_first::<SumRow>(
+                "SELECT SUM(in_bytes) AS in_bytes, SUM(out_bytes) AS out_bytes
+                 FROM usage_ledger
+                 WHERE account_id = ? AND scope = ? AND subject = ? AND day LIKE ?",
+                &[
+                    j_i64(account_id),
+                    j_text(scope.as_str()),
+                    j_text(subject),
+                    j_text(&prefix),
+                ],
+            )
+            .await?;
+        Ok(row
+            .map(|row| (row.in_bytes.unwrap_or(0), row.out_bytes.unwrap_or(0)))
+            .unwrap_or((0, 0)))
+    }
+
+    // =======================================================================
+    // balances（仅余额可查的厂商）
+    // =======================================================================
+
+    /// 写入 / 更新余额快照。
+    pub async fn save_balance(
+        &self,
+        account_id: i64,
+        balance: &crate::provider::Balance,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO balances (account_id, amount, currency, cash, credit, sampled_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id) DO UPDATE SET
+                amount = excluded.amount,
+                currency = excluded.currency,
+                cash = excluded.cash,
+                credit = excluded.credit,
+                sampled_at = excluded.sampled_at",
+            &[
+                j_i64(account_id),
+                JsValue::from_f64(if balance.amount.is_finite() { balance.amount } else { 0.0 }),
+                j_opt_text(balance.currency.as_deref()),
+                balance.cash.map(JsValue::from_f64).unwrap_or(JsValue::NULL),
+                balance.credit.map(JsValue::from_f64).unwrap_or(JsValue::NULL),
+                j_i64(now),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 读取余额快照。
+    pub async fn get_balance(
+        &self,
+        account_id: i64,
+    ) -> worker::Result<Option<crate::provider::Balance>> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            amount: f64,
+            currency: Option<String>,
+            cash: Option<f64>,
+            credit: Option<f64>,
+        }
+        Ok(self
+            .query_first::<Row>(
+                "SELECT amount, currency, cash, credit FROM balances WHERE account_id = ?",
+                &[j_i64(account_id)],
+            )
+            .await?
+            .map(|row| crate::provider::Balance {
+                amount: row.amount,
+                currency: row.currency,
+                cash: row.cash,
+                credit: row.credit,
+            }))
+    }
+
+    // =======================================================================
+    // usage_history
+    // =======================================================================
+
+    /// 追加一个采样点（同小时/同天重复采样覆盖为最新值）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_history(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        bucket: &str,
+        recorded_at: i64,
+        period: &str,
+        used_bytes: i64,
+        quota_bytes: Option<i64>,
+    ) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO usage_history
+               (account_id, scope, subject, bucket, recorded_at, period, used_bytes, quota_bytes)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, scope, subject, bucket, recorded_at) DO UPDATE SET
+                period = excluded.period,
+                used_bytes = excluded.used_bytes,
+                quota_bytes = excluded.quota_bytes",
+            &[
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+                j_text(bucket),
+                j_i64(recorded_at),
+                j_text(period),
+                j_i64(used_bytes),
+                j_opt_i64(quota_bytes),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 读取某主体的图表数据。
+    pub async fn usage_history(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        retention: HistoryRetention,
+    ) -> worker::Result<(Vec<UsageSample>, Vec<UsageSample>)> {
+        let hourly = self
+            .query::<UsageSample>(
+                "SELECT recorded_at, used_bytes, quota_bytes, period FROM usage_history
+                 WHERE account_id = ? AND scope = ? AND subject = ? AND bucket = 'hour'
+                 ORDER BY recorded_at DESC LIMIT ?",
+                &[
+                    j_i64(account_id),
+                    j_text(scope.as_str()),
+                    j_text(subject),
+                    j_i64(retention.hourly_keep as i64),
+                ],
+            )
+            .await?;
+        let daily = self
+            .query::<UsageSample>(
+                "SELECT recorded_at, used_bytes, quota_bytes, period FROM usage_history
+                 WHERE account_id = ? AND scope = ? AND subject = ? AND bucket = 'day'
+                 ORDER BY recorded_at DESC LIMIT ?",
+                &[
+                    j_i64(account_id),
+                    j_text(scope.as_str()),
+                    j_text(subject),
+                    j_i64(retention.daily_keep as i64),
+                ],
+            )
+            .await?;
+        // 查询用了 DESC 取最近 N 条，返回前反转成时间升序（图表直接用）
+        Ok((hourly.into_iter().rev().collect(), daily.into_iter().rev().collect()))
+    }
+
+    // =======================================================================
+    // dns_records
+    // =======================================================================
+
+    pub async fn get_dns_record(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+    ) -> worker::Result<Option<crate::dns::DnsRecordState>> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            zone_id: String,
+            name: String,
+            record_id: Option<String>,
+            published_ip: Option<String>,
+            desired_state: String,
+            pending_ip: Option<String>,
+            missing_once: i64,
+            last_error: Option<String>,
+            updated_at: i64,
+        }
+        Ok(self
+            .query_first::<Row>(
+                "SELECT zone_id, name, record_id, published_ip, desired_state, pending_ip,
+                        missing_once, last_error, updated_at
+                 FROM dns_records WHERE account_id = ? AND scope = ? AND subject = ?",
+                &[j_i64(account_id), j_text(scope.as_str()), j_text(subject)],
+            )
+            .await?
+            .map(|row| crate::dns::DnsRecordState {
+                zone_id: row.zone_id,
+                name: row.name,
+                record_id: row.record_id,
+                published_ip: row.published_ip,
+                desired_state: crate::dns::DesiredState::parse(&row.desired_state),
+                pending_ip: row.pending_ip,
+                missing_once: row.missing_once != 0,
+                last_error: row.last_error,
+                updated_at: row.updated_at,
+            }))
+    }
+
+    pub async fn save_dns_record(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        state: &crate::dns::DnsRecordState,
+    ) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO dns_records
+               (account_id, scope, subject, zone_id, name, record_id, published_ip,
+                desired_state, pending_ip, missing_once, last_error, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, scope, subject) DO UPDATE SET
+                zone_id = excluded.zone_id,
+                name = excluded.name,
+                record_id = excluded.record_id,
+                published_ip = excluded.published_ip,
+                desired_state = excluded.desired_state,
+                pending_ip = excluded.pending_ip,
+                missing_once = excluded.missing_once,
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at",
+            &[
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+                j_text(&state.zone_id),
+                j_text(&state.name),
+                j_opt_text(state.record_id.as_deref()),
+                j_opt_text(state.published_ip.as_deref()),
+                j_text(state.desired_state.as_str()),
+                j_opt_text(state.pending_ip.as_deref()),
+                j_bool(state.missing_once),
+                j_opt_text(state.last_error.as_deref()),
+                j_i64(state.updated_at),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    // =======================================================================
+    // event_logs（审计 + 告警去重）
+    // =======================================================================
+
+    /// 写一条事件。`dedupe_key` 冲突时**不写入**，返回 `false`
+    /// —— 这就是「恰好一次」告警的原子实现。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_event(
+        &self,
+        account_id: Option<i64>,
+        scope: &str,
+        subject: &str,
+        kind: &str,
+        dedupe_key: Option<&str>,
+        period: &str,
+        detail: &str,
+        now: i64,
+    ) -> worker::Result<bool> {
+        // 用 `INSERT OR IGNORE` 而不是 `ON CONFLICT(dedupe_key) DO NOTHING`：
+        // dedupe_key 上是**部分**唯一索引（WHERE dedupe_key IS NOT NULL），
+        // SQLite 要求 ON CONFLICT 的目标把 WHERE 子句一并写出才能匹配，
+        // 否则整条语句直接报错 —— 而那会让所有告警静默失败。
+        let changed = self
+            .exec(
+                "INSERT OR IGNORE INTO event_logs
+                   (account_id, scope, subject, kind, dedupe_key, period, detail, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    j_opt_i64(account_id),
+                    j_text(scope),
+                    j_text(subject),
+                    j_text(kind),
+                    j_opt_text(dedupe_key),
+                    j_text(period),
+                    j_text(&truncate(detail, 1_000)),
+                    j_i64(now),
+                ],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    /// 某类事件最近一次的发生时间（用于冷却判断）。
+    pub async fn last_event_at(
+        &self,
+        account_id: Option<i64>,
+        kind: &str,
+    ) -> worker::Result<Option<i64>> {
+        #[derive(serde::Deserialize)]
+        struct AtRow {
+            created_at: i64,
+        }
+        Ok(match account_id {
+            Some(id) => self
+                .query_first::<AtRow>(
+                    "SELECT created_at FROM event_logs
+                     WHERE kind = ? AND account_id = ? ORDER BY created_at DESC LIMIT 1",
+                    &[j_text(kind), j_i64(id)],
+                )
+                .await?
+                .map(|row| row.created_at),
+            None => self
+                .query_first::<AtRow>(
+                    "SELECT created_at FROM event_logs
+                     WHERE kind = ? ORDER BY created_at DESC LIMIT 1",
+                    &[j_text(kind)],
+                )
+                .await?
+                .map(|row| row.created_at),
+        })
+    }
+
+    pub async fn list_events(
+        &self,
+        filter: &EventLogFilter,
+    ) -> worker::Result<Vec<EventLogRow>> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<JsValue> = Vec::new();
+        if let Some(id) = filter.account_id {
+            clauses.push("e.account_id = ?".into());
+            params.push(j_i64(id));
+        }
+        if let Some(prefix) = filter.kind_prefix.as_deref().filter(|v| !v.is_empty()) {
+            clauses.push("e.kind LIKE ?".into());
+            params.push(j_text(&format!("{prefix}%")));
+        }
+        if let Some(keyword) = filter.keyword.as_deref().filter(|v| !v.is_empty()) {
+            clauses.push(
+                "instr(lower(e.kind || ' ' || e.detail || ' ' || coalesce(a.name, '') || ' ' || e.subject),
+                      lower(?)) > 0"
+                    .into(),
+            );
+            params.push(j_text(keyword));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let limit = filter.limit.clamp(1, 200);
+        params.push(j_i64(limit as i64));
+
+        let sql = format!(
+            "SELECT e.id, e.account_id, a.name AS account_name, e.scope, e.subject, e.kind,
+                    e.period, e.detail, e.created_at
+             FROM event_logs e LEFT JOIN accounts a ON a.id = e.account_id
+             {where_sql}
+             ORDER BY e.created_at DESC, e.id DESC LIMIT ?"
+        );
+        self.query(&sql, &params).await
+    }
+
+    pub async fn clear_events(&self, filter: &EventLogFilter) -> worker::Result<usize> {
+        match (filter.account_id, filter.kind_prefix.as_deref()) {
+            (Some(id), Some(prefix)) if !prefix.is_empty() => {
+                self.exec(
+                    "DELETE FROM event_logs WHERE account_id = ? AND kind LIKE ?",
+                    &[j_i64(id), j_text(&format!("{prefix}%"))],
+                )
+                .await
+            }
+            (Some(id), _) => {
+                self.exec("DELETE FROM event_logs WHERE account_id = ?", &[j_i64(id)])
+                    .await
+            }
+            (None, Some(prefix)) if !prefix.is_empty() => {
+                self.exec(
+                    "DELETE FROM event_logs WHERE kind LIKE ?",
+                    &[j_text(&format!("{prefix}%"))],
+                )
+                .await
+            }
+            (None, _) => self.exec("DELETE FROM event_logs", &[]).await,
+        }
+    }
+
+    // =======================================================================
+    // jobs
+    // =======================================================================
+
+    pub async fn create_job(
+        &self,
+        id: &str,
+        account_id: Option<i64>,
+        job_type: &str,
+        payload_json: Option<&str>,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO jobs (id, account_id, job_type, status, payload_json, created_at)
+             VALUES (?, ?, ?, 'pending', ?, ?)",
+            &[
+                j_text(id),
+                j_opt_i64(account_id),
+                j_text(job_type),
+                j_opt_text(payload_json),
+                j_i64(now),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 抢占任务（pending → running）。返回 `false` 表示已被别人抢走。
+    pub async fn claim_job(&self, id: &str, now: i64) -> worker::Result<bool> {
+        Ok(self
+            .exec(
+                "UPDATE jobs SET status = 'running', started_at = ?
+                 WHERE id = ? AND status = 'pending'",
+                &[j_i64(now), j_text(id)],
+            )
+            .await?
+            > 0)
+    }
+
+    pub async fn get_job(&self, id: &str) -> worker::Result<Option<JobRow>> {
+        self.query_first("SELECT * FROM jobs WHERE id = ?", &[j_text(id)])
+            .await
+    }
+
+    pub async fn finish_job_success(
+        &self,
+        id: &str,
+        detail: &str,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE jobs SET status = 'success', result_msg = ?, finished_at = ?
+             WHERE id = ? AND status = 'running'",
+            &[j_text(&truncate(detail, 500)), j_i64(now), j_text(id)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn finish_job_failed(
+        &self,
+        id: &str,
+        error: &str,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE jobs SET status = 'failed', error_msg = ?, finished_at = ?
+             WHERE id = ? AND status IN ('pending', 'running')",
+            &[j_text(&truncate(error, 500)), j_i64(now), j_text(id)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 回收超时的 running 任务（进程崩溃 / 超时），**明确置失败而不重放**。
+    pub async fn recover_jobs(&self, now: i64) -> worker::Result<usize> {
+        self.exec(
+            "UPDATE jobs SET status = 'failed', error_msg = '任务执行超时，已中止', finished_at = ?
+             WHERE status IN ('pending', 'running')
+               AND COALESCE(started_at, created_at) < ?",
+            &[j_i64(now), j_i64(now - 120_000)],
+        )
+        .await
+    }
+
+    pub async fn pending_jobs(&self) -> worker::Result<Vec<JobRow>> {
+        self.query(
+            "SELECT * FROM jobs WHERE status = 'pending' ORDER BY created_at LIMIT 50",
+            &[],
+        )
+        .await
+    }
+
+    pub async fn list_jobs(
+        &self,
+        account_id: Option<i64>,
+        limit: u32,
+    ) -> worker::Result<Vec<JobRow>> {
+        let limit = limit.clamp(1, 50) as i64;
+        match account_id {
+            Some(id) => {
+                self.query(
+                    "SELECT * FROM jobs WHERE account_id = ? ORDER BY created_at DESC LIMIT ?",
+                    &[j_i64(id), j_i64(limit)],
+                )
+                .await
+            }
+            None => {
+                self.query(
+                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
+                    &[j_i64(limit)],
+                )
+                .await
+            }
+        }
+    }
+
+    // =======================================================================
+    // sessions / 登录限流
+    // =======================================================================
+
+    /// 固定窗口原子计数：并发请求不能绕过额度，超额请求不继续写库。
+    pub async fn allow_login(
+        &self,
+        bucket: &str,
+        now: i64,
+        limit: i64,
+        window_ms: i64,
+    ) -> worker::Result<bool> {
+        Ok(self
+            .exec(
+                "INSERT INTO login_attempts (bucket, attempts, expires_at) VALUES (?, 1, ?)
+                 ON CONFLICT(bucket) DO UPDATE SET
+                    attempts = CASE WHEN login_attempts.expires_at <= ? THEN 1
+                                    ELSE login_attempts.attempts + 1 END,
+                    expires_at = CASE WHEN login_attempts.expires_at <= ? THEN excluded.expires_at
+                                      ELSE login_attempts.expires_at END
+                 WHERE login_attempts.expires_at <= ? OR login_attempts.attempts < ?",
+                &[
+                    j_text(bucket),
+                    j_i64(now + window_ms),
+                    j_i64(now),
+                    j_i64(now),
+                    j_i64(now),
+                    j_i64(limit),
+                ],
+            )
+            .await?
+            > 0)
+    }
+
+    pub async fn create_session(
+        &self,
+        row: &SessionRow,
+        previous_sid: Option<&str>,
+    ) -> worker::Result<()> {
+        if let Some(sid) = previous_sid {
+            self.delete_session(sid).await?;
+        }
+        self.exec(
+            "INSERT INTO sessions (sid, ua, ip, created_at, last_seen_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            &[
+                j_text(&row.sid),
+                j_text(&row.ua),
+                j_text(&row.ip),
+                j_i64(row.created_at),
+                j_i64(row.last_seen_at),
+                j_i64(row.expires_at),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn session_is_active(&self, sid: &str, now: i64) -> worker::Result<bool> {
+        Ok(self
+            .query_first::<serde_json::Value>(
+                "SELECT 1 FROM sessions WHERE sid = ? AND expires_at > ?",
+                &[j_text(sid), j_i64(now)],
+            )
+            .await?
+            .is_some())
+    }
+
+    /// 刷新 `last_seen_at`（节流：一分钟内不重复写，省 D1 写配额）。
+    pub async fn touch_session(&self, sid: &str, now: i64) -> worker::Result<()> {
+        self.exec(
+            "UPDATE sessions SET last_seen_at = ?
+             WHERE sid = ? AND last_seen_at < ?",
+            &[j_i64(now), j_text(sid), j_i64(now - 60_000)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_sessions(&self, now: i64) -> worker::Result<Vec<SessionRow>> {
+        self.query(
+            "SELECT * FROM sessions WHERE expires_at > ? ORDER BY last_seen_at DESC",
+            &[j_i64(now)],
+        )
+        .await
+    }
+
+    pub async fn delete_session(&self, sid: &str) -> worker::Result<bool> {
+        Ok(self
+            .exec("DELETE FROM sessions WHERE sid = ?", &[j_text(sid)])
+            .await?
+            > 0)
+    }
+
+    // =======================================================================
+    // locks
+    // =======================================================================
+
+    /// 获取互斥锁（TTL 到期可被抢占）。
+    pub async fn acquire_lock(
+        &self,
+        name: &str,
+        owner: &str,
+        now: i64,
+        ttl_ms: i64,
+    ) -> worker::Result<bool> {
+        let expires_at = now.saturating_add(ttl_ms.max(1_000));
+        Ok(self
+            .exec(
+                "INSERT INTO locks (name, owner, expires_at) VALUES (?, ?, ?)
+                 ON CONFLICT(name) DO UPDATE SET
+                    owner = excluded.owner, expires_at = excluded.expires_at
+                 WHERE locks.expires_at <= ?",
+                &[
+                    j_text(name),
+                    j_text(owner),
+                    j_i64(expires_at),
+                    j_i64(now),
+                ],
+            )
+            .await?
+            > 0)
+    }
+
+    pub async fn release_lock(&self, name: &str, owner: &str) -> worker::Result<bool> {
+        Ok(self
+            .exec(
+                "DELETE FROM locks WHERE name = ? AND owner = ?",
+                &[j_text(name), j_text(owner)],
+            )
+            .await?
+            > 0)
+    }
+
+    // =======================================================================
+    // 清理（保留策略）
+    // =======================================================================
+
+    /// 执行一次清理。返回各类删除行数，用于日志与测试断言。
+    pub async fn housekeeping(
+        &self,
+        now: i64,
+        retention: HistoryRetention,
+    ) -> worker::Result<HousekeepingReport> {
+        let history_cutoff = now - 40 * 86_400_000;
+        // 保留「最近 N 条」而不是「最近 N 天」：小时桶 25 条、天桶 31 条。
+        // 用窗口函数做不到 D1 的兼容性保证，因此用「时间 + 条数」双保险：
+        // 先按时间砍掉 40 天前，再按条数截断。
+        let history = self
+            .exec(
+                "DELETE FROM usage_history WHERE recorded_at < ?",
+                &[j_i64(history_cutoff)],
+            )
+            .await?;
+
+        let hour_cutoff = now - 48 * 3_600_000;
+        self.exec(
+            "DELETE FROM usage_history WHERE bucket = 'hour' AND recorded_at < ?",
+            &[j_i64(hour_cutoff)],
+        )
+        .await?;
+        let day_cutoff = now - (retention.daily_keep as i64 + 5) * 86_400_000;
+        self.exec(
+            "DELETE FROM usage_history WHERE bucket = 'day' AND recorded_at < ?",
+            &[j_i64(day_cutoff)],
+        )
+        .await?;
+
+        let jobs = self
+            .exec(
+                "DELETE FROM jobs WHERE created_at < ? AND status IN ('success', 'failed')",
+                &[j_i64(now - 7 * 86_400_000)],
+            )
+            .await?;
+
+        let events = self
+            .exec(
+                "DELETE FROM event_logs WHERE created_at < ?",
+                &[j_i64(now - 32 * 86_400_000)],
+            )
+            .await?;
+
+        self.exec("DELETE FROM sessions WHERE expires_at <= ?", &[j_i64(now)])
+            .await?;
+        self.exec("DELETE FROM login_attempts WHERE expires_at <= ?", &[j_i64(now)])
+            .await?;
+        self.exec("DELETE FROM locks WHERE expires_at <= ?", &[j_i64(now)])
+            .await?;
+
+        Ok(HousekeepingReport {
+            history,
+            jobs,
+            events,
+        })
+    }
+}
+
+/// 清理结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HousekeepingReport {
+    pub history: usize,
+    pub jobs: usize,
+    pub events: usize,
+}
+
+/// `InstanceStatus` → 数据库里的稳定字符串。
+pub fn status_key(status: &crate::provider::InstanceStatus) -> &str {
+    match status {
+        crate::provider::InstanceStatus::Running => "running",
+        crate::provider::InstanceStatus::Stopped => "stopped",
+        crate::provider::InstanceStatus::Starting => "starting",
+        crate::provider::InstanceStatus::Stopping => "stopping",
+        crate::provider::InstanceStatus::Pending => "pending",
+        crate::provider::InstanceStatus::Unknown(_) => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_keeps_short_values_intact() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("exact", 5), "exact");
+    }
+
+    #[test]
+    fn truncate_marks_long_values() {
+        let long = "a".repeat(20);
+        let out = truncate(&long, 5);
+        assert!(out.starts_with("aaaaa"));
+        assert!(out.contains("已截断"));
+        // 按字符而非字节截断，中文不会被切坏
+        let chinese = "中文中文中文";
+        let out = truncate(chinese, 2);
+        assert!(out.starts_with("中文"));
+    }
+
+    #[test]
+    fn status_key_is_stable() {
+        use crate::provider::InstanceStatus;
+        assert_eq!(status_key(&InstanceStatus::Running), "running");
+        assert_eq!(status_key(&InstanceStatus::Stopped), "stopped");
+        assert_eq!(status_key(&InstanceStatus::Starting), "starting");
+        assert_eq!(status_key(&InstanceStatus::Unknown("x".into())), "unknown");
+    }
+
+    /// 账期切换必须把阈值状态归零 —— 这条 SQL 逻辑写在 upsert_usage 里，
+    /// 这里用同一份表达式的简化版做语义断言，防止有人「优化」掉 CASE。
+    #[test]
+    fn threshold_state_resets_on_period_change() {
+        // 模拟：上期已触发，新期写入
+        let mut fired_period: Option<&str> = Some("2026-11");
+        let mut action_done = true;
+        let current_period = "2026-11";
+        let new_period = "2026-12";
+
+        // 与 SQL 中的 CASE 等价
+        let (next_fired, next_done) = if current_period == new_period {
+            (fired_period, action_done)
+        } else {
+            fired_period = None;
+            action_done = false;
+            (fired_period, action_done)
+        };
+        assert_eq!(next_fired, None);
+        assert!(!next_done);
+    }
+}

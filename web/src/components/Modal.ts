@@ -1,0 +1,146 @@
+/**
+ * 模态框基座
+ * ============================================================================
+ * 原生 `<dialog>` + 一个薄封装。`<dialog>` 自带焦点陷阱、Esc 关闭与
+ * 顶层渲染（top layer），不需要自己实现 z-index 与键盘处理。
+ */
+
+import { el, iconSvg } from '@/lib/dom'
+
+import { icons } from '@/lib/icons'
+
+export interface ModalHandle {
+  dialog: HTMLDialogElement
+  close: () => void
+}
+
+/**
+ * 打开一个模态框。
+ *
+ * @param title   标题
+ * @param content 正文
+ * @param footer  底部按钮区
+ */
+export function openModal(
+  title: string,
+  content: HTMLElement,
+  footer?: HTMLElement,
+): ModalHandle {
+  const dialog = el('dialog', { class: 'modal' })
+
+  const close = (): void => {
+    dialog.close()
+    dialog.remove()
+  }
+
+  const head = el(
+    'header',
+    { class: 'modal-head' },
+    el('h2', { text: title }),
+    (() => {
+      const button = el('button', { class: 'icon-button', 'aria-label': '关闭', on: { click: close } })
+      button.append(iconSvg(icons.close, 16))
+      return button
+    })(),
+  )
+
+  dialog.append(
+    head,
+    el('div', { class: 'modal-body' }, content),
+    footer ? el('footer', { class: 'modal-foot' }, footer) : el('div'),
+  )
+  document.body.append(dialog)
+  dialog.showModal()
+
+  // 点击遮罩关闭（dialog 自身区域之外）
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) close()
+  })
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault()
+    close()
+  })
+
+  return { dialog, close }
+}
+
+/** 表单行：标签 + 控件 + 提示。 */
+export function field(
+  label: string,
+  control: HTMLElement,
+  hint?: string,
+): HTMLElement {
+  return el(
+    'label',
+    { class: 'field' },
+    el('span', { class: 'field-label', text: label }),
+    control,
+    hint ? el('span', { class: 'field-hint', text: hint }) : null,
+  )
+}
+
+/** 主要按钮。 */
+export function primaryButton(text: string, onClick: () => void): HTMLButtonElement {
+  return el('button', {
+    class: 'button button--primary',
+    text,
+    type: 'button',
+    on: { click: onClick },
+  })
+}
+
+/** 次级按钮。 */
+export function ghostButton(text: string, onClick: () => void): HTMLButtonElement {
+  return el('button', {
+    class: 'button button--ghost',
+    text,
+    type: 'button',
+    on: { click: onClick },
+  })
+}
+
+/** 危险按钮。 */
+export function dangerButton(text: string, onClick: () => void): HTMLButtonElement {
+  return el('button', {
+    class: 'button button--danger',
+    text,
+    type: 'button',
+    on: { click: onClick },
+  })
+}
+
+/** 输入框。 */
+export function textInput(
+  value: string,
+  options: { type?: string; placeholder?: string; autocomplete?: string } = {},
+): HTMLInputElement {
+  return el('input', {
+    class: 'input',
+    type: options.type ?? 'text',
+    value,
+    placeholder: options.placeholder ?? '',
+    autocomplete: options.autocomplete ?? 'off',
+  })
+}
+
+/** 下拉选择。 */
+export function selectInput(
+  options: { value: string; label: string }[],
+  value: string,
+): HTMLSelectElement {
+  const select = el('select', { class: 'input' })
+  for (const option of options) {
+    const node = el('option', { value: option.value, text: option.label })
+    if (option.value === value) node.selected = true
+    select.append(node)
+  }
+  return select
+}
+
+/** 开关。 */
+export function toggle(label: string, checked: boolean, onChange?: (value: boolean) => void): HTMLElement {
+  const input = el('input', { type: 'checkbox', class: 'switch-input' })
+  input.checked = checked
+  if (onChange) input.addEventListener('change', () => onChange(input.checked))
+  return el('label', { class: 'switch' }, input, el('span', { class: 'switch-track' }), el('span', { text: label }))
+}

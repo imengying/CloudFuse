@@ -1,0 +1,310 @@
+-- ============================================================================
+-- CloudFuse · D1 初始结构（唯一一份，无增量迁移）
+--
+-- 约定
+--   * 时间戳统一为 Unix 毫秒 INTEGER
+--   * 布尔以 INTEGER 0/1 存储（D1 返回值经 serde 反序列化，0/1 无法直接
+--     映射为 bool，因此 Rust 侧一律用 i64 读取后转换）
+--   * 配额主体（quota subject）= (account_id, scope, subject)
+--       scope='account'  subject=''            账号级共享配额（阿里云 CDT）
+--       scope='account'  subject='<pool>'      账号级多配额池（domestic/overseas）
+--       scope='instance' subject='<实例 ID>'    实例级套餐配额（AWS 光帆）
+--   * 配置表 quota_rules 与测量表 usage_current 严格分离，Cron 永不写配置
+-- ============================================================================
+
+PRAGMA foreign_keys = ON;
+
+-- ---------------------------------------------------------------------------
+-- settings：全局配置 KV
+--   schema_version / timezone / daily_report / advanced
+--   telegram / bark / turnstile / cloudflare_dns
+-- 管理员账号密码不在此表，只来自环境变量（ADMIN_USERNAME / ADMIN_PASSWORD）。
+-- ---------------------------------------------------------------------------
+CREATE TABLE settings (
+  key        TEXT PRIMARY KEY,
+  value      TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- ---------------------------------------------------------------------------
+-- accounts：云账号
+--
+-- credentials_enc 的明文是 Provider 原生字段的 JSON：
+--   aliyun_cdt    {"access_key_id","access_key_secret"}
+--   aws_lightsail {"access_key_id","secret_access_key","session_token"?}
+-- provider_config 是非敏感配置（可安全下发前端）：
+--   aliyun_cdt    {"site":"china|intl","region_id":"cn-hongkong","instance_id":"i-xxx"?}
+--   aws_lightsail {"regions":["us-east-1"],"default_threshold_bytes":0,
+--                  "instance_quota_overrides":{"name":bytes}}
+-- ---------------------------------------------------------------------------
+CREATE TABLE accounts (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider        TEXT NOT NULL CHECK (provider IN ('aliyun_cdt', 'aws_lightsail')),
+  name            TEXT NOT NULL,
+  -- Base64(12B nonce ‖ AES-256-GCM 密文 ‖ 16B tag)，AAD 绑定 provider 与用途
+  credentials_enc TEXT NOT NULL,
+  provider_config TEXT NOT NULL DEFAULT '{}',
+  -- 云侧身份：阿里云主账号 UID / AWS Account ID。用于识别「换号」而非「换密钥」。
+  cloud_account_id TEXT,
+  -- 每次保存凭据或 provider_config +1；排队中的启停任务版本不符即作废。
+  config_version  INTEGER NOT NULL DEFAULT 1,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  verified_at     INTEGER,
+  last_error      TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_accounts_identity
+  ON accounts (provider, cloud_account_id) WHERE cloud_account_id IS NOT NULL;
+CREATE INDEX idx_accounts_provider ON accounts (provider, enabled);
+
+-- ---------------------------------------------------------------------------
+-- instances：实例（阿里云 1 台 ECS / AWS 光帆 N 台）
+--
+-- spot / keep_alive / stop_mode / schedule_* 只对 capabilities.scheduled_power
+-- 与 spot_keep_alive 为 true 的 Provider 有意义；写入路径由能力闸门拦截，
+-- 不是「靠 UI 不显示」。
+--
+-- monthly_quota_bytes：AWS 由 bundleId 推导（可按区域取半额度），
+-- 阿里云为 NULL（配额是账号级，不在实例上）。
+-- ---------------------------------------------------------------------------
+CREATE TABLE instances (
+  account_id          INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  -- Provider 侧主键：阿里云 InstanceId / AWS 光帆 instanceName
+  instance_key        TEXT    NOT NULL,
+  name                TEXT    NOT NULL DEFAULT '',
+  region              TEXT    NOT NULL DEFAULT '',
+  zone                TEXT    NOT NULL DEFAULT '',
+  bundle_id           TEXT,
+  monthly_quota_bytes INTEGER,
+  status              TEXT    NOT NULL DEFAULT 'unknown',
+  public_ip           TEXT,
+  public_ipv6         TEXT,
+  private_ip          TEXT,
+  spot                INTEGER NOT NULL DEFAULT 0,
+  keep_alive          INTEGER NOT NULL DEFAULT 0,
+  stop_mode           TEXT    CHECK (stop_mode IS NULL OR stop_mode IN ('StopCharging', 'KeepCharging')),
+  schedule_mode       TEXT    CHECK (schedule_mode IS NULL OR schedule_mode IN ('simple', 'advanced')),
+  schedule_start_cron TEXT,
+  schedule_stop_cron  TEXT,
+  last_schedule_at    INTEGER,
+  -- 过渡态（启动中 / 停止中）的到期毫秒时间戳
+  transition_until    INTEGER,
+  raw_json            TEXT    NOT NULL DEFAULT '{}',
+  updated_at          INTEGER NOT NULL,
+  PRIMARY KEY (account_id, instance_key)
+);
+CREATE INDEX idx_instances_region ON instances (account_id, region);
+
+-- ---------------------------------------------------------------------------
+-- quota_rules：配额与阈值规则（用户配置；Cron 只读，绝不写）
+--
+-- 发现新的 quota subject 时用 INSERT ... ON CONFLICT DO NOTHING 补默认行，
+-- 不覆盖用户已保存的值。
+--
+-- over_limit_action 的取值合法性由 Rust 按能力矩阵校验：
+--   aliyun_cdt    notify_only | stop_and_notify
+--   aws_lightsail notify_only | withdraw_dns
+-- ---------------------------------------------------------------------------
+CREATE TABLE quota_rules (
+  account_id          INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  scope               TEXT    NOT NULL CHECK (scope IN ('account', 'instance')),
+  subject             TEXT    NOT NULL DEFAULT '',
+  label               TEXT    NOT NULL DEFAULT '',
+  -- NULL = 使用 Provider 推导值（CDT 额度池 / Lightsail bundle）
+  quota_override_bytes INTEGER,
+  -- 阈值（字节）。0 = 不告警、不动作。
+  threshold_bytes     INTEGER NOT NULL DEFAULT 0,
+  over_limit_action   TEXT    NOT NULL DEFAULT 'notify_only'
+    CHECK (over_limit_action IN ('notify_only', 'stop_and_notify', 'withdraw_dns')),
+  alert_enabled       INTEGER NOT NULL DEFAULT 1,
+  dns_enabled         INTEGER NOT NULL DEFAULT 0,
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL,
+  PRIMARY KEY (account_id, scope, subject)
+);
+
+-- ---------------------------------------------------------------------------
+-- usage_current：当前账期用量（测量状态；Cron 写，UI 读）
+--
+-- period 由 Provider::billing_period 决定：
+--   aliyun_cdt    'YYYY-MM'（北京时间账期）
+--   aws_lightsail 'YYYY-MM'（UTC 自然月）
+-- quota_bytes 是采样时生效的配额快照：历史图表不会因中途改套餐/改覆盖值
+-- 而被追溯篡改。NULL 表示配额未知，界面显示「未识别套餐」而不是 100%。
+-- ---------------------------------------------------------------------------
+CREATE TABLE usage_current (
+  account_id  INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  scope       TEXT    NOT NULL CHECK (scope IN ('account', 'instance')),
+  subject     TEXT    NOT NULL DEFAULT '',
+  period      TEXT    NOT NULL,
+  used_bytes  INTEGER NOT NULL DEFAULT 0,
+  in_bytes    INTEGER NOT NULL DEFAULT 0,
+  out_bytes   INTEGER NOT NULL DEFAULT 0,
+  quota_bytes INTEGER,
+  sampled_at  INTEGER,
+  sample_status TEXT  NOT NULL DEFAULT 'ok'
+    CHECK (sample_status IN ('ok', 'stale', 'error')),
+  sample_error  TEXT,
+  threshold_fired_period TEXT,
+  threshold_action_done  INTEGER NOT NULL DEFAULT 0,
+  updated_at  INTEGER NOT NULL,
+  PRIMARY KEY (account_id, scope, subject)
+);
+
+-- ---------------------------------------------------------------------------
+-- usage_history：图表序列（小时 / 天两种桶，存「账期累计值」）
+--
+-- 合并小时与天到一张表（CDT 拆成 traffic_hourly / traffic_daily 两张），
+-- 主键含 bucket，一次查询即可按粒度取数，索引也只有一条。
+-- ---------------------------------------------------------------------------
+CREATE TABLE usage_history (
+  account_id  INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  scope       TEXT    NOT NULL CHECK (scope IN ('account', 'instance')),
+  subject     TEXT    NOT NULL DEFAULT '',
+  bucket      TEXT    NOT NULL CHECK (bucket IN ('hour', 'day')),
+  recorded_at INTEGER NOT NULL,
+  period      TEXT    NOT NULL,
+  used_bytes  INTEGER NOT NULL,
+  quota_bytes INTEGER,
+  PRIMARY KEY (account_id, scope, subject, bucket, recorded_at)
+);
+CREATE INDEX idx_usage_history_time ON usage_history (recorded_at);
+
+-- ---------------------------------------------------------------------------
+-- balances：账户余额快照（仅 capabilities.balance_query 为真的厂商写入）
+--
+-- 独立成表而不是塞进 usage_current：余额是**账号级**属性，
+-- 与配额主体（可能多个）无关，放一起会产生重复行。
+-- ---------------------------------------------------------------------------
+CREATE TABLE balances (
+  account_id INTEGER PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
+  amount     REAL NOT NULL DEFAULT 0,
+  currency   TEXT,
+  cash       REAL,
+  credit     REAL,
+  sampled_at INTEGER NOT NULL
+);
+
+-- ---------------------------------------------------------------------------
+-- usage_ledger：AWS 日增量账本（UTC 自然日）
+--
+-- 只有 aws_lightsail 写入。每轮重算「昨天 + 今天」两个整日后覆盖写，
+-- 因此天然幂等；跨月只需按 day 前缀求和，无需任何重置任务。
+-- ---------------------------------------------------------------------------
+CREATE TABLE usage_ledger (
+  account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  scope      TEXT    NOT NULL CHECK (scope IN ('account', 'instance')),
+  subject    TEXT    NOT NULL DEFAULT '',
+  day        TEXT    NOT NULL,
+  in_bytes   INTEGER NOT NULL DEFAULT 0,
+  out_bytes  INTEGER NOT NULL DEFAULT 0,
+  synced_at  INTEGER NOT NULL,
+  PRIMARY KEY (account_id, scope, subject, day)
+);
+CREATE INDEX idx_usage_ledger_day ON usage_ledger (account_id, day);
+
+-- ---------------------------------------------------------------------------
+-- dns_records：每个 quota subject 对应一条 Cloudflare A 记录的收敛状态
+-- 凭据（Zone / Token）在 settings.cloudflare_dns，跨账号共享。
+-- ---------------------------------------------------------------------------
+CREATE TABLE dns_records (
+  account_id   INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  scope        TEXT    NOT NULL CHECK (scope IN ('account', 'instance')),
+  subject      TEXT    NOT NULL DEFAULT '',
+  zone_id      TEXT    NOT NULL DEFAULT '',
+  name         TEXT    NOT NULL DEFAULT '',
+  record_id    TEXT,
+  published_ip TEXT,
+  desired_state TEXT   NOT NULL DEFAULT 'unknown'
+    CHECK (desired_state IN ('unknown', 'published', 'withdrawn')),
+  pending_ip   TEXT,
+  missing_once INTEGER NOT NULL DEFAULT 0,
+  last_error   TEXT,
+  updated_at   INTEGER NOT NULL,
+  PRIMARY KEY (account_id, scope, subject)
+);
+
+-- ---------------------------------------------------------------------------
+-- event_logs：审计日志 + 告警去重 / 冷却
+--
+-- dedupe_key 上的部分唯一索引让 INSERT OR IGNORE 成为原子的「恰好一次」：
+--   threshold_fired:<acct>:<scope>:<subject>:<period>
+--   alert_sent:<channel>:<acct>:<scope>:<subject>:<period>
+--   collect_failed:<acct>:<day>          （按天冷却）
+-- 冷却另用 (kind, account_id, created_at) 索引取最近一条。
+-- ---------------------------------------------------------------------------
+CREATE TABLE event_logs (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id  INTEGER REFERENCES accounts (id) ON DELETE CASCADE,
+  scope       TEXT    NOT NULL DEFAULT '',
+  subject     TEXT    NOT NULL DEFAULT '',
+  kind        TEXT    NOT NULL,
+  dedupe_key  TEXT,
+  period      TEXT    NOT NULL DEFAULT '',
+  detail      TEXT    NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_event_logs_dedupe
+  ON event_logs (dedupe_key) WHERE dedupe_key IS NOT NULL;
+CREATE INDEX idx_event_logs_cooldown ON event_logs (kind, account_id, created_at DESC);
+CREATE INDEX idx_event_logs_recent ON event_logs (created_at DESC);
+
+-- ---------------------------------------------------------------------------
+-- jobs：任务状态机（202 Accepted + 轮询）
+-- ---------------------------------------------------------------------------
+CREATE TABLE jobs (
+  id           TEXT PRIMARY KEY,
+  account_id   INTEGER REFERENCES accounts (id) ON DELETE SET NULL,
+  job_type     TEXT    NOT NULL,
+  status       TEXT    NOT NULL DEFAULT 'pending'
+               CHECK (status IN ('pending', 'running', 'success', 'failed')),
+  payload_json TEXT,
+  result_msg   TEXT,
+  error_msg    TEXT,
+  created_at   INTEGER NOT NULL,
+  started_at   INTEGER,
+  finished_at  INTEGER
+);
+CREATE INDEX idx_jobs_created ON jobs (created_at DESC);
+CREATE INDEX idx_jobs_status ON jobs (status, created_at);
+
+-- ---------------------------------------------------------------------------
+-- sessions / login_attempts / locks
+-- ---------------------------------------------------------------------------
+CREATE TABLE sessions (
+  sid          TEXT PRIMARY KEY,
+  ua           TEXT NOT NULL DEFAULT '',
+  ip           TEXT NOT NULL DEFAULT '',
+  created_at   INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL
+);
+CREATE INDEX idx_sessions_expires ON sessions (expires_at);
+
+CREATE TABLE login_attempts (
+  bucket     TEXT PRIMARY KEY,
+  attempts   INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX idx_login_attempts_expiry ON login_attempts (expires_at);
+
+CREATE TABLE locks (
+  name       TEXT PRIMARY KEY,
+  owner      TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX idx_locks_expires ON locks (expires_at);
+
+-- ---------------------------------------------------------------------------
+-- 预置配置
+-- ---------------------------------------------------------------------------
+INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
+  ('schema_version',  '1', CAST(strftime('%s','now') AS INTEGER) * 1000),
+  ('timezone',        'UTC+8', CAST(strftime('%s','now') AS INTEGER) * 1000),
+  ('daily_report',    '{"enabled":false,"time":"09:00","timezone":"UTC+8"}', CAST(strftime('%s','now') AS INTEGER) * 1000),
+  ('advanced',        '{"log_level":"error","job_lock_ttl_ms":600000,"session_ttl_ms":604800000,"history_hourly_keep":25,"history_daily_keep":31}', CAST(strftime('%s','now') AS INTEGER) * 1000),
+  ('telegram',        '{"enabled":false,"token_enc":null,"chat_id":null}', CAST(strftime('%s','now') AS INTEGER) * 1000),
+  ('bark',            '{"enabled":false,"server_url":"https://api.day.app","device_key_enc":null,"normal_level":"active","alert_level":"critical"}', CAST(strftime('%s','now') AS INTEGER) * 1000),
+  ('turnstile',       '{"enabled":false,"site_key":null,"secret_enc":null}', CAST(strftime('%s','now') AS INTEGER) * 1000),
+  ('cloudflare_dns',  '{"zone_id":"","name_suffix":"","token_enc":null}', CAST(strftime('%s','now') AS INTEGER) * 1000);

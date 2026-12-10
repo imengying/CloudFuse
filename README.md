@@ -1,0 +1,210 @@
+# CloudFuse
+
+运行在 Cloudflare Workers 上的**多云流量监控与熔断**面板。
+
+首批支持两家云：
+
+| 厂商 | 配额粒度 | 流量监控 | 余额 | 开机/停机 | 定时开关机 | 阈值自动停机 | DNS 熔断 | 告警 |
+| --- | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| 阿里云 CDT | 账号级共享 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| AWS 光帆 | 实例级套餐 | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ | ✅ |
+
+「❌」不是没做完 —— 是这些厂商**本来就没有**对应能力（光帆不提供账户余额，
+也不允许通过 API 停机）。能力矩阵是唯一事实来源：后端按它校验，
+前端按它渲染，不支持的功能**不会被创建成 DOM**，也不会被发出请求。
+
+---
+
+## 设计要点
+
+- **后端**：Rust `stable` + `edition 2024`，编译为 Wasm（`worker-build`）。
+- **前端**：Bun + TypeScript 严格模式 + 原生 DOM + 按需加载的 ECharts。
+  没有 React / Vue / Tailwind，首屏 JS 约 **15 KB gzip**。
+- **数据**：Cloudflare D1（13 张表，单一 `0001_init.sql`）+ Queues + Cron。
+- **零云厂商 SDK**：阿里云 RPC V1 签名与 AWS SigV4 都是手写实现，
+  包体积与冷启动都可控（Wasm 约 **1.3 MB**）。
+- **凭据**：AES-256-GCM，AAD 绑定 `cloudfuse/v1/<provider>/<purpose>`，
+  密文无法跨厂商或跨用途复用。
+
+### 两种配额粒度，一套表结构
+
+所有用量、规则、DNS 状态都以 `(account_id, scope, subject)` 为主键：
+
+- `scope='account'`：账号级共享配额。阿里云 CDT 产出 `domestic` / `overseas` 两个流量池。
+- `scope='instance'`：实例级套餐配额。AWS 光帆每个实例一个主体。
+
+于是图表、熔断、告警只需要一套 SQL，厂商差异被压缩进 `src/provider/`。
+
+**配置与测量严格分表**：`quota_rules` 只由用户写，`usage_current` 只由采集写。
+巡检永远不会覆盖你刚保存的阈值。
+
+### AWS 用量的幂等算法
+
+光帆的额度按 **UTC 自然月**重置，`NetworkIn + NetworkOut` 都计入。
+
+每轮巡检拉取 `[UTC 昨天 00:00, 最后一个整点]` 的指标，按 UTC 日归集后
+**覆盖写** `usage_ledger`，再按 `day LIKE '<period>-%'` 求和得出当月用量。由此得到：
+
+- 重复轮询、队列重投、CloudWatch 迟到回填都不会重复计量；
+- 跨月不需要任何特判或重置任务；
+- 采集失败时保留上次数值并标记 `stale`，**绝不写成 0**（那会让熔断永不触发）。
+
+---
+
+## 部署
+
+1. 把仓库推到 GitHub，在 Cloudflare「Workers 和 Pages」里连接该仓库：
+   - Build command：`bun run build`
+   - Deploy command：`bun run deploy`
+2. 首次部署会自动建 D1、任务队列与死信队列，并应用迁移。
+3. 在 Worker 的 **Settings → Variables and Secrets** 添加三个 Secret：
+
+| 变量 | 说明 |
+| --- | --- |
+| `MASTER_KEY` | `openssl rand -hex 32`。加密所有凭据并签名会话，**务必备份** |
+| `ADMIN_USERNAME` | 面板管理员用户名 |
+| `ADMIN_PASSWORD` | 面板管理员密码 |
+
+其余配置（云账号、Turnstile、通知、日报、时区、Cloudflare DNS）全在网页「设置」里改，
+存 D1、即时生效，不需要重新部署。
+
+---
+
+## 添加云账号
+
+### 阿里云 CDT
+
+1. 在 RAM 创建专用用户，授予自定义策略：
+
+```json
+{
+  "Version": "1",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "cdt:ListCdtInternetTraffic",
+        "bssapi:QueryAccountBalance",
+        "ecs:DescribeInstances",
+        "ecs:DescribeNetworkInterfaces"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["ecs:StartInstance", "ecs:StopInstance"],
+      "Resource": "acs:ecs:<region>:<主账号 UID>:instance/<实例 ID>"
+    }
+  ]
+}
+```
+
+2. 在面板里填 AccessKey、站点（中国站/国际站）、地域与实例 ID。
+
+> 额度口径：中国内地 20 GB/月，非中国内地（含香港）200 GB/月，按**北京时间**账期切换。
+> 流量单位是字节；面板按十进制 GB 展示（与账单一致）。
+
+### AWS 光帆
+
+1. 创建 IAM 用户，授予**只读**策略：
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "lightsail:GetInstances",
+        "lightsail:GetInstanceMetricData",
+        "lightsail:GetRegions"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+> 光帆不需要 `StartInstance` / `StopInstance` —— 本工具也不会调用它们。
+
+2. 在面板里填 Access Key / Secret（STS 临时凭据可额外填 Session Token），
+   并勾选需要监控的区域（最多 8 个）。
+
+区域是**必选**的：每多一个区域就多一次 Workers 子请求，
+不让你无意间把额度吃光。子请求估算：`区域数 × 1 + 实例数 × 2`（每轮）。
+
+AP 孟买 / 悉尼 / 雅加达 / 马来西亚 / 香港与圣保罗的套餐额度是其他区域的一半，
+额度表已按区域区分；若套餐无法识别，面板会提示「配额未知」并可手动填写，**绝不猜测**。
+
+---
+
+## 本地开发
+
+需要 Node、Bun 与 Rust（rustup，`rust-toolchain.toml` 会自动装 wasm target）。
+
+```bash
+bun install
+bun run install:web
+cp .dev.vars.example .dev.vars   # 填入三项密钥
+
+bun run db:migrate:local
+bun run dev                      # http://localhost:8787
+```
+
+前端热更新：另开终端 `bun run dev:web`，访问 `http://localhost:5173`（`/api` 会代理到 8787）。
+
+### 测试
+
+```bash
+bun run test          # 完整链路（下文全部）
+```
+
+| 命令 | 覆盖 |
+| --- | --- |
+| `cargo test` | 144 个单测：AES-GCM 与 AAD、阿里云 RPC V1 官方签名样例、**AWS SigV4 官方测试向量**、能力矩阵逐项断言、bundle 额度按区域减半、日账本归集、Cron、日报 |
+| `bun run test:worker` | Miniflare 集成：真实 D1 + 全量拦截出站。含「AWS 电源接口 403 且零出站请求」、账本幂等、跨月归零、告警恰好一次、采集失败不写 0 |
+| `bun run test:web` | 前端能力矩阵回归：AWS 卡片里不存在电源/余额/定时控件；组件源码禁止出现厂商字符串比较 |
+| `bun run check:bundle` | 体积闸门：Wasm ≤ 4 MiB（gzip ≤ 1.4 MiB）、首屏 JS ≤ 180 KiB gzip、Worker 包 ≤ 64 MiB |
+| `bun run check:config` | 配置自检：禁止云厂商 SDK、禁止前端框架、绑定与 Cron 一致性 |
+
+---
+
+## 目录
+
+```
+src/
+├─ lib.rs            路由、鉴权、Job 提交（能力闸门第一道）
+├─ provider/         ★ 厂商差异只允许出现在这里
+│  ├─ mod.rs         ProviderId / Capabilities / ProviderClient
+│  ├─ aliyun.rs      RPC V1 签名 + CDT / ECS / BSS
+│  ├─ lightsail.rs   SigV4 + GetInstances / GetInstanceMetricData
+│  └─ quota.rs       套餐额度推导（含区域半额度）
+├─ collector.rs      统一采集：发现 → 读取 → 幂等落库
+├─ scheduler/        阈值熔断、定时开关机、DNS 收敛、日报
+├─ db.rs             D1 访问层（参数化查询）
+├─ crypto.rs         AES-256-GCM + HMAC 会话
+├─ dns.rs            Cloudflare DNS 收敛状态机
+├─ notifier.rs       Telegram / Bark
+└─ jobs.rs tasks.rs  Job 状态机与队列消息
+
+web/src/
+├─ App.ts            外壳与轮询
+├─ api/client.ts     DTO 与 202 Job 轮询
+├─ lib/capabilities.ts  ★ 前端唯一允许知道「谁支持什么」的地方
+└─ components/       卡片、表单、配额/定时编辑器、图表、日志
+```
+
+---
+
+## 安全
+
+- 云凭据、通知 Token、Turnstile 私钥均 AES-256-GCM 加密存储，AAD 绑定用途。
+- 会话是 `HttpOnly; SameSite=Strict` Cookie，服务端 `sessions` 表支持踢下线。
+- 写接口额外校验 `Origin` / `Sec-Fetch-Site`（`SameSite` 之外的纵深防御）。
+- 登录失败固定延迟 + 常量时间比较 + IP 桶限流；Turnstile 可选。
+- 上游错误统一脱敏：含 URL / signature / accesskey / 凭据子串的内容一律打码。
+- `global_fetch_strictly_public`：出站请求强制走公网。
+
+## 许可
+
+MIT

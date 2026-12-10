@@ -1,0 +1,349 @@
+/**
+ * 账号卡片：**能力驱动渲染的唯一入口**
+ * ============================================================================
+ * 规则（整个文件只有这一条）：
+ *
+ * * 判断「要不要渲染某个控件」一律用 `can(caps, 'xxx')`；
+ * * 不允许出现 `provider === 'aws_lightsail'` 之类的厂商判断。
+ *
+ * 于是 AWS 卡片天然不会出现：余额、开/停机、定时开关机、保活、
+ * 阈值自动停机选项 —— 因为这些能力的布尔值就是 false，
+ * 对应的 DOM 根本不会被创建（而不是被 CSS 隐藏）。
+ */
+
+import { el, iconButton } from '@/lib/dom'
+
+import type { AccountOverview, QuotaInfo } from '@/api/client'
+import { formatTime, relativeTime } from '@/api/client'
+import { can } from '@/lib/capabilities'
+import { icons, type IconNode } from '@/lib/icons'
+import { refreshAccount } from '@/lib/actions'
+import { openHistory } from '@/components/HistoryModal'
+
+export interface AccountCardHandlers {
+  onEdit: (account: AccountOverview) => void
+  onQuotaEdit: (account: AccountOverview, quota: QuotaInfo) => void
+  onPower: (account: AccountOverview, instanceKey: string, action: 'start' | 'stop') => void
+  onSchedule: (account: AccountOverview, instanceKey: string) => void
+  onDelete: (account: AccountOverview) => void
+}
+
+/** 渲染一张账号卡片。 */
+export function accountCard(
+  account: AccountOverview,
+  handlers: AccountCardHandlers,
+): HTMLElement {
+  const caps = account.capabilities
+
+  return el(
+    'article',
+    { class: 'card account-card', 'data-provider': account.provider },
+    header(account, handlers),
+    // 余额：仅支持余额查询的厂商
+    can(caps, 'balance_query') ? balanceStrip(account) : null,
+    quotaSection(account, handlers),
+    warnings(account),
+    footer(account, handlers),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 头部
+// ---------------------------------------------------------------------------
+
+function header(account: AccountOverview, handlers: AccountCardHandlers): HTMLElement {
+  const caps = account.capabilities
+  const statusDot = el('span', {
+    class: `status-dot ${account.enabled ? 'is-on' : 'is-off'}`,
+    'aria-hidden': 'true',
+  })
+
+  const meta = [account.provider_name, caps.period_label]
+
+  return el(
+    'header',
+    { class: 'card-head' },
+    el(
+      'div',
+      { class: 'card-title' },
+      el('h2', { text: account.name }),
+      el(
+        'div',
+        { class: 'card-meta' },
+        statusDot,
+        el('span', { text: meta.join(' · ') }),
+        account.enabled ? null : el('span', { class: 'badge badge--muted', text: '已停用' }),
+      ),
+    ),
+    el(
+      'div',
+      { class: 'card-actions' },
+      topIcon('刷新', icons.refresh, () => void refreshAccount(account.id)),
+      // 仅 scheduled_power 的厂商显示「DNS 同步」入口（DNS 是唯一熔断手段）
+      can(caps, 'dns_linkage')
+        ? topIcon('设置', icons.settings, () => handlers.onQuotaEdit(account, account.quotas[0]))
+        : null,
+      topIcon('编辑', icons.pencil, () => handlers.onEdit(account)),
+      topIcon('删除', icons.trash, () => handlers.onDelete(account), 'danger'),
+    ),
+  )
+}
+
+/** 余额条：只有 `balance_query` 为真时才会被调用。 */
+function balanceStrip(account: AccountOverview): HTMLElement {
+  const balance = account.balance
+  return el(
+    'div',
+    { class: 'balance-strip', 'data-cap': 'balance' },
+    el('span', { class: 'balance-label', text: '账户余额' }),
+    el('strong', { class: 'balance-value', text: balance ? balance.display : '未采样' }),
+    balance
+      ? el(
+          'span',
+          { class: 'balance-detail', text: `现金 ${balance.cash?.toFixed(2) ?? '—'} / 信用 ${balance.credit?.toFixed(2) ?? '—'}` },
+        )
+      : null,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 配额
+// ---------------------------------------------------------------------------
+
+function quotaSection(account: AccountOverview, handlers: AccountCardHandlers): HTMLElement {
+  const caps = account.capabilities
+  const quotas = account.quotas
+
+  if (quotas.length === 0) {
+    return el(
+      'div',
+      { class: 'empty-hint' },
+      el('p', { text: '尚无采样数据。点击右上角「刷新」开始采集。' }),
+    )
+  }
+
+  const body = el('div', { class: 'quota-list' })
+
+  for (const quota of quotas) {
+    body.append(quotaRow(account, quota, handlers))
+  }
+
+  // 实例明细：只要有实例就渲染。
+  // 配额粒度决定的是「进度条挂在哪」，不是「要不要显示实例」——
+  // 阿里云是账号级配额但同样绑定了 1 台 ECS，需要它的启停与状态。
+  if (account.instances.length > 0) {
+    const list = el('div', { class: 'instance-list' })
+    for (const instance of account.instances) {
+      list.append(instanceRow(account, instance, handlers))
+    }
+    body.append(list)
+  }
+
+  return el(
+    'section',
+    { class: 'quota-section' },
+    el(
+      'div',
+      { class: 'section-title' },
+      el('span', { text: caps.quota_scope === 'account' ? '账号共享配额' : '实例套餐配额' }),
+      el('span', { class: 'section-note', text: caps.period_label }),
+    ),
+    body,
+  )
+}
+
+function quotaRow(
+  account: AccountOverview,
+  quota: QuotaInfo,
+  handlers: AccountCardHandlers,
+): HTMLElement {
+  const caps = account.capabilities
+  const percent = quota.percent
+  const tone = percent === null ? 'unknown' : percent >= 100 ? 'danger' : percent >= 80 ? 'warn' : 'ok'
+
+  const bar = el(
+    'div',
+    { class: 'meter', role: 'progressbar', 'aria-label': `${quota.label} 配额占用` },
+    el('div', {
+      class: `meter-fill tone-${tone}`,
+      style: `width:${percent === null ? 0 : Math.min(percent, 100)}%`,
+    }),
+  )
+
+  const details = [
+    el('span', { text: `已用 ${quota.used_human}` }),
+    quota.quota_human ? el('span', { text: `套餐 ${quota.quota_human}` }) : null,
+    percent === null
+      ? el('span', { class: 'text-warn', text: '配额未知（请手动填写）' })
+      : el('span', { text: `${percent.toFixed(1)}%` }),
+    quota.threshold_bytes > 0
+      ? el('span', { text: `阈值 ${(quota.threshold_bytes / 1e9).toFixed(2)} GB` })
+      : null,
+    // 入/出向拆分：仅 usage_split_in_out 的厂商
+    can(caps, 'usage_split_in_out')
+      ? el('span', { class: 'text-muted', text: `入 ${(quota.in_bytes / 1e9).toFixed(2)} GB / 出 ${(quota.out_bytes / 1e9).toFixed(2)} GB` })
+      : null,
+  ].filter((node): node is HTMLElement => node !== null)
+
+  const badges: Node[] = []
+  if (quota.sample_status !== 'ok') {
+    badges.push(el('span', { class: 'badge badge--warn', text: '数据可能过期' }))
+  }
+  if (quota.threshold_fired) {
+    badges.push(el('span', { class: 'badge badge--danger', text: '已超限' }))
+  }
+  if (quota.dns_enabled) {
+    badges.push(el('span', { class: 'badge', text: `DNS ${quota.dns?.name ?? ''}` }))
+  }
+
+  return el(
+    'div',
+    { class: 'quota-row' },
+    el(
+      'div',
+      { class: 'quota-head' },
+      el('span', { class: 'quota-label', text: quota.label }),
+      el('span', { class: 'quota-period', text: quota.period }),
+    ),
+    bar,
+    el('div', { class: 'quota-detail' }, ...details),
+    badges.length > 0 ? el('div', { class: 'badge-row' }, ...badges) : null,
+    quota.sample_error ? el('p', { class: 'quota-error', text: quota.sample_error }) : null,
+    el(
+      'div',
+      { class: 'quota-actions' },
+      el('button', {
+        class: 'button button--ghost button--small',
+        text: '历史',
+        on: {
+          click: () => openHistory({ accountId: account.id, scope: quota.scope, subject: quota.subject }),
+        },
+      }),
+      el('button', {
+        class: 'button button--ghost button--small',
+        text: '阈值',
+        on: { click: () => handlers.onQuotaEdit(account, quota) },
+      }),
+    ),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 实例行（能力驱动）
+// ---------------------------------------------------------------------------
+
+function instanceRow(
+  account: AccountOverview,
+  instance: AccountOverview['instances'][number],
+  handlers: AccountCardHandlers,
+): HTMLElement {
+  const caps = account.capabilities
+  const running = instance.status === 'running'
+  const actions: Node[] = []
+
+  // 电源操作：仅 instance_power
+  if (can(caps, 'instance_power')) {
+    actions.push(
+      el('button', {
+        class: 'button button--small',
+        text: running ? '停止' : '启动',
+        on: {
+          click: () => handlers.onPower(account, instance.key, running ? 'stop' : 'start'),
+        },
+      }),
+    )
+  }
+  // 定时：仅 scheduled_power
+  if (can(caps, 'scheduled_power')) {
+    actions.push(
+      el('button', {
+        class: 'button button--ghost button--small',
+        text: instance.schedule?.start_cron || instance.schedule?.stop_cron ? '定时' : '设定时',
+        on: { click: () => handlers.onSchedule(account, instance.key) },
+      }),
+    )
+  }
+
+  const meta: string[] = [instance.region]
+  if (instance.bundle_id) meta.push(instance.bundle_id)
+  if (instance.public_ip) meta.push(instance.public_ip)
+
+  return el(
+    'div',
+    { class: 'instance-row' },
+    el(
+      'div',
+      { class: 'instance-main' },
+      el('span', { class: `status-dot ${running ? 'is-on' : 'is-off'}`, 'aria-hidden': 'true' }),
+      el('span', { class: 'instance-name', text: instance.name || instance.key }),
+      el('span', { class: 'instance-status', text: instance.status_label }),
+      el('span', { class: 'instance-meta', text: meta.join(' · ') }),
+      // 抢占式标记：仅 spot_keep_alive 的厂商
+      can(caps, 'spot_keep_alive') && instance.spot
+        ? el('span', { class: 'badge badge--muted', text: '抢占式' })
+        : null,
+    ),
+    actions.length > 0 ? el('div', { class: 'instance-actions' }, ...actions) : null,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 警告与页脚
+// ---------------------------------------------------------------------------
+
+function warnings(account: AccountOverview): HTMLElement | null {
+  const quotaErrors = account.quotas.filter((quota) => quota.sample_error)
+  const messages: string[] = []
+  if (account.last_error) messages.push(account.last_error)
+  for (const quota of quotaErrors) {
+    if (quota.sample_error && !messages.includes(quota.sample_error)) {
+      messages.push(quota.sample_error)
+    }
+  }
+  if (messages.length === 0) return null
+  return el(
+    'ul',
+    { class: 'warning-list' },
+    ...messages.map((message) => el('li', { text: message })),
+  )
+}
+
+function footer(account: AccountOverview, handlers: AccountCardHandlers): HTMLElement {
+  const sampled = account.quotas
+    .map((quota) => quota.sampled_at)
+    .filter((value): value is number => value !== null)
+    .sort((a, b) => b - a)[0]
+  return el(
+    'footer',
+    { class: 'card-foot' },
+    el('span', { text: sampled ? `采样于 ${relativeTime(sampled)}` : '尚未采样' }),
+    account.verified_at
+      ? el('span', { class: 'text-muted', text: `凭据校验 ${formatTime(account.verified_at)}` })
+      : null,
+    el('span', { class: 'spacer' }),
+    el('button', {
+      class: 'button button--ghost button--small',
+      text: '管理配额',
+      on: { click: () => handlers.onQuotaEdit(account, account.quotas[0]) },
+    }),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// 小工具
+// ---------------------------------------------------------------------------
+
+function topIcon(
+  label: string,
+  icon: IconNode,
+  onClick: () => void,
+  tone: 'default' | 'danger' = 'default',
+): HTMLButtonElement {
+  return iconButton({
+    label,
+    icon,
+    onClick,
+    tone: tone === 'danger' ? 'danger' : undefined,
+    size: 16,
+  })
+}

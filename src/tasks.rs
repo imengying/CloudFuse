@@ -1,0 +1,187 @@
+//! # Queues 消息：唤醒 + D1 进度
+//!
+//! 队列只负责「叫醒」与「限速」。任务参数与进度都在 D1，
+//! 单条消息 = 一个账号（或一个 job），因此单次 invocation 的 D1 调用数与
+//! 子请求数都与账号总数无关。
+
+use serde::{Deserialize, Serialize};
+use worker::{Env, Result};
+
+use crate::db::Db;
+use crate::models::now_ms;
+use crate::scheduler::{NotifyGate, channels_from_env};
+
+/// 队列消息体。**不含任何凭据**。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum TaskMessage {
+    /// 执行一个 job（参数在 D1 的 `jobs.payload_json`）。
+    Job { id: String },
+    /// 一个账号的一轮巡检。
+    Cron { account_id: i64, scheduled_at: i64 },
+    /// 维护任务（清理 / 日报）。
+    Maintenance { report_due: bool },
+}
+
+pub async fn enqueue_job(env: &Env, id: &str) -> Result<()> {
+    env.queue("TASKS")?
+        .send(TaskMessage::Job { id: id.into() })
+        .await
+}
+
+/// Cron 入口：派发每账号一条消息 + 按需派发维护任务。
+pub async fn dispatch_cron(env: &Env, scheduled_at: i64) -> Result<()> {
+    let db = Db::new(env);
+    let now = now_ms();
+    // 超时的 running 任务先明确置失败，避免永久卡住
+    db.recover_jobs(now).await?;
+
+    let accounts = db.list_enabled_accounts().await?;
+    let queue = env.queue("TASKS")?;
+    let messages: Vec<TaskMessage> = accounts
+        .iter()
+        .map(|account| TaskMessage::Cron {
+            account_id: account.id,
+            scheduled_at,
+        })
+        .collect();
+    for chunk in messages.chunks(100) {
+        queue.send_batch(chunk.to_vec()).await?;
+    }
+
+    // 待执行的 job 也通过队列补偿（例如入队时失败）
+    let pending: Vec<TaskMessage> = db
+        .pending_jobs()
+        .await?
+        .into_iter()
+        .map(|job| TaskMessage::Job { id: job.id })
+        .collect();
+    for chunk in pending.chunks(100) {
+        queue.send_batch(chunk.to_vec()).await?;
+    }
+
+    // 维护任务：日报到期 或 需要清理
+    let report_due = {
+        let config: crate::models::DailyReportConfig = db
+            .get_setting(crate::models::setting_key::DAILY_REPORT)
+            .await?
+            .and_then(|raw| serde_json::from_str::<crate::models::DailyReportConfig>(&raw).ok())
+            .unwrap_or_default();
+        crate::scheduler::report_due(&config, now).is_some()
+    };
+    queue
+        .send(TaskMessage::Maintenance { report_due })
+        .await?;
+    Ok(())
+}
+
+/// 消费一条消息。
+pub async fn consume(env: &Env, message: &TaskMessage) -> Result<()> {
+    let gate = NotifyGate::new(channels_from_env(env).await?);
+    let tz = timezone(env).await?;
+    match message {
+        TaskMessage::Job { id } => {
+            let db = Db::new(env);
+            let now = now_ms();
+            // 抢占：pending → running。抢不到说明别人在处理或已完成。
+            if !db.claim_job(id, now).await? {
+                return Ok(());
+            }
+            let Some(row) = db.get_job(id).await? else {
+                return Ok(());
+            };
+            let task: crate::jobs::JobTask = match row
+                .payload_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+            {
+                Some(task) => task,
+                None => {
+                    db.finish_job_failed(id, "任务参数无效，请重新提交", now_ms())
+                        .await?;
+                    return Ok(());
+                }
+            };
+            match crate::jobs::execute(env, &task, &gate, &tz).await {
+                Ok(message) => db.finish_job_success(id, &message, now_ms()).await?,
+                Err(err) => db.finish_job_failed(id, &err, now_ms()).await?,
+            }
+            Ok(())
+        }
+        TaskMessage::Cron { account_id, .. } => {
+            let db = Db::new(env);
+            let Some(account) = db.get_account(*account_id).await? else {
+                return Ok(());
+            };
+            let crypto = crate::crypto::Crypto::new(
+                crate::crypto::MasterKey::from_env(env)
+                    .map_err(|e| worker::Error::RustError(e.to_string()))?,
+            );
+            let report =
+                crate::scheduler::run_account_cron(&db, &crypto, &account, &gate, &tz).await;
+            log_info!(
+                "{}",
+                serde_json::json!({
+                    "event": "account_cron",
+                    "account_id": account_id,
+                    "summary": report.summary(),
+                })
+            );
+            Ok(())
+        }
+        TaskMessage::Maintenance { report_due } => {
+            let db = Db::new(env);
+            let advanced = advanced_config(env).await?;
+            let report = db.housekeeping(now_ms(), advanced.retention()).await?;
+            log_info!(
+                "{}",
+                serde_json::json!({
+                    "event": "housekeeping",
+                    "history": report.history,
+                    "jobs": report.jobs,
+                    "events": report.events,
+                })
+            );
+            if *report_due
+                && let Some(message) = crate::scheduler::build_daily_report(&db, now_ms(), &tz).await
+            {
+                let outcome = gate.send(message).await;
+                if outcome.any_success() {
+                    let date = crate::models::local_date(now_ms(), &tz);
+                    // 记录已发送日期，避免窗口内重复推送
+                    if let Ok(Some(raw)) = db.get_setting(crate::models::setting_key::DAILY_REPORT).await
+                        && let Ok(mut config) =
+                            serde_json::from_str::<crate::models::DailyReportConfig>(&raw)
+                    {
+                        config.last_sent_date = Some(date);
+                        if let Ok(json) = serde_json::to_string(&config) {
+                            let _ = db
+                                .set_setting(
+                                    crate::models::setting_key::DAILY_REPORT,
+                                    &json,
+                                    now_ms(),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn timezone(env: &Env) -> Result<String> {
+    Ok(Db::new(env)
+        .get_setting(crate::models::setting_key::TIMEZONE)
+        .await?
+        .unwrap_or_else(|| crate::models::DEFAULT_TIMEZONE.to_string()))
+}
+
+async fn advanced_config(env: &Env) -> Result<crate::models::AdvancedConfig> {
+    Ok(Db::new(env)
+        .get_setting(crate::models::setting_key::ADVANCED)
+        .await?
+        .and_then(|raw| serde_json::from_str::<crate::models::AdvancedConfig>(&raw).ok())
+        .unwrap_or_default()
+        .normalized())
+}

@@ -1,0 +1,332 @@
+//! # 任务执行器
+//!
+//! 所有写操作都走「建 job 行 → 入队 → 202 + job_id」：
+//! 请求线程只写一行 D1，真正的云调用交给 Queues 消费者，客户端轮询
+//! `/api/v1/jobs/{id}` 拿终态。
+//!
+//! ## 为什么参数要落库
+//!
+//! `payload_json` 保存任务参数，队列消息里只带 `job_id`。这样：
+//! * 消息体不含凭据，也不受队列单条消息大小限制；
+//! * 进程崩溃后可以由 `recover_jobs` 明确置失败，**绝不重放启停指令**。
+
+use serde::{Deserialize, Serialize};
+use worker::Env;
+
+use crate::db::Db;
+use crate::models::{JobType, NotifyChannel, now_ms};
+use crate::scheduler::NotifyGate;
+
+/// 任务参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum JobTask {
+    /// 刷新全部启用账号（分批执行）。
+    RefreshAll { remaining: Vec<i64> },
+    RefreshAccount {
+        account_id: i64,
+    },
+    /// 校验凭据（保存账号后立即调用）。
+    VerifyAccount {
+        account_id: i64,
+    },
+    /// 电源操作。`config_version` 用于拒绝「配置已变更」的过期指令。
+    Power {
+        account_id: i64,
+        instance_key: String,
+        action: PowerActionDto,
+        #[serde(default)]
+        config_version: i64,
+    },
+    DnsSync {
+        account_id: i64,
+    },
+    NotifyTest {
+        channel: Option<NotifyChannel>,
+    },
+    DailyReport,
+}
+
+/// 电源动作（消息体里的编码）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerActionDto {
+    Start,
+    Stop,
+}
+
+impl From<PowerActionDto> for crate::provider::PowerAction {
+    fn from(value: PowerActionDto) -> Self {
+        match value {
+            PowerActionDto::Start => crate::provider::PowerAction::Start,
+            PowerActionDto::Stop => crate::provider::PowerAction::Stop,
+        }
+    }
+}
+
+impl JobTask {
+    pub fn job_type(&self) -> JobType {
+        match self {
+            JobTask::RefreshAll { .. } => JobType::RefreshAll,
+            JobTask::RefreshAccount { .. } => JobType::RefreshAccount,
+            JobTask::VerifyAccount { .. } => JobType::VerifyAccount,
+            JobTask::Power { action, .. } => match action {
+                PowerActionDto::Start => JobType::StartInstance,
+                PowerActionDto::Stop => JobType::StopInstance,
+            },
+            JobTask::DnsSync { .. } => JobType::DnsSync,
+            JobTask::NotifyTest { .. } => JobType::NotifyTest,
+            JobTask::DailyReport => JobType::DailyReport,
+        }
+    }
+
+    pub fn account_id(&self) -> Option<i64> {
+        match self {
+            JobTask::RefreshAll { .. } | JobTask::NotifyTest { .. } | JobTask::DailyReport => None,
+            JobTask::RefreshAccount { account_id }
+            | JobTask::VerifyAccount { account_id }
+            | JobTask::Power { account_id, .. }
+            | JobTask::DnsSync { account_id } => Some(*account_id),
+        }
+    }
+
+    /// 任务互斥锁名。同一实例的启停共用一把锁，避免并发指令。
+    ///
+    /// 目前互斥由调度器内的 `locks` 表调用完成；保留此方法是为了让
+    /// 「任务 → 锁」的映射只有一个来源，便于将来把锁下沉到 jobs 层。
+    #[allow(dead_code)]
+    pub fn lock_name(&self) -> Option<String> {
+        match self {
+            JobTask::RefreshAll { .. } => Some("job:refresh_all".into()),
+            JobTask::RefreshAccount { account_id }
+            | JobTask::VerifyAccount { account_id }
+            | JobTask::DnsSync { account_id } => Some(format!("job:refresh:{account_id}")),
+            JobTask::Power {
+                account_id,
+                instance_key,
+                ..
+            } => Some(format!("job:instance:{account_id}:{instance_key}")),
+            JobTask::NotifyTest { .. } | JobTask::DailyReport => None,
+        }
+    }
+}
+
+/// 执行一个任务。返回用户可读的结果摘要。
+pub async fn execute(
+    env: &Env,
+    task: &JobTask,
+    gate: &NotifyGate,
+    tz: &str,
+) -> Result<String, String> {
+    let db = Db::new(env);
+    let crypto = crate::crypto::Crypto::new(
+        crate::crypto::MasterKey::from_env(env).map_err(|e| e.to_string())?,
+    );
+
+    match task {
+        JobTask::RefreshAll { remaining } => {
+            // 分批：每次只处理一个账号，把剩余 ID 交回队列。
+            let Some((&account_id, rest)) = remaining.split_first() else {
+                return Ok("刷新完成".into());
+            };
+            let account = db
+                .get_account(account_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "账号不存在".to_string())?;
+            let outcome = crate::scheduler::refresh_account(&db, &crypto, &account, gate).await;
+            if !rest.is_empty() {
+                // 剩下的交给下一条消息，避免单次调用超时
+                enqueue_followup(env, JobTask::RefreshAll { remaining: rest.to_vec() }).await?;
+            }
+            Ok(outcome.summary())
+        }
+        JobTask::RefreshAccount { account_id } => {
+            let account = db
+                .get_account(*account_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "账号不存在".to_string())?;
+            let outcome = crate::scheduler::refresh_account(&db, &crypto, &account, gate).await;
+            if outcome.success {
+                Ok(outcome.summary())
+            } else {
+                Err(outcome.warnings.join("；"))
+            }
+        }
+        JobTask::VerifyAccount { account_id } => {
+            let account = db
+                .get_account(*account_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "账号不存在".to_string())?;
+            let runtime = crate::scheduler::build_runtime(&crypto, &account)
+                .map_err(|e| e.short())?;
+            let identity = runtime.client.probe().await.map_err(|e| e.short())?;
+            if !identity.is_empty() {
+                let _ = db.set_cloud_account_id(*account_id, &identity).await;
+            }
+            let _ = db.set_account_verified(*account_id, None, now_ms()).await;
+            Ok(format!("凭据有效（{}）", runtime.provider.display_name()))
+        }
+        JobTask::Power {
+            account_id,
+            instance_key,
+            action,
+            config_version,
+        } => {
+            let account = db
+                .account_at_version(*account_id, *config_version)
+                .await
+                .map_err(|e| e.to_string())?;
+            let runtime = crate::scheduler::build_runtime(&crypto, &account)
+                .map_err(|e| e.short())?;
+
+            // 能力闸门：不支持的厂商在这里就停下，不会发出任何请求
+            if !runtime.capabilities.instance_power {
+                return Err(format!(
+                    "{}不支持实例开机 / 停机",
+                    runtime.provider.display_name()
+                ));
+            }
+            let instance = db
+                .get_instance(*account_id, instance_key)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "实例不存在".to_string())?;
+
+            let power: crate::provider::PowerAction = (*action).into();
+            runtime
+                .client
+                .set_power(instance_key, power)
+                .await
+                .map_err(|e| e.short())?;
+
+            let next = match power {
+                crate::provider::PowerAction::Start => {
+                    crate::provider::InstanceStatus::Starting
+                }
+                crate::provider::PowerAction::Stop => crate::provider::InstanceStatus::Stopping,
+            };
+            let _ = db
+                .set_instance_status(
+                    *account_id,
+                    instance_key,
+                    crate::db::status_key(&next),
+                    Some(now_ms() + 180_000),
+                    now_ms(),
+                )
+                .await;
+            let _ = db
+                .add_event(
+                    Some(*account_id),
+                    crate::provider::QuotaScope::Instance.as_str(),
+                    instance_key,
+                    "manual_power",
+                    None,
+                    "",
+                    match power {
+                        crate::provider::PowerAction::Start => "手动开机",
+                        crate::provider::PowerAction::Stop => "手动停机",
+                    },
+                    now_ms(),
+                )
+                .await;
+            let _ = instance;
+            Ok(match power {
+                crate::provider::PowerAction::Start => "已下发开机指令".into(),
+                crate::provider::PowerAction::Stop => "已下发停机指令".into(),
+            })
+        }
+        JobTask::DnsSync { account_id } => {
+            let account = db
+                .get_account(*account_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "账号不存在".to_string())?;
+            let runtime = crate::scheduler::build_runtime(&crypto, &account)
+                .map_err(|e| e.short())?;
+            if !runtime.capabilities.dns_linkage {
+                return Err("当前云厂商不支持 DNS 联动".into());
+            }
+            let config = crate::scheduler::load_dns_config_row(&db).await?;
+            let token = crate::scheduler::decrypt_dns_token(&crypto, &config)?;
+            let rules = db.list_quota_rules(*account_id).await.map_err(|e| e.to_string())?;
+            let usage = db.list_usage(*account_id).await.map_err(|e| e.to_string())?;
+            let instances = db
+                .list_instances(*account_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut changed = 0;
+            for instance in &instances {
+                let rule = rules.iter().find(|rule| {
+                    rule.scope == crate::provider::QuotaScope::Instance.as_str()
+                        && rule.subject == instance.instance_key
+                });
+                if rule.is_none_or(|rule| !rule.dns_on()) {
+                    continue;
+                }
+                let row = usage.iter().find(|row| {
+                    row.scope == crate::provider::QuotaScope::Instance.as_str()
+                        && row.subject == instance.instance_key
+                });
+                let want = crate::scheduler::dns_wants_published(
+                    &runtime.capabilities,
+                    instance,
+                    row,
+                    rule,
+                );
+                match crate::scheduler::reconcile_dns(
+                    &db,
+                    *account_id,
+                    instance,
+                    want,
+                    &config,
+                    &token,
+                )
+                .await
+                {
+                    Ok(message) if message != "DNS 已是最新" => changed += 1,
+                    Ok(_) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(format!("DNS 同步完成，{changed} 条记录有变更"))
+        }
+        JobTask::NotifyTest { channel } => {
+            let channels = crate::scheduler::channels_from_env(env)
+                .await
+                .map_err(|e| e.to_string())?;
+            let outcome =
+                crate::notifier::send_test(&channels, channel.map(|c| c.as_str())).await;
+            if outcome.any_success() {
+                Ok(outcome.summary())
+            } else {
+                Err(outcome.summary())
+            }
+        }
+        JobTask::DailyReport => {
+            let message = crate::scheduler::build_daily_report(&db, now_ms(), tz)
+                .await
+                .ok_or_else(|| "没有可汇报的账号".to_string())?;
+            let outcome = gate.send(message).await;
+            if !outcome.results.is_empty() && !outcome.any_success() {
+                return Err(outcome.summary());
+            }
+            Ok(outcome.summary())
+        }
+    }
+}
+
+/// 追加一条同类型任务（分批刷新用）。
+async fn enqueue_followup(env: &Env, task: JobTask) -> Result<(), String> {
+    let db = Db::new(env);
+    let id = crate::crypto::random_id().map_err(|e| e.to_string())?;
+    let job_type = task.job_type();
+    let payload = serde_json::to_string(&task).map_err(|e| e.to_string())?;
+    db.create_job(&id, task.account_id(), job_type.as_str(), Some(&payload), now_ms())
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::tasks::enqueue_job(env, &id)
+        .await
+        .map_err(|e| e.to_string())
+}
