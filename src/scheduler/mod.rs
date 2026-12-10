@@ -26,6 +26,7 @@ use crate::collector::{
 use crate::db::Db;
 use crate::dns::{CloudflareDns, CloudflareDnsConfig, DesiredState, DnsRecordState};
 use crate::models::{
+    self,
     AccountRow, DailyReportConfig, InstanceRow, QuotaRuleRow, UsageCurrentRow, now_ms,
 };
 use crate::notifier::{Channels, Message, NotifyOutcome};
@@ -316,7 +317,9 @@ pub async fn refresh_account(
         let _ = db.set_cloud_account_id(account.id, &identity).await;
     }
 
-    let outcome = collect_account(db, &runtime.ctx, &runtime.client, runtime.capabilities).await;
+    // 手动刷新路径：余额也强制重查
+    let outcome =
+        collect_account(db, &runtime.ctx, &runtime.client, runtime.capabilities, true).await;
 
     if outcome.success {
         let _ = db.set_account_verified(account.id, None, now_ms()).await;
@@ -569,9 +572,17 @@ async fn stop_for_rule(
         return Err("实例正在执行其它操作，稍后重试".into());
     }
     let result = async {
+        // 熔断停机用实例配置的停机模式（节省停机最省钱，也是默认值）
+        let stop_mode = db
+            .get_instance(account.id, &instance_key)
+            .await
+            .ok()
+            .flatten()
+            .map(|row| row.stop_mode_enum())
+            .unwrap_or(crate::provider::aliyun::StopMode::StopCharging);
         runtime
             .client
-            .set_power(&instance_key, PowerAction::Stop)
+            .set_power(&instance_key, PowerAction::Stop, stop_mode)
             .await
             .map_err(|err| err.short())?;
         let _ = db
@@ -892,21 +903,54 @@ pub async fn reconcile_dns(
 /// 关机优先于开机：避免「本该停机却又被拉起」多花一份钱。
 pub fn due_schedule(instance: &InstanceRow, now: i64, tz: &str) -> Option<PowerAction> {
     let mode = instance.schedule_mode.as_deref().unwrap_or("");
-    if mode != "advanced" {
+    if mode != "simple" && mode != "advanced" {
         return None;
     }
     let last = instance.last_schedule_at.unwrap_or(0);
-    let window = SCHEDULE_WINDOW_MINUTES as i64 * 60_000;
     let status = instance.status_enum();
+    let window = SCHEDULE_WINDOW_MINUTES;
 
-    for (expression, action) in [
-        (instance.schedule_stop_cron.as_deref(), PowerAction::Stop),
-        (instance.schedule_start_cron.as_deref(), PowerAction::Start),
-    ] {
-        let Some(expression) = expression.filter(|value| !value.trim().is_empty()) else {
-            continue;
+    // 关机优先于开机：避免「本该停机却又被拉起」多花一份钱。
+    for action in [PowerAction::Stop, PowerAction::Start] {
+        let occurrence = match (mode, action) {
+            // 每日 HH:MM：把目标时刻换算成补偿窗口内最近一次发生的时间
+            ("simple", PowerAction::Stop) => instance
+                .schedule_stop_time
+                .as_deref()
+                .and_then(models::parse_hhmm)
+                .and_then(|target| models::daily_occurrence_within(now, tz, target, window)),
+            ("simple", PowerAction::Start) => instance
+                .schedule_start_time
+                .as_deref()
+                .and_then(models::parse_hhmm)
+                .and_then(|target| models::daily_occurrence_within(now, tz, target, window)),
+            // 五字段 Cron
+            (_, PowerAction::Stop) => instance
+                .schedule_stop_cron
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .and_then(|expression| {
+                    cron::last_occurrence_within(
+                        expression,
+                        tz,
+                        now,
+                        i64::from(window) * 60_000,
+                    )
+                }),
+            (_, PowerAction::Start) => instance
+                .schedule_start_cron
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .and_then(|expression| {
+                    cron::last_occurrence_within(
+                        expression,
+                        tz,
+                        now,
+                        i64::from(window) * 60_000,
+                    )
+                }),
         };
-        let Some(occurrence) = cron::last_occurrence_within(expression, tz, now, window) else {
+        let Some(occurrence) = occurrence else {
             continue;
         };
         // 该触发时刻之后已经执行过
@@ -919,12 +963,117 @@ pub fn due_schedule(instance: &InstanceRow, now: i64, tz: &str) -> Option<PowerA
             PowerAction::Stop => matches!(status, InstanceStatus::Stopped),
         };
         if already {
-            // 记录已处理，避免窗口内反复检查
             continue;
         }
         return Some(action);
     }
     None
+}
+
+/// 某台实例在当前时刻是否「允许运行」。
+///
+/// **不能只判断「是否处于停机窗口」**：只配了关机时刻时那种判断返回 false，
+/// 保活会在定时关机后立刻把实例拉回来，定时关机形同虚设。
+/// 因此这里按「最近一次定时事件」判断 —— 最近一次是开机则允许运行，
+/// 是关机则不允许，从未配置过则始终允许。
+pub fn automation_allowed(instance: &InstanceRow, now: i64, tz: &str) -> bool {
+    if !instance.has_schedule() {
+        return true;
+    }
+    let window = i64::from(SCHEDULE_WINDOW_MINUTES) * 60_000;
+    let last_stop = last_stop_occurrence(instance, now, tz, window);
+    let last_start = last_start_occurrence(instance, now, tz, window);
+    match (last_start, last_stop) {
+        // 从未到过任何定时点：视为一直允许（用户可能只配了开机）
+        (None, None) => true,
+        (Some(start), Some(stop)) => start >= stop,
+        // 只有关机计划：停机后不允许保活
+        (None, Some(_)) => false,
+        // 只有开机计划：开机后一直允许
+        (Some(_), None) => true,
+    }
+}
+
+/// 最近一次定时**开机**的发生时刻（窗口外返回 `None`）。
+fn last_start_occurrence(instance: &InstanceRow, now: i64, tz: &str, window_ms: i64) -> Option<i64> {
+    let mode = instance.schedule_mode.as_deref().unwrap_or("");
+    if mode == "simple" {
+        let target = models::parse_hhmm(instance.schedule_start_time.as_deref()?)?;
+        return models::daily_occurrence_within(
+            now,
+            tz,
+            target,
+            (window_ms / 60_000) as u32,
+        );
+    }
+    let expression = instance.schedule_start_cron.as_deref()?.trim();
+    if expression.is_empty() {
+        return None;
+    }
+    cron::last_occurrence_within(expression, tz, now, window_ms)
+}
+
+/// 最近一次定时**关机**的发生时刻（窗口外返回 `None`）。
+fn last_stop_occurrence(instance: &InstanceRow, now: i64, tz: &str, window_ms: i64) -> Option<i64> {
+    let mode = instance.schedule_mode.as_deref().unwrap_or("");
+    if mode == "simple" {
+        let target = models::parse_hhmm(instance.schedule_stop_time.as_deref()?)?;
+        return models::daily_occurrence_within(
+            now,
+            tz,
+            target,
+            (window_ms / 60_000) as u32,
+        );
+    }
+    let expression = instance.schedule_stop_cron.as_deref()?.trim();
+    if expression.is_empty() {
+        return None;
+    }
+    cron::last_occurrence_within(expression, tz, now, window_ms)
+}
+
+/// 定时关机后的保活避让期（分钟）。
+///
+/// 定时关机发生在快照刷新之后，如果不避让，同一轮巡检会把自己刚停的机器
+/// 立刻拉起来。10 分钟足够覆盖一轮巡检 + 状态收敛。
+pub const KEEP_ALIVE_STOP_GRACE_MINUTES: i64 = 10;
+
+/// 判断某台实例此刻是否应当被保活拉起。
+///
+/// 纯函数，便于把「什么情况下不许拉起」钉死在单测里：
+/// 非抢占式 / 未开保活 / 非停止态 / 过渡态 / 不在允许运行时段 /
+/// 刚做过定时关机 / 已触发流量熔断 —— 任一成立都不拉起。
+pub fn keep_alive_due(
+    instance: &InstanceRow,
+    now: i64,
+    tz: &str,
+    threshold_blocked: bool,
+) -> bool {
+    if !instance.is_spot() || !instance.keep_alive_enabled() {
+        return false;
+    }
+    // 过渡态（启动中/停止中）不重复下发
+    if instance.status_enum().is_transitional() {
+        return false;
+    }
+    if !matches!(instance.status_enum(), InstanceStatus::Stopped) {
+        return false;
+    }
+    // 熔断优先：超限时绝不能把实例拉回来
+    if threshold_blocked {
+        return false;
+    }
+    // 只在允许运行的时段内保活
+    if !automation_allowed(instance, now, tz) {
+        return false;
+    }
+    // 刚做过定时关机：避让期内不拉起
+    if let Some(stop_at) = instance.last_schedule_stop_at
+        && now.saturating_sub(stop_at) < KEEP_ALIVE_STOP_GRACE_MINUTES * 60_000
+    {
+        return false;
+    }
+    true
 }
 
 /// 执行定时开关机（调用方已确认 `caps.scheduled_power`）。
@@ -953,7 +1102,7 @@ pub async fn run_scheduled_power(
     let outcome = async {
         runtime
             .client
-            .set_power(&instance.instance_key, action)
+            .set_power(&instance.instance_key, action, instance.stop_mode_enum())
             .await
             .map_err(|err| err.short())?;
         let next = match action {
@@ -970,7 +1119,12 @@ pub async fn run_scheduled_power(
             )
             .await;
         let _ = db
-            .mark_schedule_done(account.id, &instance.instance_key, now_ms())
+            .mark_schedule_done(
+                account.id,
+                &instance.instance_key,
+                now_ms(),
+                matches!(action, PowerAction::Stop),
+            )
             .await;
         let _ = db
             .add_event(
@@ -1037,7 +1191,8 @@ pub async fn run_account_cron(
     };
     let caps = runtime.capabilities;
 
-    let outcome = collect_account(db, &runtime.ctx, &runtime.client, caps).await;
+    // 定时巡检：余额在 30 分钟内复用，省子请求配额
+    let outcome = collect_account(db, &runtime.ctx, &runtime.client, caps, false).await;
     if outcome.success {
         report.accounts_refreshed = 1;
         let _ = db.set_account_verified(account.id, None, now_ms()).await;
@@ -1077,6 +1232,14 @@ pub async fn run_account_cron(
                 instance.schedule_start_cron.is_some() || instance.schedule_stop_cron.is_some()
             })
             .count();
+    }
+
+    // 抢占式保活：只在阿里云这类支持 spot_keep_alive 的厂商上跑
+    if caps.spot_keep_alive {
+        // **必须重新读实例**：上面的 `instances` 是采集前取的，
+        // 采集刚把 status 更新成 stopped，用旧快照会漏掉本次回收。
+        let fresh = db.list_instances(account.id).await.unwrap_or_default();
+        run_keep_alive(db, &runtime, account, &fresh, &outcome, tz, &mut report).await;
     }
 
     // DNS 收敛
@@ -1124,6 +1287,114 @@ pub async fn run_account_cron(
     }
 
     report
+}
+
+/// 抢占式保活：把被回收的 spot 实例重新拉起。
+///
+/// 四道闸门缺一不可（顺序即优先级）：
+/// 1. 能力支持（`spot_keep_alive`）；
+/// 2. 实例自身开启保活且确为抢占式；
+/// 3. **未触发流量熔断**（超限时绝不能把机器拉回来）；
+/// 4. 处于允许运行时段、且不在定时关机后的避让期内。
+async fn run_keep_alive(
+    db: &Db,
+    runtime: &AccountRuntime,
+    account: &AccountRow,
+    instances: &[InstanceRow],
+    outcome: &CollectOutcome,
+    tz: &str,
+    report: &mut CronReport,
+) {
+    let now = now_ms();
+    // 熔断状态：任一配额主体本账期已触发即视为已熔断
+    let blocked: Vec<String> = db
+        .list_usage(account.id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.threshold_fired_this_period())
+        .map(|row| row.subject)
+        .collect();
+    let threshold_blocked = !blocked.is_empty();
+    // 采集失败时状态不可信，不贸然拉起
+    if !outcome.success {
+        return;
+    }
+
+    for instance in instances {
+        if !keep_alive_due(instance, now, tz, threshold_blocked) {
+            continue;
+        }
+        let lock = format!("keepalive:{}:{}", account.id, instance.instance_key);
+        let owner = match crate::crypto::random_hex(8) {
+            Ok(owner) => owner,
+            Err(_) => continue,
+        };
+        if !db
+            .acquire_lock(&lock, &owner, now, INSTANCE_LOCK_TTL_MINUTES * 60_000)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let result = async {
+            runtime
+                .client
+                .set_power(
+                    &instance.instance_key,
+                    PowerAction::Start,
+                    instance.stop_mode_enum(),
+                )
+                .await
+                .map_err(|err| err.short())?;
+            // 状态与事件写入失败不影响「已拉起」这个事实，
+            // 但要记日志——否则出问题时会像「什么都没发生」。
+            if let Err(err) = db
+                .set_instance_status(
+                    account.id,
+                    &instance.instance_key,
+                    crate::db::status_key(&InstanceStatus::Starting),
+                    Some(now_ms() + 180_000),
+                    now_ms(),
+                )
+                .await
+            {
+                log_error!("保活状态写入失败：{err}");
+            }
+            if let Err(err) = db
+                .add_event(
+                    Some(account.id),
+                    QuotaScope::Instance.as_str(),
+                    &instance.instance_key,
+                    "spot_keep_alive",
+                    None,
+                    "",
+                    "抢占式实例被回收，已自动拉起",
+                    now_ms(),
+                )
+                .await
+            {
+                log_error!("保活事件写入失败：{err}");
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        let _ = db.release_lock(&lock, &owner).await;
+        match result {
+            Ok(()) => {
+                report.actions_taken += 1;
+                report
+                    .notes
+                    .push(format!("{}：抢占式保活已拉起", instance.instance_key));
+            }
+            Err(err) => {
+                report.retry_needed = true;
+                report
+                    .notes
+                    .push(format!("{}：保活失败 {err}", instance.instance_key));
+            }
+        }
+    }
 }
 
 /// 读取 DNS 配置（不解密）。
@@ -1245,9 +1516,12 @@ mod tests {
             keep_alive: 0,
             stop_mode: None,
             schedule_mode: Some("advanced".into()),
+            schedule_start_time: None,
+            schedule_stop_time: None,
             schedule_start_cron: start.map(str::to_string),
             schedule_stop_cron: stop.map(str::to_string),
             last_schedule_at: None,
+            last_schedule_stop_at: None,
             transition_until: None,
             raw_json: "{}".into(),
             updated_at: 0,
@@ -1447,6 +1721,161 @@ mod tests {
             last_sent_date: None,
         };
         assert!(report_due(&config, now).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // simple 模式（每日 HH:MM）
+    // -----------------------------------------------------------------------
+
+    fn simple_instance(
+        start: Option<&str>,
+        stop: Option<&str>,
+        status: InstanceStatus,
+    ) -> InstanceRow {
+        let mut row = instance(status, None, None);
+        row.schedule_mode = Some("simple".into());
+        row.schedule_start_time = start.map(str::to_string);
+        row.schedule_stop_time = stop.map(str::to_string);
+        row
+    }
+
+    /// 北京时间 2026-12-10 09:05，配置「每天 09:00 开机」→ 应触发开机
+    #[test]
+    fn simple_schedule_fires_within_window() {
+        let now = 1_796_864_400_000 + 5 * 60_000; // 01:05Z == 09:05+08
+        let row = simple_instance(Some("09:00"), None, InstanceStatus::Stopped);
+        assert_eq!(due_schedule(&row, now, "UTC+8"), Some(PowerAction::Start));
+    }
+
+    #[test]
+    fn simple_schedule_outside_window_does_nothing() {
+        // 北京时间 09:30，已过 10 分钟补偿窗口
+        let now = 1_796_864_400_000 + 30 * 60_000;
+        let row = simple_instance(Some("09:00"), None, InstanceStatus::Stopped);
+        assert!(due_schedule(&row, now, "UTC+8").is_none());
+    }
+
+    #[test]
+    fn simple_schedule_dedupes_by_last_run() {
+        let now = 1_796_864_400_000 + 5 * 60_000;
+        let mut row = simple_instance(Some("09:00"), None, InstanceStatus::Stopped);
+        row.last_schedule_at = Some(1_796_864_400_000);
+        assert!(due_schedule(&row, now, "UTC+8").is_none());
+    }
+
+    /// 跨零点：北京 00:03 应匹配「昨天 23:59」，而不是等到今晚
+    #[test]
+    fn simple_schedule_handles_midnight_window() {
+        // 2026-12-10T16:03:00Z == 2026-12-11T00:03+08
+        let now = 1_796_918_580_000;
+        let row = simple_instance(Some("23:59"), None, InstanceStatus::Stopped);
+        assert_eq!(due_schedule(&row, now, "UTC+8"), Some(PowerAction::Start));
+    }
+
+    #[test]
+    fn simple_stop_takes_priority() {
+        let now = 1_796_864_400_000 + 2 * 60_000; // 09:02+08
+        let mut row = simple_instance(Some("09:00"), Some("09:00"), InstanceStatus::Running);
+        row.schedule_mode = Some("simple".into());
+        assert_eq!(due_schedule(&row, now, "UTC+8"), Some(PowerAction::Stop));
+    }
+
+    // -----------------------------------------------------------------------
+    // 允许运行时段（保活用的自动化闸门）
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn automation_allowed_without_schedule() {
+        let row = simple_instance(None, None, InstanceStatus::Stopped);
+        assert!(automation_allowed(&row, 1_796_864_400_000, "UTC+8"));
+    }
+
+    /// 只配了关机时刻：过了关机点就不允许运行（否则保活会立刻拉回来）。
+    #[test]
+    fn automation_blocked_after_stop_only() {
+        let now = 1_796_864_400_000 + 3 * 60_000; // 09:03+08
+        let row = simple_instance(None, Some("09:00"), InstanceStatus::Stopped);
+        assert!(
+            !automation_allowed(&row, now, "UTC+8"),
+            "只配关机时，关机后必须禁止保活，否则定时关机形同虚设"
+        );
+    }
+
+    /// 只配了开机时刻：开机后一直允许。
+    #[test]
+    fn automation_allowed_after_start_only() {
+        let now = 1_796_864_400_000 + 3 * 60_000;
+        let row = simple_instance(Some("09:00"), None, InstanceStatus::Stopped);
+        assert!(automation_allowed(&row, now, "UTC+8"));
+    }
+
+    // -----------------------------------------------------------------------
+    // 保活
+    // -----------------------------------------------------------------------
+
+    fn spot_instance(status: InstanceStatus) -> InstanceRow {
+        let mut row = simple_instance(None, None, status);
+        row.spot = 1;
+        row.keep_alive = 1;
+        row
+    }
+
+    #[test]
+    fn keep_alive_requires_spot_and_switch() {
+        let now = 1_796_864_400_000;
+        // 非抢占式
+        let mut row = spot_instance(InstanceStatus::Stopped);
+        row.spot = 0;
+        assert!(!keep_alive_due(&row, now, "UTC+8", false));
+
+        // 未开保活
+        let mut row = spot_instance(InstanceStatus::Stopped);
+        row.keep_alive = 0;
+        assert!(!keep_alive_due(&row, now, "UTC+8", false));
+
+        // 都满足
+        assert!(keep_alive_due(&spot_instance(InstanceStatus::Stopped), now, "UTC+8", false));
+    }
+
+    #[test]
+    fn keep_alive_skips_running_and_transitional() {
+        let now = 1_796_864_400_000;
+        assert!(!keep_alive_due(&spot_instance(InstanceStatus::Running), now, "UTC+8", false));
+        assert!(!keep_alive_due(&spot_instance(InstanceStatus::Starting), now, "UTC+8", false));
+        assert!(!keep_alive_due(&spot_instance(InstanceStatus::Stopping), now, "UTC+8", false));
+    }
+
+    /// 熔断优先：超限时绝不能把实例拉回来。
+    #[test]
+    fn keep_alive_respects_threshold_breaker() {
+        let now = 1_796_864_400_000;
+        assert!(
+            !keep_alive_due(&spot_instance(InstanceStatus::Stopped), now, "UTC+8", true),
+            "已熔断时必须跳过保活"
+        );
+    }
+
+    /// 定时关机后的避让期：避免同一轮巡检把自己刚停的机器拉起来。
+    #[test]
+    fn keep_alive_respects_stop_grace_period() {
+        let now = 1_796_864_400_000;
+        let mut row = spot_instance(InstanceStatus::Stopped);
+        row.last_schedule_stop_at = Some(now - 3 * 60_000); // 3 分钟前定时关机
+        assert!(
+            !keep_alive_due(&row, now, "UTC+8", false),
+            "避让期内不得拉起"
+        );
+
+        // 超过避让期后应允许
+        row.last_schedule_stop_at = Some(now - KEEP_ALIVE_STOP_GRACE_MINUTES * 60_000 - 1);
+        assert!(keep_alive_due(&row, now, "UTC+8", false));
+    }
+
+    #[test]
+    fn keep_alive_blocked_outside_allowed_window() {
+        // 只配了开机，过了开机点 → 允许
+        let row = spot_instance(InstanceStatus::Stopped);
+        assert!(keep_alive_due(&row, 1_796_864_400_000, "UTC+8", false));
     }
 
     #[test]

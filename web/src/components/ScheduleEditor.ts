@@ -28,13 +28,34 @@ export function openScheduleEditor(
   const schedule = instance.schedule
   const modeSelect = selectInput(
     [
-      { value: 'simple', label: '不启用（仅手动）' },
-      { value: 'advanced', label: 'Cron 表达式' },
+      { value: 'simple', label: '每日固定时间' },
+      { value: 'advanced', label: 'Cron 表达式（进阶）' },
     ],
     schedule?.mode === 'advanced' ? 'advanced' : 'simple',
   )
+  const startTime = textInput(schedule?.start_time ?? '', {
+    type: 'time',
+    placeholder: '09:00',
+  })
+  const stopTime = textInput(schedule?.stop_time ?? '', { type: 'time', placeholder: '23:00' })
   const startCron = textInput(schedule?.start_cron ?? '', { placeholder: '0 9 * * *（每天 09:00）' })
   const stopCron = textInput(schedule?.stop_cron ?? '', { placeholder: '0 23 * * *（每天 23:00）' })
+
+  const simpleFields = el('div', { class: 'form-section' },
+    field('每日开机时间', startTime),
+    field('每日关机时间', stopTime, '留空表示不自动开机 / 关机'),
+  )
+  const advancedFields = el('div', { class: 'form-section' },
+    field('开机表达式（五字段 Cron）', startCron),
+    field('关机表达式（五字段 Cron）', stopCron),
+  )
+
+  function syncMode(): void {
+    const advanced = modeSelect.value === 'advanced'
+    simpleFields.hidden = advanced
+    advancedFields.hidden = !advanced
+    schedulePreview()
+  }
   const keepAlive = toggle('抢占式实例保活（被回收后自动拉起）', instance.keep_alive ?? false)
   const stopMode = selectInput(
     [
@@ -50,7 +71,11 @@ export function openScheduleEditor(
   function schedulePreview(): void {
     if (previewTimer !== null) window.clearTimeout(previewTimer)
     if (modeSelect.value !== 'advanced') {
-      preview.textContent = '未启用定时开关机'
+      const parts: string[] = []
+      if (startTime.value) parts.push(`每天 ${startTime.value} 开机`)
+      if (stopTime.value) parts.push(`每天 ${stopTime.value} 关机`)
+      preview.textContent =
+        parts.length > 0 ? parts.join('，') : '未配置定时开关机'
       return
     }
     const expression = startCron.value.trim() || stopCron.value.trim()
@@ -76,10 +101,11 @@ export function openScheduleEditor(
     }, 400)
   }
 
-  modeSelect.addEventListener('change', schedulePreview)
+  modeSelect.addEventListener('change', syncMode)
   startCron.addEventListener('input', schedulePreview)
   stopCron.addEventListener('input', schedulePreview)
-  schedulePreview()
+  startTime.addEventListener('input', schedulePreview)
+  stopTime.addEventListener('input', schedulePreview)
 
   const body = el(
     'div',
@@ -87,8 +113,8 @@ export function openScheduleEditor(
     el('h3', { class: 'form-title', text: instance.name || instance.key }),
     el('p', { class: 'field-hint', text: `时区：${timezone}（在设置里修改）` }),
     field('定时模式', modeSelect),
-    field('开机表达式（五字段 Cron）', startCron),
-    field('关机表达式（五字段 Cron）', stopCron),
+    simpleFields,
+    advancedFields,
     preview,
     field('停机模式', stopMode, '仅对按量付费 / 抢占式实例生效'),
     keepAlive,
@@ -102,6 +128,7 @@ export function openScheduleEditor(
   )
 
   const modal = openModal('定时开关机', body, footer)
+  syncMode()
 
   async function save(): Promise<void> {
     try {
@@ -109,6 +136,8 @@ export function openScheduleEditor(
         keep_alive: keepAlive.querySelector('input')?.checked ?? false,
         stop_mode: stopMode.value,
         mode: modeSelect.value,
+        start_time: startTime.value.trim() || null,
+        stop_time: stopTime.value.trim() || null,
         start_cron: startCron.value.trim() || null,
         stop_cron: stopCron.value.trim() || null,
       })

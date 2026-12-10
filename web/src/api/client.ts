@@ -100,6 +100,10 @@ export interface ProviderMeta {
 
 export interface InstanceSchedule {
   mode: string
+  /** simple 模式：每日 HH:MM */
+  start_time: string | null
+  stop_time: string | null
+  /** advanced 模式：五字段 Cron */
   start_cron: string | null
   stop_cron: string | null
   last_run_at: number | null
@@ -453,6 +457,8 @@ export const api = {
       keep_alive: boolean
       stop_mode: string | null
       mode: string
+      start_time: string | null
+      stop_time: string | null
       start_cron: string | null
       stop_cron: string | null
     },

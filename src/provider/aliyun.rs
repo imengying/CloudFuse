@@ -640,10 +640,14 @@ impl AliyunClient {
     ///
     /// 调用方已由能力闸门保证支持；这里仍然在内部断言一次，避免将来
     /// 误把 AWS 客户端接进来时静默发出启停指令。
+    /// `stop_mode` 只在停机时生效。按量付费 / 抢占式实例必须传 `StoppedMode`
+    /// （包年包月会忽略该参数）；**节省停机与普通停机在计费上是真金白银的差别**，
+    /// 因此绝不能在这里写死，必须透传用户的选择。
     pub async fn set_power(
         &self,
         instance_id: &str,
         action: PowerAction,
+        stop_mode: StopMode,
     ) -> Result<(), ProviderError> {
         let (api, extra) = match action {
             PowerAction::Start => (
@@ -658,8 +662,7 @@ impl AliyunClient {
                 vec![
                     ("InstanceId", instance_id.to_string()),
                     ("RegionId", self.config.region_id.clone()),
-                    // 按量付费 / 抢占式实例必须传 StoppedMode；包年包月会忽略。
-                    ("StoppedMode", StopMode::StopCharging.as_str().to_string()),
+                    ("StoppedMode", stop_mode.as_str().to_string()),
                     ("ForceStop", "false".to_string()),
                 ],
             ),
@@ -765,17 +768,44 @@ impl AliyunClient {
     }
 
     /// 用量：CDT 返回的两个池分别作为一个配额主体。
+    ///
+    /// 附带单位合理性检查：流量不该小到「有明细却不足 1 KiB」。
+    /// 那种情况几乎只可能是上游改了单位，必须报出来而不是静默算错。
     pub async fn read_usage(
         &self,
         period: &BillingPeriod,
     ) -> Result<Vec<UsageReading>, ProviderError> {
         let traffic = self.query_cdt_traffic().await?;
+        self.unit_warning(&traffic);
         Ok(usage_readings(&traffic, period))
+    }
+
+    /// 检查流量量级是否合理；不合理时记一条告警日志（不阻断采集）。
+    fn unit_warning(&self, traffic: &CdtTraffic) {
+        let total = traffic.total_bytes();
+        if (1..MIN_PLAUSIBLE_TRAFFIC_BYTES).contains(&total) {
+            log_error!(
+                "{}",
+                serde_json::json!({
+                    "event": "cdt_unit_suspicious",
+                    "provider": "aliyun_cdt",
+                    "total_bytes": total,
+                    "hint": "CDT 流量合计小到不可能是字节量级，疑似上游改用 GB 返回",
+                })
+            );
+        }
     }
 }
 
 /// 把 CDT 流量转成两个配额主体的读数。
 ///
+/// 流量合计低于此值时告警。
+///
+/// 单位已由官方口径确认是 Byte（见 [`CdtTraffic`]），这里只是兜底：
+/// 万一接口哪天改成返回 GB，按字节解释会低估 1024³ 倍、熔断永不触发，
+/// 而真实账号只要跑过流量就不会低到 1 KiB 以下，因此这个下限能把它抓出来。
+pub const MIN_PLAUSIBLE_TRAFFIC_BYTES: i64 = 1024;
+
 /// 两池的额度是常数，因此 `quota_bytes` 总是已知；`in_bytes` 恒为 0
 /// （CDT 只计公网**出**流量，`usage_split_in_out` 为 false）。
 pub fn usage_readings(traffic: &CdtTraffic, period: &BillingPeriod) -> Vec<UsageReading> {

@@ -166,7 +166,26 @@ pub async fn execute(
                 let _ = db.set_cloud_account_id(*account_id, &identity).await;
             }
             let _ = db.set_account_verified(*account_id, None, now_ms()).await;
-            Ok(format!("凭据有效（{}）", runtime.provider.display_name()))
+
+            // 顺带做一次完整采集：让用户保存账号后立刻看到实例与用量，
+            // 而不是等到下一轮 Cron。失败不影响「凭据有效」这个结论。
+            let outcome = crate::collector::collect_account(
+                &db,
+                &runtime.ctx,
+                &runtime.client,
+                runtime.capabilities,
+                true,
+            )
+            .await;
+            let suffix = if outcome.success {
+                format!("；已采集 {} 个配额主体", outcome.readings.len())
+            } else {
+                format!("；首次采集待完成（{}）", outcome.warnings.join("；"))
+            };
+            Ok(format!(
+                "凭据有效（{}）{suffix}",
+                runtime.provider.display_name()
+            ))
         }
         JobTask::Power {
             account_id,
@@ -197,7 +216,7 @@ pub async fn execute(
             let power: crate::provider::PowerAction = (*action).into();
             runtime
                 .client
-                .set_power(instance_key, power)
+                .set_power(instance_key, power, instance.stop_mode_enum())
                 .await
                 .map_err(|e| e.short())?;
 
@@ -231,7 +250,6 @@ pub async fn execute(
                     now_ms(),
                 )
                 .await;
-            let _ = instance;
             Ok(match power {
                 crate::provider::PowerAction::Start => "已下发开机指令".into(),
                 crate::provider::PowerAction::Stop => "已下发停机指令".into(),

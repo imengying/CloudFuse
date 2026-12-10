@@ -471,18 +471,23 @@ impl Db {
         keep_alive: bool,
         stop_mode: Option<&str>,
         schedule_mode: Option<&str>,
+        schedule_start_time: Option<&str>,
+        schedule_stop_time: Option<&str>,
         schedule_start_cron: Option<&str>,
         schedule_stop_cron: Option<&str>,
         now: i64,
     ) -> worker::Result<()> {
         self.exec(
             "UPDATE instances SET keep_alive = ?, stop_mode = ?, schedule_mode = ?,
+               schedule_start_time = ?, schedule_stop_time = ?,
                schedule_start_cron = ?, schedule_stop_cron = ?, updated_at = ?
              WHERE account_id = ? AND instance_key = ?",
             &[
                 j_bool(keep_alive),
                 j_opt_text(stop_mode),
                 j_opt_text(schedule_mode),
+                j_opt_text(schedule_start_time),
+                j_opt_text(schedule_stop_time),
                 j_opt_text(schedule_start_cron),
                 j_opt_text(schedule_stop_cron),
                 j_i64(now),
@@ -494,17 +499,32 @@ impl Db {
         Ok(())
     }
 
+    /// 记录一次定时动作已执行。
+    ///
+    /// 关机时额外写 `last_schedule_stop_at`：保活只在这个时刻之后的避让期内让路，
+    /// 因此「当天已经被定时关过一次」不会阻断后续的抢占回收拉起。
     pub async fn mark_schedule_done(
         &self,
         account_id: i64,
         instance_key: &str,
         at: i64,
+        was_stop: bool,
     ) -> worker::Result<()> {
-        self.exec(
-            "UPDATE instances SET last_schedule_at = ? WHERE account_id = ? AND instance_key = ?",
-            &[j_i64(at), j_i64(account_id), j_text(instance_key)],
-        )
-        .await?;
+        if was_stop {
+            self.exec(
+                "UPDATE instances SET last_schedule_at = ?, last_schedule_stop_at = ?
+                 WHERE account_id = ? AND instance_key = ?",
+                &[j_i64(at), j_i64(at), j_i64(account_id), j_text(instance_key)],
+            )
+            .await?;
+        } else {
+            self.exec(
+                "UPDATE instances SET last_schedule_at = ?
+                 WHERE account_id = ? AND instance_key = ?",
+                &[j_i64(at), j_i64(account_id), j_text(instance_key)],
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -889,29 +909,36 @@ impl Db {
         Ok(())
     }
 
-    /// 读取余额快照。
+    /// 读取余额快照，附带采样时间（供「30 分钟内复用」判断）。
     pub async fn get_balance(
         &self,
         account_id: i64,
-    ) -> worker::Result<Option<crate::provider::Balance>> {
+    ) -> worker::Result<Option<(crate::provider::Balance, i64)>> {
         #[derive(serde::Deserialize)]
         struct Row {
             amount: f64,
             currency: Option<String>,
             cash: Option<f64>,
             credit: Option<f64>,
+            sampled_at: i64,
         }
         Ok(self
             .query_first::<Row>(
-                "SELECT amount, currency, cash, credit FROM balances WHERE account_id = ?",
+                "SELECT amount, currency, cash, credit, sampled_at
+                 FROM balances WHERE account_id = ?",
                 &[j_i64(account_id)],
             )
             .await?
-            .map(|row| crate::provider::Balance {
-                amount: row.amount,
-                currency: row.currency,
-                cash: row.cash,
-                credit: row.credit,
+            .map(|row| {
+                (
+                    crate::provider::Balance {
+                        amount: row.amount,
+                        currency: row.currency,
+                        cash: row.cash,
+                        credit: row.credit,
+                    },
+                    row.sampled_at,
+                )
             }))
     }
 

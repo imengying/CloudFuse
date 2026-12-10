@@ -215,7 +215,14 @@ function aliyunAccount(): AccountOverview {
         spot: true,
         keep_alive: true,
         stop_mode: 'StopCharging',
-        schedule: { mode: 'advanced', start_cron: '0 9 * * *', stop_cron: '0 23 * * *', last_run_at: null },
+        schedule: {
+          mode: 'advanced',
+          start_time: null,
+          stop_time: null,
+          start_cron: '0 9 * * *',
+          stop_cron: '0 23 * * *',
+          last_run_at: null,
+        },
       },
     ],
     quotas: [

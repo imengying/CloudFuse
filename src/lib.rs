@@ -346,6 +346,10 @@ struct InstanceOut {
 #[derive(Serialize)]
 struct ScheduleOut {
     mode: String,
+    /// simple 模式：每日 `HH:MM`
+    start_time: Option<String>,
+    stop_time: Option<String>,
+    /// advanced 模式：五字段 Cron
     start_cron: Option<String>,
     stop_cron: Option<String>,
     last_run_at: Option<i64>,
@@ -537,7 +541,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
             last_error: account.last_error.clone(),
             config_version: account.config_version,
             config,
-            balance: balance.map(|balance| BalanceOut {
+            balance: balance.map(|(balance, _sampled_at)| BalanceOut {
                 display: models::human_amount(balance.amount, balance.currency.as_deref()),
                 amount: balance.amount,
                 currency: balance.currency,
@@ -585,6 +589,8 @@ fn instance_out(instance: &InstanceRow, caps: &Capabilities) -> InstanceOut {
                 .schedule_mode
                 .clone()
                 .unwrap_or_else(|| "simple".into()),
+            start_time: instance.schedule_start_time.clone(),
+            stop_time: instance.schedule_stop_time.clone(),
             start_cron: instance.schedule_start_cron.clone(),
             stop_cron: instance.schedule_stop_cron.clone(),
             last_run_at: instance.last_schedule_at,
@@ -1232,6 +1238,12 @@ async fn handle_schedule(
         stop_mode: Option<String>,
         #[serde(default)]
         mode: Option<String>,
+        /// simple 模式：每日 `HH:MM`
+        #[serde(default)]
+        start_time: Option<String>,
+        #[serde(default)]
+        stop_time: Option<String>,
+        /// advanced 模式：五字段 Cron
         #[serde(default)]
         start_cron: Option<String>,
         #[serde(default)]
@@ -1246,14 +1258,34 @@ async fn handle_schedule(
     if mode != "simple" && mode != "advanced" {
         return error_response(400, "定时模式必须是 simple 或 advanced");
     }
-    for expression in [input.start_cron.as_deref(), input.stop_cron.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        if let Err(err) = scheduler::cron::validate(expression) {
-            return error_response(400, err);
+
+    if mode == "advanced" {
+        for expression in [input.start_cron.as_deref(), input.stop_cron.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(err) = scheduler::cron::validate(expression) {
+                return error_response(400, err);
+            }
+        }
+    } else {
+        for value in [input.start_time.as_deref(), input.stop_time.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if models::parse_hhmm(value).is_none() {
+                return error_response(400, format!("时间格式应为 HH:MM，收到「{value}」"));
+            }
         }
     }
+
+    // 两种模式各自清空对方的字段，避免切换模式后残留旧表达式继续生效
+    let (start_time, stop_time, start_cron, stop_cron) = if mode == "advanced" {
+        (None, None, input.start_cron.as_deref(), input.stop_cron.as_deref())
+    } else {
+        (input.start_time.as_deref(), input.stop_time.as_deref(), None, None)
+    };
+
     let stop_mode = input.stop_mode.as_deref().map(|value| {
         provider::aliyun::StopMode::parse(value).as_str().to_string()
     });
@@ -1265,8 +1297,10 @@ async fn handle_schedule(
             input.keep_alive,
             stop_mode.as_deref(),
             Some(mode),
-            input.start_cron.as_deref(),
-            input.stop_cron.as_deref(),
+            start_time,
+            stop_time,
+            start_cron,
+            stop_cron,
             now_ms(),
         )
         .await?;
@@ -1941,9 +1975,12 @@ mod tests {
             keep_alive: 1,
             stop_mode: Some("StopCharging".into()),
             schedule_mode: Some("advanced".into()),
+            schedule_start_time: None,
+            schedule_stop_time: None,
             schedule_start_cron: Some("0 9 * * *".into()),
             schedule_stop_cron: None,
             last_schedule_at: None,
+            last_schedule_stop_at: None,
             transition_until: None,
             raw_json: "{}".into(),
             updated_at: 0,

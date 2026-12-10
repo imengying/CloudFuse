@@ -584,13 +584,18 @@ impl ProviderClient {
     }
 
     /// 电源操作 —— 能力为假时必须返回 `Unsupported`，不得发起请求。
+    /// `stop_mode` 只在停机时有意义。
+    ///
+    /// 它是阿里云特有的计费语义（节省停机 / 普通停机），因此作为参数传入而不是
+    /// 塞进 `Capabilities`：光帆分支根本不会用到它，也不该伪造一个值。
     pub async fn set_power(
         &self,
         instance_key: &str,
         action: PowerAction,
+        stop_mode: aliyun::StopMode,
     ) -> Result<(), ProviderError> {
         match self {
-            ProviderClient::Aliyun(c) => c.set_power(instance_key, action).await,
+            ProviderClient::Aliyun(c) => c.set_power(instance_key, action, stop_mode).await,
             ProviderClient::Lightsail(_) => Err(ProviderError::Unsupported("实例开机 / 停机")),
         }
     }
@@ -730,7 +735,11 @@ mod tests {
     #[test]
     fn unsupported_power_action_never_reaches_network() {
         let client = ProviderClient::Lightsail(lightsail::LightsailClient::for_test());
-        let err = block_on_ready(client.set_power("web-1", PowerAction::Stop));
+        let err = block_on_ready(client.set_power(
+            "web-1",
+            PowerAction::Stop,
+            aliyun::StopMode::StopCharging,
+        ));
         assert!(matches!(err, Err(ProviderError::Unsupported(_))));
     }
 

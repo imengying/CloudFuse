@@ -19,6 +19,13 @@ use crate::provider::{
     ProviderError, ProviderId, QuotaScope, Subject, UsageReading,
 };
 
+/// 余额刷新间隔：30 分钟。
+///
+/// 余额变化很慢，而每轮巡检（5 分钟）都查一次会白白消耗子请求配额 ——
+/// 阿里云免费版单次调用只有 50 个子请求，三个来源就已经用掉 3 个。
+/// 手动刷新（`force_balance`）会绕过此间隔。
+pub const BALANCE_REFRESH_INTERVAL_MS: i64 = 30 * 60_000;
+
 /// 一次采集的结果。
 #[derive(Debug, Clone, Default)]
 pub struct CollectOutcome {
@@ -67,11 +74,13 @@ impl CollectOutcome {
 /// 采集一个账号。
 ///
 /// 调用方（Job / Cron / 手动刷新）负责加锁与幂等，这里只做「取 → 写」。
+/// `force_balance` 为真时忽略余额刷新间隔（手动刷新路径）。
 pub async fn collect_account(
     db: &Db,
     ctx: &AccountContext,
     client: &ProviderClient,
     caps: Capabilities,
+    force_balance: bool,
 ) -> CollectOutcome {
     let mut outcome = CollectOutcome::default();
     let started = now_ms();
@@ -208,15 +217,31 @@ pub async fn collect_account(
     // 3. 余额（仅支持余额查询的厂商）
     // -------------------------------------------------------------------
     if caps.balance_query {
-        match client.read_balance().await {
-            Ok(balance) => {
-                if let Err(err) = db.save_balance(ctx.id, &balance, started).await {
-                    outcome.warnings.push(format!("余额写入失败：{err}"));
+        // 30 分钟内已采过就复用，不重复打云接口
+        let cached = db.get_balance(ctx.id).await.ok().flatten();
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|(_, sampled_at)| {
+                started.saturating_sub(*sampled_at) < BALANCE_REFRESH_INTERVAL_MS
+            });
+
+        if fresh && !force_balance {
+            outcome.balance = cached.map(|(balance, _)| balance);
+        } else {
+            match client.read_balance().await {
+                Ok(balance) => {
+                    if let Err(err) = db.save_balance(ctx.id, &balance, started).await {
+                        outcome.warnings.push(format!("余额写入失败：{err}"));
+                    }
+                    outcome.balance = Some(balance);
                 }
-                outcome.balance = Some(balance);
+                Err(ProviderError::Unsupported(_)) => {}
+                Err(err) => {
+                    // 查询失败时沿用上次的值，而不是让余额消失
+                    outcome.balance = cached.map(|(balance, _)| balance);
+                    outcome.warnings.push(format!("余额查询失败：{}", err.short()));
+                }
             }
-            Err(ProviderError::Unsupported(_)) => {}
-            Err(err) => outcome.warnings.push(format!("余额查询失败：{}", err.short())),
         }
     }
 

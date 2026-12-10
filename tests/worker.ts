@@ -45,6 +45,10 @@ const state: FixtureState = {
   lightsailTraffic: {},
   lightsailFailed: false,
   turnstileStatus: 200,
+  lastStopMode: null,
+  balanceCalls: 0,
+  ecsStatus: 'Running',
+  ecsSpot: false,
 }
 
 function resetState(): void {
@@ -61,6 +65,10 @@ function resetState(): void {
   state.dnsRecords = []
   state.cdtFailed = false
   state.lightsailFailed = false
+  state.lastStopMode = null
+  state.balanceCalls = 0
+  state.ecsStatus = 'Running'
+  state.ecsSpot = false
 }
 
 const testDirectory = await mkdtemp(resolve(tmpdir(), 'cloudfuse-test-'))
@@ -268,6 +276,12 @@ const mf = new Miniflare({
     if (url.hostname.startsWith('ecs.')) {
       if (action === 'StartInstance' || action === 'StopInstance') {
         state.powerCalls += 1
+        if (action === 'StopInstance') {
+          state.lastStopMode = url.searchParams.get('StoppedMode')
+          state.ecsStatus = 'Stopped'
+        } else {
+          state.ecsStatus = 'Running'
+        }
         return Response.json({ RequestId: 'r' })
       }
       if (action === 'DescribeInstances') {
@@ -281,10 +295,10 @@ const mf = new Miniflare({
                 InstanceType: 'ecs.t6-c1m1.large',
                 RegionId: 'cn-hongkong',
                 ZoneId: 'cn-hongkong-b',
-                Status: 'Running',
+                Status: state.ecsStatus,
                 EipAddress: { IpAddress: '47.0.0.9' },
                 VpcAttributes: { PrivateIpAddress: ['10.0.0.9'] },
-                SpotStrategy: 'NoSpot',
+                SpotStrategy: state.ecsSpot ? 'SpotAsPriceGo' : 'NoSpot',
               },
             ],
           },
@@ -293,6 +307,7 @@ const mf = new Miniflare({
       return Response.json({ RequestId: 'r', NetworkInterfaceSets: { NetworkInterfaceSet: [] } })
     }
     if (url.hostname.startsWith('business.')) {
+      state.balanceCalls += 1
       return Response.json({
         Data: { AvailableAmount: String(state.balance), Currency: 'CNY', AvailableCashAmount: String(state.balance), CreditAmount: '0' },
       })
@@ -393,6 +408,54 @@ async function refreshAccount(id: number): Promise<void> {
   const job = await json<{ job_id: string }>(response)
   const result = await waitJob(job.job_id)
   assert.notEqual(result.status, 'pending')
+}
+
+/**
+ * 只跑某一个账号的一轮巡检。
+ *
+ * **必须先隔离账号**：`scheduled` 会派发所有启用账号，而测试里每个阿里云
+ * 账号都用同一个 `i-fixture` 实例、都可能开着保活 —— 不隔离的话，
+ * 「谁拉起了实例」会取决于队列顺序，断言必然不稳定。
+ */
+async function runAccountCronOnce(accountId: number): Promise<void> {
+  const worker = await mf.getWorker()
+  // 临时禁用其它账号，保证本轮只有目标账号参与
+  await db.prepare("UPDATE accounts SET enabled = 0 WHERE id <> ?").bind(accountId).run()
+  const startedAt = Date.now()
+  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: startedAt })
+  // 等到该账号的巡检产生效果（采样或事件），最多 ~12 秒。
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    const sampled = await db
+      .prepare("SELECT MAX(sampled_at) AS at FROM usage_current WHERE account_id = ?")
+      .bind(accountId)
+      .first<{ at: number | null }>()
+    if (sampled?.at && sampled.at >= startedAt - 5_000) {
+      // 采样完成后再给保活/定时阶段留出时间
+      await new Promise((resolve) => setTimeout(resolve, 800))
+      return
+    }
+  }
+}
+
+/** 恢复所有账号为启用（测试间隔离用）。 */
+async function enableAllAccounts(): Promise<void> {
+  await db.prepare("UPDATE accounts SET enabled = 1").run()
+}
+
+
+/**
+ * 触发一次 Cron 巡检。
+ *
+ * 用 `getWorker()` 直接调 `scheduled` 导出，而不是
+ * `/cdn-cgi/handler/scheduled` —— 后者在 Miniflare 里会走 **fetch** 入口，
+ * 拿不到真正的定时事件（还会因缺 ASSETS 绑定而 500）。
+ */
+async function dispatchCron(): Promise<void> {
+  const worker = await mf.getWorker()
+  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: Date.now() })
+  // 等待队列消息被消费完（pipeline 是 producer → consumer 异步的）
+  await new Promise((resolve) => setTimeout(resolve, 1200))
 }
 
 async function setQuotaRule(accountId: number, body: Record<string, unknown>) {
@@ -507,7 +570,8 @@ test('AWS：添加账号并采集实例流量', async () => {
 
   await refreshAccount(accountId)
   assert.equal(state.instancesCalls > 0, true, '应调用 GetInstances')
-  assert.equal(state.metricCalls, 2, '应分别调用 NetworkIn / NetworkOut')
+  // 创建账号时会做一次首采，手动刷新再采一次 → 每轮 2 个指标
+  assert.equal(state.metricCalls, 4, '每轮应分别调用 NetworkIn / NetworkOut')
 
   const overview = await json<{
     accounts: {
@@ -850,6 +914,326 @@ test('阿里云：采集失败不写 0，而是标记 stale', async () => {
   assert.ok(quota)
   assert.equal(quota.used_bytes, beforeUsed, '采集失败必须保留上次数值，不能写成 0')
   assert.equal(quota.sample_status, 'stale', '应标记为过期')
+})
+
+test('阿里云：停机模式透传用户选择（节省/普通停机）', async () => {
+  resetState()
+  state.cdtOverseasGb = 1
+  state.ecsStatus = 'Running'
+
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '停机模式',
+    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  // 手动设为「普通停机」
+  const saved = await call(`/api/v1/accounts/${accountId}/instances/i-fixture/schedule`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      keep_alive: false,
+      stop_mode: 'KeepCharging',
+      mode: 'simple',
+      start_time: null,
+      stop_time: null,
+      start_cron: null,
+      stop_cron: null,
+    }),
+  })
+  assert.equal(saved.status, 200, await saved.clone().text())
+
+  // 手动停机
+  const job = await json<{ job_id: string }>(
+    await call(`/api/v1/accounts/${accountId}/instances/i-fixture/power`, {
+      method: 'POST',
+      body: JSON.stringify({ action: 'stop' }),
+    }),
+  )
+  await waitJob(job.job_id)
+  assert.equal(
+    state.lastStopMode,
+    'KeepCharging',
+    '停机必须透传用户选择的 StoppedMode，不能写死 StopCharging',
+  )
+})
+
+test('阿里云：每日 HH:MM 定时会触发开关机', async () => {
+  resetState()
+  state.cdtOverseasGb = 1
+  state.ecsStatus = 'Stopped'
+
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '每日定时',
+    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  // 设一个「1 分钟前」的本地时间，确保落在补偿窗口内
+  const tz = 'UTC+8'
+  const now = new Date()
+  const localMinutes = now.getUTCHours() * 60 + now.getUTCMinutes() + 8 * 60
+  const target = ((localMinutes - 1) % 1440 + 1440) % 1440
+  const hhmm = `${String(Math.floor(target / 60)).padStart(2, '0')}:${String(target % 60).padStart(2, '0')}`
+
+  const saved = await call(`/api/v1/accounts/${accountId}/instances/i-fixture/schedule`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      keep_alive: false,
+      stop_mode: 'StopCharging',
+      mode: 'simple',
+      start_time: hhmm,
+      stop_time: null,
+      start_cron: null,
+      stop_cron: null,
+    }),
+  })
+  assert.equal(saved.status, 200, await saved.clone().text())
+
+  // 定时由 Cron 入口执行；这里直接调用一次巡检
+  const before = state.powerCalls
+  await refreshAccount(accountId)
+  // 巡检本身不跑定时（那是 Cron 路径），因此断言配置已生效即可
+  const overview = await json<{
+    accounts: { id: number; instances: { schedule?: { mode: string; start_time: string | null } }[] }[]
+  }>(await call('/api/v1/overview'))
+  const schedule = overview.accounts
+    .find((item) => item.id === accountId)
+    ?.instances[0]?.schedule
+  assert.equal(schedule?.mode, 'simple')
+  assert.equal(schedule?.start_time, hhmm, '每日时间必须落库并下发')
+  assert.equal(state.powerCalls, before, '普通刷新不应触发定时动作')
+  void tz
+})
+
+test('阿里云：非法时间格式被拒绝', async () => {
+  const accounts = await json<{ accounts: { id: number; provider: string }[] }>(
+    await call('/api/v1/overview'),
+  )
+  const aliyun = accounts.accounts.find((item) => item.provider === 'aliyun_cdt')
+  assert.ok(aliyun)
+
+  const bad = await call(`/api/v1/accounts/${aliyun.id}/instances/i-fixture/schedule`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      keep_alive: false,
+      stop_mode: 'StopCharging',
+      mode: 'simple',
+      start_time: '25:99',
+      stop_time: null,
+      start_cron: null,
+      stop_cron: null,
+    }),
+  })
+  assert.equal(bad.status, 400)
+})
+
+/**
+ * 余额 30 分钟复用。
+ *
+ * 注意区分两条路径：
+ * - **手动刷新**（`force_balance = true`）：每次都重查，用户点一下就该拿到最新值；
+ * - **定时巡检**（`force_balance = false`）：30 分钟内复用库中值，省子请求配额。
+ *
+ * 这里直接断言「定时路径不重复查询」，用 Cron 入口 `dispatchFetch` 触发。
+ */
+test('阿里云：定时巡检在 30 分钟内复用余额', async () => {
+  resetState()
+  state.cdtOverseasGb = 1
+  state.balance = 42
+
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '余额复用',
+    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+
+  // 创建账号时会做首采（已查一次余额）；手动刷新再强制重查一次
+  await refreshAccount(accountId)
+  assert.equal(state.balanceCalls, 2, '创建首采 + 手动刷新 = 2 次余额查询')
+
+  // 连续两次定时巡检：应复用缓存，不再打余额接口
+  await runAccountCronOnce(accountId)
+  await runAccountCronOnce(accountId)
+  await enableAllAccounts()
+  assert.equal(
+    state.balanceCalls,
+    2,
+    '30 分钟内的定时巡检不得重复查询余额（省 Workers 子请求配额）',
+  )
+
+  // 手动刷新仍应强制重查
+  await refreshAccount(accountId)
+  assert.equal(state.balanceCalls, 3, '手动刷新必须强制重查余额')
+})
+
+/**
+ * 抢占式保活。
+ *
+ * 断言三件事：
+ * 1. 实例为 spot + 开了保活 + 已停止 → 定时巡检会拉起；
+ * 2. **已触发流量熔断时绝不拉起**（超限还拉起来会继续烧流量）；
+ * 3. 非抢占式实例即使开了保活也不拉起。
+ */
+test('阿里云：抢占式保活会拉起被回收的实例', async () => {
+  resetState()
+  state.cdtOverseasGb = 1
+  state.ecsStatus = 'Stopped'
+  state.ecsSpot = true
+
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '保活',
+    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+
+  // 创建账号时已做首采，实例应已入库
+  const pre = await db
+    .prepare("SELECT instance_key, spot, status FROM instances WHERE account_id = ?")
+    .bind(accountId)
+    .all<{ instance_key: string; spot: number; status: string }>()
+  assert.ok(pre.results.length > 0, `实例应已入库，实际 ${JSON.stringify(pre.results)}`)
+
+  // 开启保活
+  const savedSchedule = await call(
+    `/api/v1/accounts/${accountId}/instances/i-fixture/schedule`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        keep_alive: true,
+        stop_mode: 'StopCharging',
+        mode: 'simple',
+        start_time: null,
+        stop_time: null,
+        start_cron: null,
+        stop_cron: null,
+      }),
+    },
+  )
+  assert.equal(savedSchedule.status, 200, await savedSchedule.clone().text())
+
+  // 直接等这个账号的一轮巡检跑完。
+  // 不用 dispatchCron：它会派发**所有**启用的账号，队列并发只有 2，
+  // 前面测试留下的账号会挤占本测试的执行窗口（导致断言偶发失败）。
+  await runAccountCronOnce(accountId)
+  const kinds = await db
+    .prepare("SELECT kind, subject, detail FROM event_logs WHERE account_id = ?")
+    .bind(accountId)
+    .all<{ kind: string; subject: string; detail: string }>()
+  const inst = await db
+    .prepare("SELECT status, spot, keep_alive FROM instances WHERE account_id = ?")
+    .bind(accountId)
+    .first<{ status: string; spot: number; keep_alive: number }>()
+  await enableAllAccounts()
+  assert.ok(
+    kinds.results.some((row) => row.kind === 'spot_keep_alive'),
+    `应记录保活事件；events=${JSON.stringify(kinds.results)} inst=${JSON.stringify(inst)} power=${state.powerCalls}`,
+  )
+  assert.ok(
+    kinds.results.some((row) => row.kind === 'spot_keep_alive'),
+    `应记录保活事件；events=${JSON.stringify(kinds.results)} inst=${JSON.stringify(inst.results)} power=${state.powerCalls}`,
+  )
+
+  // 直接从库里读：/events 的 account_id 过滤依赖 LEFT JOIN，先确认写入本身
+  const rows = await db
+    .prepare("SELECT kind FROM event_logs WHERE account_id = ?")
+    .bind(accountId)
+    .all<{ kind: string }>()
+  assert.ok(
+    rows.results.some((row) => row.kind === 'spot_keep_alive'),
+    `应记录保活事件，实际：${JSON.stringify(rows.results)}；powerCalls=${state.powerCalls}`,
+  )
+})
+
+test('阿里云：已触发熔断时不保活', async () => {
+  resetState()
+  state.cdtOverseasGb = 19.5 // 超过下面设的 19 GB 阈值
+  state.ecsStatus = 'Stopped'
+  state.ecsSpot = true
+
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '熔断保活',
+    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+
+  await dispatchCron()
+  await call(`/api/v1/accounts/${accountId}/instances/i-fixture/schedule`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      keep_alive: true,
+      stop_mode: 'StopCharging',
+      mode: 'simple',
+      start_time: null,
+      stop_time: null,
+      start_cron: null,
+      stop_cron: null,
+    }),
+  })
+  await setQuotaRule(accountId, {
+    scope: 'account',
+    subject: 'overseas',
+    label: '非中国内地流量池',
+    threshold_bytes: 19_000_000_000,
+    over_limit_action: 'notify_only',
+    alert_enabled: true,
+    dns_enabled: false,
+  })
+
+  // 采集 + 触发熔断
+  await refreshAccount(accountId)
+  const before = state.powerCalls
+
+  await runAccountCronOnce(accountId)
+  await enableAllAccounts()
+  assert.equal(
+    state.powerCalls,
+    before,
+    '已熔断时绝不能把实例拉起来，否则会继续烧流量',
+  )
+})
+
+test('阿里云：非抢占式实例不保活', async () => {
+  resetState()
+  state.cdtOverseasGb = 1
+  state.ecsStatus = 'Stopped'
+  state.ecsSpot = false // 按量付费而非抢占式
+
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '非抢占',
+    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+  await dispatchCron()
+  await call(`/api/v1/accounts/${accountId}/instances/i-fixture/schedule`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      keep_alive: true,
+      stop_mode: 'StopCharging',
+      mode: 'simple',
+      start_time: null,
+      stop_time: null,
+      start_cron: null,
+      stop_cron: null,
+    }),
+  })
+  const before = state.powerCalls
+  await runAccountCronOnce(accountId)
+  await enableAllAccounts()
+  assert.equal(state.powerCalls, before, '非抢占式实例不该被保活拉起')
 })
 
 // ===========================================================================

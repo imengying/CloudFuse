@@ -84,10 +84,16 @@ CREATE TABLE instances (
   spot                INTEGER NOT NULL DEFAULT 0,
   keep_alive          INTEGER NOT NULL DEFAULT 0,
   stop_mode           TEXT    CHECK (stop_mode IS NULL OR stop_mode IN ('StopCharging', 'KeepCharging')),
+  -- simple = 每日 HH:MM（schedule_*_time），advanced = 五字段 Cron（schedule_*_cron）
   schedule_mode       TEXT    CHECK (schedule_mode IS NULL OR schedule_mode IN ('simple', 'advanced')),
+  schedule_start_time TEXT,
+  schedule_stop_time  TEXT,
   schedule_start_cron TEXT,
   schedule_stop_cron  TEXT,
   last_schedule_at    INTEGER,
+  -- 定时关机的毫秒时间戳。保活只在这之后的避让期内让路，
+  -- 与「当天是否已关机」无关：当天稍后被抢占回收仍应重新拉起。
+  last_schedule_stop_at INTEGER,
   -- 过渡态（启动中 / 停止中）的到期毫秒时间戳
   transition_until    INTEGER,
   raw_json            TEXT    NOT NULL DEFAULT '{}',

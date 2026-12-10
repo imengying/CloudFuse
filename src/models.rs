@@ -102,6 +102,22 @@ pub fn local_hour(ms: i64, tz: &str) -> i64 {
     (ms + offset_ms).rem_euclid(86_400_000) / 3_600_000
 }
 
+/// 返回补偿窗口内最近一次 `HH:MM` 的时间戳（按 `tz` 本地时间解释）。
+///
+/// 用于「每日 HH:MM」这种简单定时：把目标时刻换算成今天/昨天的本地时间，
+/// 若落在当前时刻之后则回退一天，再判断是否仍在补偿窗口内。
+/// 调用方用「计划发生的时刻」去重，因此窗口比 Cron 间隔宽也不会重复执行。
+pub fn daily_occurrence_within(now: i64, tz: &str, target_minutes: u32, window_minutes: u32) -> Option<i64> {
+    let mut at = local_day_start_ms(now, tz) + i64::from(target_minutes) * 60_000;
+    if at > now {
+        at -= 86_400_000;
+    }
+    let elapsed_minutes = (now - at) / 60_000;
+    (0..=i64::from(window_minutes))
+        .contains(&elapsed_minutes)
+        .then_some(at)
+}
+
 /// 解析 `HH:MM` → 当天分钟数。
 pub fn parse_hhmm(value: &str) -> Option<u32> {
     let (h, m) = value.trim().split_once(':')?;
@@ -239,9 +255,15 @@ pub struct InstanceRow {
     pub keep_alive: i64,
     pub stop_mode: Option<String>,
     pub schedule_mode: Option<String>,
+    /// 每日定时（`simple` 模式）的 `HH:MM`。
+    pub schedule_start_time: Option<String>,
+    pub schedule_stop_time: Option<String>,
+    /// 五字段 Cron（`advanced` 模式）。
     pub schedule_start_cron: Option<String>,
     pub schedule_stop_cron: Option<String>,
     pub last_schedule_at: Option<i64>,
+    /// 最近一次**定时关机**的时间戳，供保活避让使用。
+    pub last_schedule_stop_at: Option<i64>,
     pub transition_until: Option<i64>,
     pub raw_json: String,
     pub updated_at: i64,
@@ -267,6 +289,23 @@ impl InstanceRow {
 
     pub fn keep_alive_enabled(&self) -> bool {
         self.keep_alive != 0
+    }
+
+    /// 停机模式（账号配置）。默认「节省停机」——与阿里云控制台默认一致，
+    /// 也是按量付费实例最省钱的选择。
+    pub fn stop_mode_enum(&self) -> crate::provider::aliyun::StopMode {
+        self.stop_mode
+            .as_deref()
+            .map(crate::provider::aliyun::StopMode::parse)
+            .unwrap_or(crate::provider::aliyun::StopMode::StopCharging)
+    }
+
+    /// 是否配置了任何定时策略。
+    pub fn has_schedule(&self) -> bool {
+        self.schedule_start_time.is_some()
+            || self.schedule_stop_time.is_some()
+            || self.schedule_start_cron.is_some()
+            || self.schedule_stop_cron.is_some()
     }
 
     /// 过渡态是否已过期（超过预计时间就该重新核实状态）。
@@ -1017,9 +1056,12 @@ mod tests {
             keep_alive: 0,
             stop_mode: None,
             schedule_mode: None,
+            schedule_start_time: None,
+            schedule_stop_time: None,
             schedule_start_cron: None,
             schedule_stop_cron: None,
             last_schedule_at: None,
+            last_schedule_stop_at: None,
             transition_until: None,
             raw_json: "{}".into(),
             updated_at: 0,
