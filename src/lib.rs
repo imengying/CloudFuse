@@ -764,14 +764,6 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
                             hint: Some("留空 = 监控所选区域内的全部实例；每行一个实例名"),
                             options: Vec::new(),
                         },
-                        ConfigField {
-                            key: "instance_quota_overrides",
-                            label: "实例额度覆盖（GB）",
-                            kind: "map_bytes",
-                            max: None,
-                            hint: Some("每行「实例名=GB」。仅在 API 未返回权威额度时需要"),
-                            options: Vec::new(),
-                        },
                     ],
                 },
             }
@@ -794,7 +786,10 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
             continue;
         };
         let caps = provider.capabilities();
-        let config = config_for_form(&account.provider_config, provider);
+        // 账号配置原样回传（表单据此回填）；单实例额度覆盖已收口到
+        // quota_rules.quota_override_bytes，不再需要 GB 换算副本。
+        let config: serde_json::Value =
+            serde_json::from_str(&account.provider_config).unwrap_or(serde_json::json!({}));
 
         let instances = app.db.list_instances(account.id).await.unwrap_or_default();
         let rules = app.db.list_quota_rules(account.id).await.unwrap_or_default();
@@ -851,43 +846,6 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
         timezone: app.timezone.clone(),
         dns_groups: groups_dto,
     })
-}
-
-/// 账号配置下发给表单前的整形。
-///
-/// 库内的额度覆盖存的是**字节**，但表单里用户填的是 GB。与其让前端
-/// 各写一遍 `bytes / 1e9`（乘错一次就是 1000 倍偏差），不如在这里补一份
-/// `instance_quota_overrides_gb`，前端直接回填。
-fn config_for_form(raw: &str, provider: ProviderId) -> serde_json::Value {
-    let mut value: serde_json::Value =
-        serde_json::from_str(raw).unwrap_or(serde_json::json!({}));
-    if provider != ProviderId::AwsLightsail {
-        return value;
-    }
-    let Some(map) = value
-        .get("instance_quota_overrides")
-        .and_then(|node| node.as_object())
-        .cloned()
-    else {
-        return value;
-    };
-    let gb: serde_json::Map<String, serde_json::Value> = map
-        .into_iter()
-        .filter_map(|(key, bytes)| {
-            let bytes = bytes.as_i64()?;
-            Some((
-                key,
-                serde_json::Value::from(view::bytes_to_gb(bytes)),
-            ))
-        })
-        .collect();
-    if let Some(object) = value.as_object_mut() {
-        object.insert(
-            "instance_quota_overrides_gb".into(),
-            serde_json::Value::Object(gb),
-        );
-    }
-    value
 }
 
 /// 实例 DTO。**电源相关字段只在能力允许时出现**，前端无需二次判断。
@@ -970,7 +928,10 @@ fn build_quotas(
             .and_then(|id| dns_groups.iter().find(|group| group.id == id));
         let dns_label = rule.map(|rule| rule.dns_label.clone()).unwrap_or_default();
         let label_for_record = if dns_label.trim().is_empty() {
-            dns::instance_label_to_record(&row.subject)
+            // 剥掉区域前缀：主键是 `region:name`，而 DNS 记录名里出现冒号
+            // 既不合法，也会让用户看到 `us-east-1-dns-2` 这种意外的名字。
+            let (_, instance_name) = provider::lightsail::split_key(&row.subject);
+            dns::instance_label_to_record(instance_name)
         } else {
             dns_label.clone()
         };
@@ -1069,7 +1030,11 @@ async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response
     }
 
     let ip = client_ip(&req).unwrap_or_else(|| "unknown".into());
-    let bucket = format!("ip:{}", blake3::hash(ip.as_bytes()).to_hex());
+    // 登录限流按 IP 分桶。存哈希而不是明文 IP：这张表只为计数，
+    // 留着明文等于额外保存一份用户身份信息。
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut hasher, ip.as_bytes());
+    let bucket = format!("ip:{}", hex::encode(sha2::Digest::finalize(hasher)));
     if !app
         .db
         .allow_login(&bucket, now_ms(), 10, 5 * 60_000)
@@ -1699,100 +1664,6 @@ async fn handle_delete_instance(
     .await
 }
 
-/// 读取账号各区域的配额与实际占用。
-///
-/// 同步执行：只读查询、单区域两次调用，放在请求里比排队更符合直觉
-/// （用户点「查看配额」就是想立刻看到）。
-async fn handle_quotas(app: &AppCtx, account_id: i64, req: &Request) -> worker::Result<Response> {
-    let Some(account) = app.db.get_account(account_id).await? else {
-        return error_response(404, "账号不存在");
-    };
-    let Some(provider) = account.provider_id() else {
-        return error_response(500, "账号的云厂商无效");
-    };
-    if !provider.capabilities().quota_query {
-        return error_with_code(
-            403,
-            format!("{} 不支持配额查询", provider.display_name()),
-            "capability_unsupported",
-        );
-    }
-    let runtime = match scheduler::build_runtime(&app.crypto, &account) {
-        Ok(runtime) => runtime,
-        Err(err) => return error_response(400, err.short()),
-    };
-
-    // 区域过滤：?region=xxx 只查一个区域
-    let params = query_map(req);
-    let only = query_str(&params, "region").map(str::to_string);
-
-    // 区域列表来自账号配置（只有光帆有多区域概念）
-    let regions: Vec<String> = match &runtime.ctx.config {
-        provider::ProviderConfig::Lightsail(config) => config.regions.clone(),
-        provider::ProviderConfig::Aliyun(_) => Vec::new(),
-    };
-
-    let mut out = Vec::new();
-    for region in &regions {
-        if let Some(filter) = &only
-            && filter != region
-        {
-            continue;
-        }
-        match runtime.client.read_quotas(region).await {
-            Ok(usage) => out.push(RegionQuotaOut {
-                region: usage.region,
-                vcpu_quota: usage.vcpu_quota,
-                vcpu_tier: usage.vcpu_tier,
-                static_ip_quota: usage.static_ip_quota,
-                static_ip_used: usage.static_ip_used,
-                static_ip_attached: usage.static_ip_attached,
-                static_ip_unattached: usage.static_ip_unattached,
-                instance_count: usage.instance_count,
-                error: None,
-            }),
-            // 单区域失败不影响其余区域：配额查询是「尽力而为」的
-            Err(err) => {
-                log_warn!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "quota_query_failed",
-                        "account_id": account_id,
-                        "region": region,
-                        "error": err.short(),
-                    })
-                );
-                out.push(RegionQuotaOut {
-                    region: region.clone(),
-                    vcpu_quota: None,
-                    vcpu_tier: None,
-                    static_ip_quota: None,
-                    static_ip_used: 0,
-                    static_ip_attached: 0,
-                    static_ip_unattached: 0,
-                    instance_count: 0,
-                    error: Some(err.short()),
-                });
-            }
-        }
-    }
-    ok(&out)
-}
-
-#[derive(serde::Serialize)]
-struct RegionQuotaOut {
-    region: String,
-    vcpu_quota: Option<f64>,
-    vcpu_tier: Option<String>,
-    static_ip_quota: Option<f64>,
-    static_ip_used: usize,
-    static_ip_attached: usize,
-    static_ip_unattached: usize,
-    instance_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
 async fn handle_schedule(
     app: &AppCtx,
     account_id: i64,
@@ -2109,7 +1980,6 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
         (Some("quota-rules"), Method::Put) => {
             handle_save_quota_rule(app, account_id, req).await
         }
-        (Some("quotas"), Method::Get) => handle_quotas(app, account_id, &req).await,
         (Some("instances"), _) => {
             let Some(instance_key) = segments.get(5) else {
                 return error_response(400, "缺少实例 ID");

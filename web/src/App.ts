@@ -25,7 +25,6 @@ import { openCreateAccount, openEditAccount } from '@/components/AccountForm'
 import { openQuotaEditor } from '@/components/QuotaEditor'
 import { openScheduleEditor } from '@/components/ScheduleEditor'
 import { openHistory } from '@/components/HistoryModal'
-import { openQuotas } from '@/components/QuotaPanel'
 import { openSettings } from '@/components/SettingsModal'
 import { openLogs } from '@/components/LogPanel'
 import { openDevices } from '@/components/SessionDevices'
@@ -56,7 +55,6 @@ export class App {
     onRotateIp: (account, instanceKey) => void this.rotateIp(account, instanceKey),
     onDeleteInstance: (account, instanceKey) =>
       void this.deleteInstance(account, instanceKey),
-    onQuotas: (account) => openQuotas(account),
     onSchedule: (account, instanceKey) => {
       const instance = account.instances.find((item) => item.key === instanceKey)
       const settings = store.get().settings

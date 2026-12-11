@@ -30,8 +30,6 @@ export interface Capabilities {
   ip_rotate: boolean
   /** 是否支持删除实例并释放关联的公网 IP。 */
   instance_delete: boolean
-  /** 是否能查询区域配额（vCPU / 静态 IP 上限）。 */
-  quota_query: boolean
   period_label: string
 }
 
@@ -49,7 +47,6 @@ export const CAPABILITY_BOOLEAN_KEYS = [
   'usage_split_in_out',
   'ip_rotate',
   'instance_delete',
-  'quota_query',
   'region_selector',
 ] as const satisfies readonly (keyof Capabilities)[]
 

@@ -18,12 +18,25 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { gzipSync } from 'node:zlib'
 
-/** Wasm 原始体积上限（含多云 Provider、croner、AES-GCM）。 */
-const WASM_MAX_BYTES = 4.0 * 1024 * 1024
-/** Wasm gzip 后上限（Workers 按未压缩计入配额，但传输与冷启动看这个）。 */
-const WASM_GZIP_MAX_BYTES = 1.4 * 1024 * 1024
-/** 首屏 JS 上限（ECharts 与图标是动态分包，不计入）。 */
-const WEB_FIRST_SCREEN_MAX_BYTES = 180 * 1024
+/**
+ * Wasm 原始体积上限（含多云 Provider、croner、AES-GCM）。
+ *
+ * 2026-12 实测 1374.6 KiB（移除 blake3、Service Quotas 之后），
+ * 按上浮约 12% 锁定为 1540 KiB。
+ */
+const WASM_MAX_BYTES = 1540 * 1024
+/**
+ * Wasm gzip 后上限（Workers 按未压缩计入配额，但传输与冷启动看这个）。
+ *
+ * 2026-12 实测 481.3 KiB，按上浮约 12% 锁定为 540 KiB。
+ */
+const WASM_GZIP_MAX_BYTES = 540 * 1024
+/**
+ * 首屏 JS 上限（ECharts 与图标是动态分包，不计入）。
+ *
+ * 2026-12 实测 20.5 KiB，按上浮约 15% 锁定为 24 KiB。
+ */
+const WEB_FIRST_SCREEN_MAX_BYTES = 24 * 1024
 /** 平台硬上限：未压缩 Worker 包体。 */
 const WORKER_BUNDLE_MAX_BYTES = 64 * 1024 * 1024
 

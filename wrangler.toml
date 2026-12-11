@@ -62,11 +62,16 @@ crons = ["*/5 * * * *"]
 binding = "TASKS"
 queue = "cloudfuse-tasks"
 
+# 免费版每天只有 10,000 次队列操作，重试风暴会很快把它耗尽。
+# max_batch_size = 1：每条消息处理一个账号，独享单次调用的 CPU 与子请求预算。
+# max_retries = 2：只对瞬时失败重试；再多的重试对「凭据无效」这类
+# 确定性失败毫无意义，只会白烧额度。
+# 不配置 message_retention_seconds：免费版固定 24 小时，不可自定义。
 [[queues.consumers]]
 queue = "cloudfuse-tasks"
 max_batch_size = 1
 max_batch_timeout = 1
-max_retries = 3
+max_retries = 2
 retry_delay = 60
 max_concurrency = 2
 dead_letter_queue = "cloudfuse-tasks-dlq"

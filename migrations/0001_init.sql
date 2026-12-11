@@ -40,7 +40,9 @@ CREATE TABLE settings (
 -- ---------------------------------------------------------------------------
 CREATE TABLE accounts (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
-  provider        TEXT NOT NULL CHECK (provider IN ('aliyun_cdt', 'aws_lightsail')),
+  -- 合法取值由 Rust 侧 ProviderId::parse 强校验；这里不加 CHECK，
+  -- 否则每接入一家新云厂商都要改迁移，而迁移一旦执行过就不能改。
+  provider        TEXT NOT NULL,
   name            TEXT NOT NULL,
   -- Base64(12B nonce ‖ AES-256-GCM 密文 ‖ 16B tag)，AAD 绑定 provider 与用途
   credentials_enc TEXT NOT NULL,
@@ -115,8 +117,8 @@ CREATE INDEX idx_instances_region ON instances (account_id, region);
 -- 不覆盖用户已保存的值。
 --
 -- over_limit_action 的取值合法性由 Rust 按能力矩阵校验：
---   aliyun_cdt    notify_only | stop_and_notify
---   aws_lightsail notify_only | withdraw_dns
+--   aliyun_cdt    notify_only | stop_and_notify | withdraw_dns
+--   aws_lightsail notify_only | stop_and_notify | withdraw_dns
 -- ---------------------------------------------------------------------------
 CREATE TABLE quota_rules (
   account_id          INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
@@ -133,7 +135,9 @@ CREATE TABLE quota_rules (
   -- DDNS 联动：dns_enabled 为 1 时，该主体会以 dns_label 发布到 dns_group_id 指定的分组。
   dns_enabled         INTEGER NOT NULL DEFAULT 0,
   -- 指向 dns_groups.id。NULL = 尚未选择分组（UI 显示「未选择」，不发布任何记录）。
-  dns_group_id        INTEGER,
+  -- 分组被删除时置空（而不是级联删规则）：用户可能只是误删分组，
+  -- 规则本身（阈值 / 动作）不该跟着消失。
+  dns_group_id        INTEGER REFERENCES dns_groups (id) ON DELETE SET NULL,
   -- 记录名（不含分组域名）。空串 = 用实例名派生。
   dns_label           TEXT    NOT NULL DEFAULT '',
   created_at          INTEGER NOT NULL,
@@ -248,7 +252,7 @@ CREATE TABLE dns_records (
   account_id   INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
   scope        TEXT    NOT NULL CHECK (scope IN ('account', 'instance')),
   subject      TEXT    NOT NULL DEFAULT '',
-  group_id     INTEGER,
+  group_id     INTEGER REFERENCES dns_groups (id) ON DELETE SET NULL,
   zone_id      TEXT    NOT NULL DEFAULT '',
   name         TEXT    NOT NULL DEFAULT '',
   record_id    TEXT,

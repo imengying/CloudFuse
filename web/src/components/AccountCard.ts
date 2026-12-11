@@ -28,7 +28,6 @@ export interface AccountCardHandlers {
   onSchedule: (account: AccountOverview, instanceKey: string) => void
   onRotateIp: (account: AccountOverview, instanceKey: string) => void
   onDeleteInstance: (account: AccountOverview, instanceKey: string) => void
-  onQuotas: (account: AccountOverview) => void
   onDelete: (account: AccountOverview) => void
 }
 
@@ -106,10 +105,6 @@ function header(account: AccountOverview, handlers: AccountCardHandlers): HTMLEl
       'div',
       { class: 'card-actions' },
       topIcon('刷新', icons.refresh, () => void refreshAccount(account.id)),
-      // 配额查询：仅 quota_query 的厂商
-      can(caps, 'quota_query')
-        ? topIcon('配额', icons.chart, () => handlers.onQuotas(account))
-        : null,
       // 仅 scheduled_power 的厂商显示「DNS 同步」入口（DNS 是唯一熔断手段）
       can(caps, 'dns_linkage')
         ? topIcon('设置', icons.settings, () => handlers.onQuotaEdit(account, account.quotas[0]))

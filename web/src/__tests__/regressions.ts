@@ -180,7 +180,6 @@ const ALIYUN_CAPS = {
   region_selector: false,
   ip_rotate: false,
   instance_delete: false,
-  quota_query: false,
   period_label: '北京时间账期',
 }
 
@@ -199,7 +198,6 @@ const AWS_CAPS = {
   region_selector: true,
   ip_rotate: true,
   instance_delete: true,
-  quota_query: true,
   period_label: 'UTC 自然月',
 }
 
@@ -389,7 +387,6 @@ const noopHandlers = {
   onSchedule: () => {},
   onRotateIp: () => {},
   onDeleteInstance: () => {},
-  onQuotas: () => {},
   onDelete: () => {},
 }
 

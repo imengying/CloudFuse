@@ -339,11 +339,7 @@ pub async fn execute(
 
             let rotated = runtime
                 .client
-                .rotate_ip(
-                    instance_key,
-                    &instance.region,
-                    instance.static_ip_name.as_deref(),
-                )
+                .rotate_ip(instance_key, &instance.region)
                 .await
                 .map_err(|e| e.short())?;
 

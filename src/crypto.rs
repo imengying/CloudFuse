@@ -16,7 +16,7 @@
 //!    `HttpOnly; Secure; SameSite=Strict` Cookie 使用。
 //!
 //! `MASTER_KEY` 的解析容错：64 字符 Hex、Base64、或恰好 32 字节的原始字符串；
-//! 其它长度经 `blake3::derive_key` 确定性拉伸成 32 字节，避免部署时因长度
+//! 其它长度经 HMAC-SHA256 确定性拉伸成 32 字节，避免部署时因长度
 //! 不对直接 500，但**强烈建议**使用 Hex/Base64。
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -25,7 +25,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 /// 会话 Cookie 名称。
 pub const SESSION_COOKIE: &str = "cloudfuse_session";
@@ -104,7 +104,7 @@ impl MasterKey {
     /// 从环境变量文本解析主密钥。
     ///
     /// 支持（按顺序尝试）：64 字符 Hex、Base64（标准/无填充/URL-safe）、
-    /// 恰好 32 字节的原始文本。其它长度用 `blake3::derive_key` 拉伸。
+    /// 恰好 32 字节的原始文本。其它长度用 HMAC-SHA256 拉伸。
     pub fn parse(raw: &str) -> Result<Self, CryptoError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -149,8 +149,15 @@ impl MasterKey {
                 "长度不足 16 字节；请提供 64 字符 Hex 或 32 字节 Base64".to_string(),
             ));
         }
-        let derived = blake3::derive_key("cloudfuse/master-key/v1", raw_bytes);
-        Ok(Self { bytes: derived })
+        // 用 HMAC-SHA256 做确定性拉伸：域分离标签作 key、原始字节作消息。
+        // 与专用 KDF 同样满足「不同用途互不串扰」，但不需要为摘要算法
+        // 多带一个依赖。
+        let mut mac = <HmacSha256 as KeyInit>::new_from_slice(b"cloudfuse/master-key/v1")
+            .expect("HMAC 接受任意长度密钥");
+        mac.update(raw_bytes);
+        Ok(Self {
+            bytes: mac.finalize().into_bytes().into(),
+        })
     }
 
     pub fn from_optional(raw: Option<String>) -> Result<Self, CryptoError> {
@@ -324,9 +331,12 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// 先哈希为固定 32 字节再做常量时间比较，避免因字符串长度不等提前返回而暴露凭据长度。
 pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
-    let ha = blake3::hash(a.as_bytes());
-    let hb = blake3::hash(b.as_bytes());
-    constant_time_eq(ha.as_bytes(), hb.as_bytes())
+    let digest = |value: &str| -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(value.as_bytes());
+        hasher.finalize().into()
+    };
+    constant_time_eq(&digest(a), &digest(b))
 }
 
 // ===========================================================================

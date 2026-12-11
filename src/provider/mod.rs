@@ -86,7 +86,6 @@ impl ProviderId {
                 region_selector: false,
                 ip_rotate: false,
                 instance_delete: false,
-                quota_query: false,
                 period_label: "北京时间账期",
             },
             // AWS 光帆：实例级套餐配额。
@@ -108,7 +107,6 @@ impl ProviderId {
                 region_selector: true,
                 ip_rotate: true,
                 instance_delete: true,
-                quota_query: true,
                 period_label: "UTC 自然月",
             },
         }
@@ -165,8 +163,6 @@ pub struct Capabilities {
     pub ip_rotate: bool,
     /// 是否支持删除实例并释放关联的公网 IP。
     pub instance_delete: bool,
-    /// 是否能查询区域配额（vCPU / 静态 IP 上限）。
-    pub quota_query: bool,
     pub period_label: &'static str,
 }
 
@@ -647,12 +643,14 @@ impl ProviderClient {
         period: &BillingPeriod,
         instances: &[InstanceDescriptor],
         discovery_error: Option<&ProviderError>,
+        needs_full_month: &std::collections::HashSet<String>,
     ) -> Result<Vec<UsageReading>, ProviderError> {
         match self {
             // 阿里云是账号级配额，用量与实例列表无关
             ProviderClient::Aliyun(c) => c.read_usage(period).await,
             ProviderClient::Lightsail(c) => {
-                c.read_usage(period, instances, discovery_error).await
+                c.read_usage(period, instances, discovery_error, needs_full_month)
+                    .await
             }
         }
     }
@@ -673,13 +671,10 @@ impl ProviderClient {
         &self,
         instance_key: &str,
         region: &str,
-        old_static_ip_name: Option<&str>,
     ) -> Result<RotatedIp, ProviderError> {
         match self {
             ProviderClient::Aliyun(_) => Err(ProviderError::Unsupported("更换公网 IP")),
-            ProviderClient::Lightsail(c) => {
-                c.rotate_ip(instance_key, region, old_static_ip_name).await
-            }
+            ProviderClient::Lightsail(c) => c.rotate_ip(instance_key, region).await,
         }
     }
 
@@ -692,14 +687,6 @@ impl ProviderClient {
         match self {
             ProviderClient::Aliyun(_) => Err(ProviderError::Unsupported("删除实例")),
             ProviderClient::Lightsail(c) => c.delete_instance(instance_key, region).await,
-        }
-    }
-
-    /// 读取区域配额与实际占用。
-    pub async fn read_quotas(&self, region: &str) -> Result<QuotaUsage, ProviderError> {
-        match self {
-            ProviderClient::Aliyun(_) => Err(ProviderError::Unsupported("配额查询")),
-            ProviderClient::Lightsail(c) => c.read_quotas(region).await,
         }
     }
 
@@ -731,26 +718,6 @@ pub struct StaticIp {
     pub ip_address: String,
     /// 绑定的实例名；未绑定为 `None`。
     pub attached_to: Option<String>,
-}
-
-/// 区域配额与实际占用。
-///
-/// 配额值可能为 `None`：新账号或受限账号查不到可调整配额，
-/// 这时界面显示「未知」比报错更有用。
-#[derive(Debug, Clone, PartialEq)]
-pub struct QuotaUsage {
-    pub region: String,
-    /// vCPU 上限（社区说的 5V / 8V / 32V）。
-    pub vcpu_quota: Option<f64>,
-    /// 静态 IP 上限。
-    pub static_ip_quota: Option<f64>,
-    /// 已分配的静态 IP 数（绑定与未绑定都算，两者都占配额）。
-    pub static_ip_used: usize,
-    pub static_ip_attached: usize,
-    pub static_ip_unattached: usize,
-    pub instance_count: usize,
-    /// `vcpu_quota` 的展示标签，例如 `8V`。
-    pub vcpu_tier: Option<String>,
 }
 
 /// 删除实例的结果。
@@ -787,6 +754,20 @@ pub struct BillingPeriod {
 impl BillingPeriod {
     pub fn contains(&self, at_ms: i64) -> bool {
         (self.start_ms..self.end_ms).contains(&at_ms)
+    }
+
+    /// `at_ms` 所在**计费日**的零点（毫秒）。
+    ///
+    /// 天桶必须按计费口径切分，而不是一律按 UTC 零点：阿里云 CDT 按北京时间
+    /// （UTC+8）零点计费，用 UTC 切分会让北京时间每月 1 日 00:00–08:00 的
+    /// 采样落进**上个月**的桶里 —— 图表上那个点既属于错误的账期，
+    /// 又会和 12 月 1 日的另一个点互相覆盖。
+    pub fn day_start_ms(&self, at_ms: i64) -> i64 {
+        // 账期边界本身就是按计费口径算出来的，所以用「从账期起点数整天」
+        // 得到的零点天然与计费日对齐，不需要再引入时区换算。
+        const DAY_MS: i64 = 86_400_000;
+        let offset = at_ms - self.start_ms;
+        self.start_ms + offset.div_euclid(DAY_MS) * DAY_MS
     }
 }
 
@@ -829,6 +810,72 @@ pub fn decrypt_credentials(
         ProviderId::AwsLightsail => serde_json::from_str::<lightsail::LightsailCredentials>(&json)
             .map(Credentials::Lightsail)
             .map_err(|e| ProviderError::Config(format!("AWS 凭据格式错误：{e}"))),
+    }
+}
+
+
+#[cfg(test)]
+mod billing_period_tests {
+    use super::*;
+
+    /// 北京时间 2026-12-01 00:30 = UTC 2026-11-30 16:30。
+    ///
+    /// 按 UTC 切天桶会把它算进 11 月 —— 那个点既属于错误的账期，
+    /// 又会和 12 月 1 日的另一个点互相覆盖。
+    const BEIJING_DEC_1_0030: i64 = 1_796_056_200_000;
+    /// 北京时间 2026-12-01 00:00 = UTC 2026-11-30 16:00。
+    const BEIJING_DEC_1_0000: i64 = 1_796_054_400_000;
+
+    #[test]
+    fn aliyun_day_start_follows_beijing_midnight() {
+        let period = aliyun::billing_period(BEIJING_DEC_1_0030);
+        assert_eq!(period.key, "2026-12", "北京时间 12 月 1 日 00:30 属于 12 月账期");
+        assert_eq!(
+            period.day_start_ms(BEIJING_DEC_1_0030),
+            BEIJING_DEC_1_0000,
+            "天桶必须落在北京时间零点，而不是 UTC 零点"
+        );
+        // 同一计费日内的其它时刻都落同一个桶
+        assert_eq!(
+            period.day_start_ms(BEIJING_DEC_1_0000 + 20 * 3_600_000),
+            BEIJING_DEC_1_0000,
+            "同一天内多次采样只留一个点"
+        );
+        // 跨计费日必须换桶，否则每日曲线只有一个点
+        assert_ne!(
+            period.day_start_ms(BEIJING_DEC_1_0000 + 86_400_000),
+            BEIJING_DEC_1_0000
+        );
+    }
+
+    #[test]
+    fn aliyun_day_start_never_crosses_into_previous_period() {
+        let period = aliyun::billing_period(BEIJING_DEC_1_0030);
+        // 账期首日之前一刻仍属上月账期，但它的天桶不能早于本月起点
+        let first_instant = period.start_ms;
+        assert_eq!(period.day_start_ms(first_instant), period.start_ms);
+        assert_eq!(
+            period.day_start_ms(first_instant + 86_400_000 - 1),
+            period.start_ms,
+            "同一天内的采样都落同一个桶"
+        );
+    }
+
+    #[test]
+    fn lightsail_day_start_follows_utc_midnight() {
+        // UTC 2026-12-01 00:30
+        let at = 1_796_085_000_000;
+        let period = lightsail::billing_period(at);
+        assert_eq!(period.key, "2026-12");
+        assert_eq!(period.day_start_ms(at), 1_796_083_200_000, "UTC 零点");
+    }
+
+    #[test]
+    fn day_start_advances_by_whole_days() {
+        let period = lightsail::billing_period(1_796_083_200_000);
+        let d0 = period.day_start_ms(period.start_ms);
+        let d1 = period.day_start_ms(period.start_ms + 86_400_000);
+        assert_eq!(d1 - d0, 86_400_000, "相邻计费日相差整一天");
     }
 }
 

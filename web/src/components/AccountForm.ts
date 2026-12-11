@@ -171,45 +171,6 @@ function renderForm(
       return field(item.label, textarea, item.hint)
     }
 
-    // 每行「名称=GB」：额度在界面上按 GB 填，后端要的是字节
-    if (item.kind === 'map_bytes') {
-      const existingMap =
-        previous[item.key] && typeof previous[item.key] === 'object'
-          ? (previous[item.key] as Record<string, number>)
-          : {}
-      const textarea = el('textarea', {
-        class: 'input textarea',
-        rows: '3',
-        placeholder: 'web-1=1000',
-      })
-      // 输入按 GB 处理，直接提交给 `instance_quota_overrides_gb`：
-      // 字节换算由后端完成，前端不乘 10^9。
-      const textareaKey =
-        item.key === 'instance_quota_overrides' ? 'instance_quota_overrides_gb' : item.key
-      // 回填优先取后端算好的 GB 版本（后端会补这个字段），不再自己除
-      const gbSource =
-        item.key === 'instance_quota_overrides' && previous.instance_quota_overrides_gb
-          ? (previous.instance_quota_overrides_gb as Record<string, number>)
-          : existingMap
-      textarea.value = Object.entries(gbSource)
-        .map(([key, value]) => `${key}=${Math.round(Number(value))}`)
-        .join('\n')
-      configValues[textareaKey] = gbSource
-      textarea.addEventListener('input', () => {
-        const map: Record<string, number> = {}
-        for (const line of textarea.value.split('\n')) {
-          const [rawKey, rawGb] = line.split('=').map((part) => part.trim())
-          if (!rawKey) continue
-          const gb = Number(rawGb)
-          // 非法数值直接忽略：宁可少覆盖一个，也不要把额度算成 0
-          if (!Number.isFinite(gb) || gb <= 0) continue
-          map[rawKey] = gb
-        }
-        configValues[textareaKey] = map
-      })
-      return field(item.label, textarea, item.hint)
-    }
-
     if (item.kind === 'select') {
       // 候选项完全由后端下发，前端不硬编码任何厂商选项
       const select = selectInput(

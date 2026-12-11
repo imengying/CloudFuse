@@ -128,8 +128,31 @@ pub async fn collect_account(
     // -------------------------------------------------------------------
     // 2. 用量
     // -------------------------------------------------------------------
+    // 哪些实例需要整月拉取：账本尚未覆盖月初（月中新加 / 长时间断采）。
+    // 7 天回溯窗口够不到月初时，本账期累计会漏掉月初那段流量。
+    let mut needs_full_month = std::collections::HashSet::new();
+    for instance in &instances {
+        if ctx.provider.capabilities().quota_scope != QuotaScope::Instance {
+            break;
+        }
+        let earliest = db
+            .ledger_earliest_day(ctx.id, QuotaScope::Instance, &instance.key, &period.key)
+            .await
+            .unwrap_or(None);
+        let period_first_day = crate::models::local_date(period.start_ms, "UTC");
+        // 无账本记录，或最早一行晚于账期首日 → 需要补齐月初
+        if earliest.as_deref().is_none_or(|day| day > period_first_day.as_str()) {
+            needs_full_month.insert(instance.key.clone());
+        }
+    }
+
     match client
-        .read_usage(&period, &instances, discovery_error.as_ref())
+        .read_usage(
+            &period,
+            &instances,
+            discovery_error.as_ref(),
+            &needs_full_month,
+        )
         .await
     {
         Ok(readings) => {
@@ -300,19 +323,21 @@ async fn persist_instances(
         if let Err(err) = db.upsert_instance(ctx.id, instance, &raw, now).await {
             log_error!("实例快照写入失败：{err}");
         }
-        // 新实例补默认规则（不覆盖已有配置）
-        let scope = ctx.provider.capabilities().quota_scope;
-        let default_threshold = default_threshold_for(ctx, scope);
-        let _ = db
-            .ensure_quota_rule(
-                ctx.id,
-                scope,
-                &instance.key,
-                &instance_label(instance),
-                default_threshold,
-                now,
-            )
-            .await;
+        // 新实例补默认规则（不覆盖已有配置）。判定见 `should_seed_instance_rule`。
+        if should_seed_instance_rule(ctx.provider) {
+            let scope = QuotaScope::Instance;
+            let default_threshold = default_threshold_for(ctx, scope);
+            let _ = db
+                .ensure_quota_rule(
+                    ctx.id,
+                    scope,
+                    &instance.key,
+                    &instance_label(instance),
+                    default_threshold,
+                    now,
+                )
+                .await;
+        }
     }
     // 已释放的实例：清掉快照，但**保留**用量历史与配额规则
     //（用户可能只是想暂时不监控，删除记录会让图表断档）。
@@ -321,6 +346,16 @@ async fn persist_instances(
     {
         log_error!("实例快照清理失败：{err}");
     }
+}
+
+/// 是否要为这台实例补一条 `quota_rules` 默认行。
+///
+/// **只有实例级配额的厂商才补**。账号级厂商（阿里云 CDT）的配额主体是
+/// `(account, '')` 或 `(account, pool)`，把 `instance.key`（`i-xxxx`）当
+/// subject 写进去会造出一条永远匹配不到任何读数、也永远不会被阈值逻辑
+/// 评估的孤儿规则 —— 它在界面上还会显示成一个可编辑的配额行。
+fn should_seed_instance_rule(provider: crate::provider::ProviderId) -> bool {
+    provider.capabilities().quota_scope == QuotaScope::Instance
 }
 
 fn default_threshold_for(ctx: &AccountContext, scope: QuotaScope) -> i64 {
@@ -374,9 +409,9 @@ async fn persist_usage(
         )
         .await;
 
-    // 图表：小时桶用整点，天桶用当地零点（按账期口径由 period 决定）
+    // 图表：小时桶用整点，天桶用**计费日**零点（由 period 按厂商口径给出）
     let hour_bucket = now / 3_600_000 * 3_600_000;
-    let day_bucket = day_bucket(now);
+    let day_bucket = period.day_start_ms(now);
     let used = update.used_bytes;
     let _ = db
         .upsert_history(
@@ -402,16 +437,6 @@ async fn persist_usage(
             quota_bytes,
         )
         .await;
-}
-
-/// 天桶的时间戳：**当天零点**（UTC）。
-///
-/// 原先取「账期首日零点」，结果整月所有采样都落在同一个时间戳上、
-/// 互相覆盖 —— 图表里永远只有一个点，等于没有每日历史。
-/// 累计值本身就是「账期内累计」，配合每天一个锚点才能画出累积曲线。
-fn day_bucket(now: i64) -> i64 {
-    const DAY: i64 = 86_400_000;
-    now.div_euclid(DAY) * DAY
 }
 
 fn instance_label(instance: &InstanceDescriptor) -> String {
@@ -524,8 +549,17 @@ pub async fn should_alert_collect_failure(db: &Db, account_id: i64, now: i64) ->
 }
 
 /// 记录采集失败（去重键按天）。
+///
+/// 「天」按用户配置的时区切分：去重键决定同一天内只告警一次，
+/// 用写死的时区会让跨时区用户的一天从他们不预期的时刻开始。
 pub async fn record_collect_failure(db: &Db, account_id: i64, detail: &str, now: i64) {
-    let day = crate::models::local_date(now, crate::models::DEFAULT_TIMEZONE);
+    let tz = db
+        .get_setting(crate::models::setting_key::TIMEZONE)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| crate::models::DEFAULT_TIMEZONE.to_string());
+    let day = crate::models::local_date(now, &tz);
     let _ = db
         .add_event(
             Some(account_id),
@@ -553,6 +587,19 @@ mod tests {
             status: InstanceStatus::Running,
             ..InstanceDescriptor::default()
         }
+    }
+
+    #[test]
+    fn account_scope_providers_never_seed_instance_rules() {
+        // 阿里云是账号级配额：写实例级规则会造出永远不会被评估的孤儿行
+        assert!(
+            !should_seed_instance_rule(ProviderId::AliyunCdt),
+            "账号级配额厂商不得按实例补 quota_rules"
+        );
+        assert!(
+            should_seed_instance_rule(ProviderId::AwsLightsail),
+            "实例级配额厂商应为新实例补默认规则"
+        );
     }
 
     #[test]
@@ -623,24 +670,6 @@ mod tests {
         );
         assert_eq!(subjects.len(), 2);
         assert_eq!(subjects[0].scope, QuotaScope::Instance);
-    }
-
-    #[test]
-    fn day_bucket_changes_per_day_not_per_period() {
-        // 同一天内多次采样落同一个桶（当天覆盖写，只留一个点）
-        let morning = 1_796_083_200_000; // 2026-12-01T00:00:00Z
-        let evening = morning + 20 * 3_600_000;
-        assert_eq!(day_bucket(morning), day_bucket(evening));
-
-        // **不同天必须落不同桶** —— 这是「每日流量」能画出来的前提。
-        // 早先按账期首日做锚点，整月只有一个点，图表实际上没有历史。
-        let next_day = morning + 24 * 3_600_000;
-        assert_ne!(
-            day_bucket(morning),
-            day_bucket(next_day),
-            "跨天必须产生新的天桶，否则每日曲线只有一个点"
-        );
-        assert_eq!(day_bucket(morning), morning);
     }
 
     #[test]

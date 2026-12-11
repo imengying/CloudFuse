@@ -2,12 +2,16 @@
 //!
 //! 三条自动化链路，**全部受能力矩阵门控**：
 //!
-//! | 链路 | 能力要求 | AWS 光帆 |
-//! |---|---|---|
-//! | 配额阈值告警 | 阈值告警（所有厂商） | ✅ |
-//! | 阈值自动停机 | `threshold_stop` | ❌ 不执行 |
-//! | 定时开关机 | `scheduled_power` | ❌ 不执行 |
-//! | 阈值摘除 DNS | `threshold_dns_withdraw` | ✅ |
+//! | 链路 | 能力要求 | 阿里云 CDT | AWS 光帆 |
+//! |---|---|---|---|
+//! | 配额阈值告警 | 阈值告警（所有厂商） | ✅ | ✅ |
+//! | 阈值自动停机 | `threshold_stop` | ✅ | ✅ |
+//! | 阈值摘除 DNS | `threshold_dns_withdraw` | ✅ | ✅ |
+//! | 定时开关机 | `scheduled_power` | ✅ | ❌ 不执行 |
+//!
+//! 光帆**不做定时开关机**：它没有可靠的定时语义，误触发会直接打断业务。
+//! 但**超量停机是支持的** —— 光帆额度用完后不会自动停，而是按 GB 继续计费，
+//! 停机是唯一能真正止损的动作。
 //!
 //! 不支持的链路在**进入任何网络调用之前**被跳过，计入
 //! [`CronReport::skipped_unsupported`]，不产生告警噪音。
@@ -15,7 +19,7 @@
 //! ## 为什么把「能力判断」和「执行」分开
 //!
 //! 判断写成纯函数（[`due_schedule`]、[`dns_wants_published`]），执行才碰网络。
-//! 这样「AWS 永远不会被下发启停指令」可以被单测钉死，而不依赖集成测试。
+//! 这样「光帆永远不会被下发定时启停指令」可以被单测钉死，而不依赖集成测试。
 
 pub mod cron;
 
@@ -1602,9 +1606,13 @@ pub async fn load_dns_binding(
     if !group.configured() {
         return None;
     }
-    // 记录名留空时用实例名派生，符合「点了开关就能用」的默认预期
+    // 记录名留空时用实例名派生，符合「点了开关就能用」的默认预期。
+    //
+    // 派生时必须剥掉区域前缀：主键是 `region:name`，而 DNS 记录名里
+    // 出现冒号既不合法也会让用户看到 `us-east-1-dns-2` 这种意外的名字。
     let label = if rule.dns_label.trim().is_empty() {
-        crate::dns::instance_label_to_record(subject)
+        let (_, instance_name) = crate::provider::lightsail::split_key(subject);
+        crate::dns::instance_label_to_record(instance_name)
     } else {
         rule.dns_label.clone()
     };

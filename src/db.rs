@@ -1016,6 +1016,38 @@ impl Db {
             .unwrap_or((0, 0)))
     }
 
+    /// 某主体在本账期账本里**最早**的日期（`YYYY-MM-DD`），无记录时为 `None`。
+    ///
+    /// 用来判断「账本是否已经覆盖月初」：月中新加的实例、或长时间断采之后，
+    /// 账本最早一行会晚于账期首日 —— 这时 7 天回溯窗口够不到月初，
+    /// 必须整月拉取，否则本账期累计会漏掉月初那段。
+    pub async fn ledger_earliest_day(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        period: &str,
+    ) -> worker::Result<Option<String>> {
+        #[derive(serde::Deserialize)]
+        struct DayRow {
+            day: Option<String>,
+        }
+        let prefix = format!("{period}-%");
+        let row = self
+            .query_first::<DayRow>(
+                "SELECT MIN(day) AS day FROM usage_ledger
+                 WHERE account_id = ? AND scope = ? AND subject = ? AND day LIKE ?",
+                &[
+                    j_i64(account_id),
+                    j_text(scope.as_str()),
+                    j_text(subject),
+                    j_text(&prefix),
+                ],
+            )
+            .await?;
+        Ok(row.and_then(|row| row.day))
+    }
+
     // =======================================================================
     // balances（仅余额可查的厂商）
     // =======================================================================
