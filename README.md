@@ -116,8 +116,7 @@
       "Effect": "Allow",
       "Action": [
         "lightsail:GetInstances",
-        "lightsail:GetInstanceMetricData",
-        "lightsail:GetRegions"
+        "lightsail:GetInstanceMetricData"
       ],
       "Resource": "*"
     }
@@ -126,6 +125,9 @@
 ```
 
 > 光帆不需要 `StartInstance` / `StopInstance` —— 本工具也不会调用它们。
+>
+> 也不需要显式授予 STS：`sts:GetCallerIdentity` **不需要任何 IAM 权限**即可调用，
+> 用于识别「这是哪个 AWS 账号」（Lightsail 的任何响应里都没有账号 ID）。
 
 2. 在面板里填 Access Key / Secret（STS 临时凭据可额外填 Session Token），
    并勾选需要监控的区域（最多 8 个）。

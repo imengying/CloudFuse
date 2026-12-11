@@ -299,7 +299,11 @@ function awsAccount(): AccountOverview {
         instance_count: 2,
         percent: 85,
         over: false,
-        note: 'us-east-1 同套餐 2 台共享 2.00 TB 额度，已用 1.70 TB（85%）：接近超额计费线',
+        usd_per_gb: 0.09,
+        price_exact: true,
+        overage_spent_usd: 0,
+        overage_projected_usd: 0,
+        note: 'us-east-1 同套餐 2 台共享 2.00 TB 额度，已用 1.70 TB（85%）：接近超额计费线（约 $0.09/GB）',
       },
     ],
     quotas: [
@@ -466,12 +470,67 @@ test('池超额时旁注用告警语气', () => {
       instance_count: 1,
       percent: 120,
       over: true,
-      note: 'us-east-1 同套餐 1 台共享 1.00 TB 额度，已用 1.20 TB：超出部分正在计超额费',
+      usd_per_gb: 0.09,
+      price_exact: true,
+      overage_spent_usd: 18,
+      overage_projected_usd: 36,
+      note: 'us-east-1 同套餐 1 台共享 1.00 TB 额度，已用 1.20 TB：超出 200 GB，已产生约 $18.00（约 $0.09/GB）',
     },
   ]
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
-  assert.ok(text.includes('正在计超额费'), '超额时必须明确说明正在产生费用')
+  assert.ok(text.includes('已产生约 $18.00'), '超额时必须说明已经花了多少钱')
+  assert.ok(text.includes('$0.09/GB'), '必须给出计价依据，否则用户无法核对')
   assert.ok(text.includes('⚠️'), '超额时应带告警符号')
+})
+
+/**
+ * 「现在没超、但照这个速度会超」是这个项目最有价值的一条预警：
+ * 等池真的超了，钱已经花了。
+ */
+test('池未超额但预测会超额时也要提示', () => {
+  const account = awsAccount()
+  account.region_pools = [
+    {
+      region: 'ap-southeast-2',
+      bundle_id: 'nano_3_0',
+      quota_bytes: 1_000_000_000_000,
+      used_bytes: 600_000_000_000,
+      instance_count: 1,
+      percent: 60,
+      over: false,
+      usd_per_gb: 0.17,
+      price_exact: true,
+      overage_spent_usd: 0,
+      overage_projected_usd: 20.4,
+      note: 'ap-southeast-2 同套餐 1 台共享 1.00 TB 额度，已用 600 GB（60%）：按当前速度月末约 1.20 TB，预计超额约 $20.40（约 $0.17/GB）',
+    },
+  ]
+  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(text.includes('预计超额约 $20.40'), '应按速度预警，而不只是报当前值')
+  assert.ok(text.includes('$0.17/GB'), '悉尼单价与美东不同，必须按区域取价')
+  assert.ok(text.includes('⚠️'), '预测会花钱时也要醒目')
+})
+
+test('池在额度内且无预测时不带告警符号', () => {
+  const account = awsAccount()
+  account.region_pools = [
+    {
+      region: 'us-east-1',
+      bundle_id: 'nano_3_0',
+      quota_bytes: 1_000_000_000_000,
+      used_bytes: 100_000_000_000,
+      instance_count: 1,
+      percent: 10,
+      over: false,
+      usd_per_gb: 0.09,
+      price_exact: true,
+      overage_spent_usd: 0,
+      overage_projected_usd: 0,
+      note: 'us-east-1 同套餐 1 台共享 1.00 TB 额度，已用 100 GB（约 $0.09/GB）',
+    },
+  ]
+  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(!text.includes('⚠️'), '正常情况下不要每天喊狼来了')
 })
 
 test('无池数据时不渲染旁注', () => {

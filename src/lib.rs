@@ -326,6 +326,14 @@ struct RegionPoolOut {
     percent: Option<f64>,
     /// 池已超出额度 —— 此时**超额费已经产生**，与单实例是否超限无关。
     over: bool,
+    /// 超额单价（USD / GB）。
+    usd_per_gb: f64,
+    /// 单价是否对该区域精确匹配（`false` 表示用了兜底价）。
+    price_exact: bool,
+    /// 已产生的超额费用（USD）；未超出为 0。
+    overage_spent_usd: f64,
+    /// 按当前速度外推到月末的预估超额费用（USD）。
+    overage_projected_usd: f64,
     /// 旁注文案，前端直接显示，不需要再算。
     note: String,
 }
@@ -549,6 +557,11 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
             None
         };
 
+        // 账期用于把「已用」外推成「月末预估」
+        let elapsed_ratio = scheduler::build_runtime(&app.crypto, &account)
+            .ok()
+            .map(|runtime| runtime.client.billing_period(now_ms()).elapsed_ratio(now_ms()));
+
         // 区域套餐池：由「库里的实例额度」+「库里的用量」重算，
         // 保证页面刷新时也能看到（不依赖某次采集的内存结果）。
         let region_pools = if caps.quota_scope == QuotaScope::Instance {
@@ -578,7 +591,14 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
                 .map(|pool| {
                     let over = pool.is_over();
                     let percent = pool.percent();
-                    let note = pool_note(&pool, over, percent);
+                    let price = provider::pricing::price_for(&pool.region);
+                    let estimate = provider::pricing::estimate(
+                        pool.used_bytes,
+                        pool.quota_bytes,
+                        price.usd_per_gb,
+                        elapsed_ratio,
+                    );
+                    let note = pool_note(&pool, over, percent, &price, &estimate);
                     RegionPoolOut {
                         region: pool.region,
                         bundle_id: pool.bundle_id,
@@ -587,6 +607,10 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
                         instance_count: pool.instance_count,
                         percent,
                         over,
+                        usd_per_gb: price.usd_per_gb,
+                        price_exact: price.exact,
+                        overage_spent_usd: (estimate.spent_usd * 100.0).round() / 100.0,
+                        overage_projected_usd: (estimate.projected_usd * 100.0).round() / 100.0,
                         note,
                     }
                 })
@@ -668,26 +692,54 @@ fn instance_out(instance: &InstanceRow, caps: &Capabilities) -> InstanceOut {
 ///
 /// 这是「单实例没超、但仍在被收超额费」这种情况唯一的提示来源，
 /// 所以措辞要能自解释：说清楚「这是计费单位」而不是「另一条配额」。
-fn pool_note(pool: &provider::RegionPool, over: bool, percent: Option<f64>) -> String {
+///
+/// 费率提示统一带「约」字并标注是否用了兜底价 —— 单价会随 AWS 调价变化，
+/// 宁可显得保守，也不要让用户按一个精确数字去做财务判断。
+fn pool_note(
+    pool: &provider::RegionPool,
+    over: bool,
+    percent: Option<f64>,
+    price: &provider::pricing::OveragePrice,
+    estimate: &provider::pricing::OverageEstimate,
+) -> String {
     let capacity = models::human_bytes(pool.quota_bytes);
     let used = models::human_bytes(pool.used_bytes);
+    let region = &pool.region;
+    let n = pool.instance_count;
+
+    // 单价依据：兜底价必须说清楚，否则用户会以为这是该区域的准确价格
+    let rate = if price.exact {
+        format!("约 ${:.2}/GB", price.usd_per_gb)
+    } else {
+        format!("约 ${:.2}/GB（按默认价，该区域未收录）", price.usd_per_gb)
+    };
+
     if over {
+        let over_bytes = models::human_bytes(estimate.over_bytes);
         return format!(
-            "{region} 同套餐 {n} 台共享 {capacity} 额度，已用 {used}：**超出部分正在计超额费**",
-            region = pool.region,
-            n = pool.instance_count,
+            "{region} 同套餐 {n} 台共享 {capacity} 额度，已用 {used}：\
+             超出 {over_bytes}，已产生约 ${spent:.2}（{rate}）",
+            spent = estimate.spent_usd,
         );
     }
+
+    // 还没超，但按当前速度会在月末超 —— 这是最有价值的一条预警
+    if estimate.projected_usd > 0.0 {
+        let projected = models::human_bytes(estimate.projected_bytes);
+        return format!(
+            "{region} 同套餐 {n} 台共享 {capacity} 额度，已用 {used}（{}）：\
+             按当前速度月末约 {projected}，预计超额约 ${projected_cost:.2}（{rate}）",
+            percent.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "未知".into()),
+            projected_cost = estimate.projected_usd,
+        );
+    }
+
     match percent {
         Some(pct) if pct >= 80.0 => format!(
-            "{region} 同套餐 {n} 台共享 {capacity} 额度，已用 {used}（{pct:.0}%）：接近超额计费线",
-            region = pool.region,
-            n = pool.instance_count,
+            "{region} 同套餐 {n} 台共享 {capacity} 额度，已用 {used}（{pct:.0}%）：接近超额计费线（{rate}）",
         ),
         _ => format!(
-            "{region} 同套餐 {n} 台共享 {capacity} 额度，已用 {used}",
-            region = pool.region,
-            n = pool.instance_count,
+            "{region} 同套餐 {n} 台共享 {capacity} 额度，已用 {used}（{rate}）",
         ),
     }
 }

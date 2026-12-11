@@ -990,9 +990,19 @@ AWS 没有停机能力，「熔断」只剩 DNS 这一条真实可执行的路�
 - **凭据**：AES-256-GCM，AAD = `cloudfuse/v1/<provider>/<purpose>`；密文不可跨用途/跨 provider 复用。
   日志与错误信息统一走 `sanitize_error`（沿袭 CDT 的「含 signature/accesskey/URL 即打码」策略）。
 - **最小权限**：README 分别给出阿里云 RAM 策略与 AWS IAM 策略（仅
-  `lightsail:GetInstances`、`lightsail:GetInstanceMetricData`、`lightsail:GetRegions`），
+  `lightsail:GetInstances`、`lightsail:GetInstanceMetricData`），
   并明确写出「不授予 `StartInstance`/`StopInstance` 也不会影响监控」。
+- **账号身份**：光帆响应里没有账号 ID，因此用 STS `GetCallerIdentity` 取真实 `Account`；
+  该接口**无需任何 IAM 权限**（只给 `lightsail:*` 也能调），不会额外扩大授权面。
+  身份写入 `accounts.cloud_account_id`，并在 probe 成功后检查唯一性 ——
+  因为 ID 要等 probe 才知道，`INSERT` 时的部分唯一索引拦不住，重复接入改为
+  「校验任务失败 + 自动停用新账号」，避免同一账号被两处采集、重复告警。
 - **出站请求**：`global_fetch_strictly_public` 兼容标志（沿袭 CDT），避免误命中同账号私有来源。
+- **超额费用提示**：光帆套餐额度用完后不停机，而是按 GB 计费 —— 这是本项目最想防的账单风险。
+  单价按区域差别很大（悉尼 $0.17/GB 约为美东 $0.09 的近两倍），故 `provider/pricing.rs`
+  维护区域价目表，表中未收录的区域回落到 $0.09 并标记 `price_exact = false`（文案注明「按默认价」）。
+  估算同时给出「已产生费用」与「按当前速度外推到月末」——后者才是真正能提前止损的预警；
+  账期过去不足 5% 时不做外推，避免用一小时数据放大噪声。
 - **登录**：Turnstile 可选；固定失败延迟 + 常量时间比较 + IP 桶限流（沿袭 CDT）。
 - **观测**：`invocation_logs = false`，只保留应用 error 日志；排障时在设置里临时改级别。
 

@@ -147,11 +147,15 @@ function quotaSection(account: AccountOverview, handlers: AccountCardHandlers): 
   if (pools.length > 0) {
     const notes = el('div', { class: 'pool-notes' })
     for (const pool of pools) {
+      // 已经花钱 / 按速度会花钱，都要比「接近阈值」更醒目 —— 这是账单问题，不是配额问题
+      const spent = pool.overage_spent_usd > 0
+      const projected = pool.overage_projected_usd > 0
+      const level = spent ? 'danger' : projected || (pool.percent ?? 0) >= 80 ? 'warn' : ''
       notes.append(
         el('p', {
-          class: `pool-note ${pool.over ? 'pool-note--danger' : pool.percent !== null && pool.percent >= 80 ? 'pool-note--warn' : ''}`,
+          class: `pool-note ${level ? `pool-note--${level}` : ''}`,
           'data-cap': 'region_pool',
-          text: pool.over ? `⚠️ ${pool.note}` : pool.note,
+          text: spent || projected ? `⚠️ ${pool.note}` : pool.note,
         }),
       )
     }

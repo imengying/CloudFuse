@@ -43,6 +43,15 @@ export interface FixtureState {
   deniedRegions: string[]
   /** 光帆调用日志（region:Action），用于断言区域轮询行为。 */
   lightsailCallLog: string[]
+  /** STS GetCallerIdentity 调用次数。 */
+  stsCalls: number
+  /**
+   * 强制 STS 返回的账号 ID。
+   * `null`（默认）= 按 AccessKey 派生；显式赋值 = 固定值（用于重复接入测试）。
+   */
+  stsAccount: string | null
+  /** 让 STS 拒绝凭据（模拟 InvalidClientTokenId）。 */
+  stsReject: boolean
 }
 
 export interface LightsailInstance {

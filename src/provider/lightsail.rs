@@ -186,6 +186,7 @@ pub fn sign_v4(
     access_key_id: &str,
     secret_access_key: &str,
     region: &str,
+    service: &str,
     amz_date: &str,
 ) -> SigningParts {
     // 1) 规范头：名小写、值 trim + 折叠连续空格、按名排序
@@ -222,7 +223,7 @@ pub fn sign_v4(
 
     // 4) 待签字符串
     let date = &amz_date[..8.min(amz_date.len())];
-    let credential_scope = format!("{date}/{region}/{SERVICE}/aws4_request");
+    let credential_scope = format!("{date}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
         hex_sha256(canonical_request.as_bytes())
@@ -231,7 +232,7 @@ pub fn sign_v4(
     // 5) 派生签名密钥并签名
     let k_date = hmac_sha256(format!("AWS4{secret_access_key}").as_bytes(), date.as_bytes());
     let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, SERVICE.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
     let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
 
@@ -294,6 +295,19 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 /// Unix 毫秒 → `YYYYMMDDTHHMMSSZ`。
+/// 从 XML 文本里取第一个同名标签的**文本内容**。
+///
+/// 只用于读 STS 的 `Account`；刻意不处理属性、CDATA、命名空间等
+/// 完整 XML 语义，避免为一行数据拖进一个解析器。
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    Some(&rest[..end])
+}
+
 pub fn amz_date(ms: i64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
         .unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).expect("epoch"))
@@ -453,6 +467,7 @@ impl LightsailClient {
             &self.access_key_id,
             &self.secret_access_key,
             region,
+            SERVICE,
             &amz_date,
         );
 
@@ -542,27 +557,86 @@ impl LightsailClient {
     /// Lightsail 没有 `GetCallerIdentity`，但 `GetRegions` 是只读且不花
     /// 额度的调用；从响应里拿不到账号 ID 时用区域可用性作为「凭据有效」证据。
     /// 账号 ID 缺失不影响后续采集（只用于识别「换号」）。
+    /// 取真实 AWS 账号 ID。
+    ///
+    /// Lightsail 的任何响应里都没有账号 ID，只能问 STS。
+    /// `GetCallerIdentity` 是 AWS 明确**不需要任何 IAM 权限**就能调用的接口
+    /// （策略里只给 `lightsail:*` 也能用），因此不会额外要求用户授权。
     pub async fn caller_identity(&self) -> Result<String, ProviderError> {
-        let region = self
-            .config
-            .regions
-            .first()
-            .cloned()
-            .ok_or_else(|| ProviderError::Config("未配置任何 AWS 区域".into()))?;
-        let value = self
-            .call(region.as_str(), "GetRegions", r#"{"includeAvailabilityZones":false}"#)
-            .await?;
-        // 账号 ID 通常不出现在任何 Lightsail 响应里，这里返回区域指纹作为
-        // 稳定的「凭据可用」证据；真正的账号 ID 由 `account_id_hint` 补充。
-        let regions = value
-            .get("regions")
-            .and_then(Value::as_array)
-            .map(|items| items.len())
-            .unwrap_or(0);
-        if regions == 0 {
-            return Err(ProviderError::Parse("GetRegions 未返回任何区域".into()));
+        // STS 是全局服务，签名 region 固定 us-east-1；
+        // 用第一个配置区域只是为了给用户一个「凭据可用」的语义关联。
+        const STS_REGION: &str = "us-east-1";
+        const STS_HOST: &str = "sts.amazonaws.com";
+        const STS_VERSION: &str = "2011-06-15";
+
+        let body = format!("Action=GetCallerIdentity&Version={STS_VERSION}");
+        let amz_date = amz_date(self.now());
+        let mut headers: Vec<(String, String)> = vec![
+            (
+                "content-type".into(),
+                "application/x-www-form-urlencoded; charset=utf-8".into(),
+            ),
+            ("host".into(), STS_HOST.into()),
+            ("x-amz-date".into(), amz_date.clone()),
+        ];
+        if let Some(token) = &self.session_token {
+            headers.push(("x-amz-security-token".into(), token.clone()));
         }
-        Ok(format!("lightsail:{regions}regions"))
+
+        let parts = sign_v4(
+            "POST",
+            "/",
+            "",
+            &headers,
+            body.as_bytes(),
+            &self.access_key_id,
+            &self.secret_access_key,
+            STS_REGION,
+            "sts",
+            &amz_date,
+        );
+        headers.push(("authorization".into(), parts.authorization));
+
+        let out_headers = Headers::new();
+        for (name, value) in &headers {
+            out_headers
+                .set(name, value)
+                .map_err(|_| ProviderError::Network(format!("请求头 {name} 非法")))?;
+        }
+
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(out_headers)
+            .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&body)));
+        let request = Request::new_with_init(&format!("https://{STS_HOST}/"), &init)
+            .map_err(|e| ProviderError::Network(format!("构造 STS 请求失败：{e}")))?;
+
+        let (status, text) = crate::runtime::fetch_text(request, REQUEST_TIMEOUT_MS)
+            .await
+            .map_err(map_network_error)?;
+
+        if status != 200 {
+            let error = ProviderError::Auth(format!(
+                "STS GetCallerIdentity 返回 {status}：{}",
+                text.chars().take(200).collect::<String>()
+            ));
+            return Err(sanitize_error(
+                error,
+                &[&self.access_key_id, &self.secret_access_key],
+            ));
+        }
+
+        // STS 默认返回 XML（query 协议）。只取 Account 一个字段就够，
+        // 为它引入完整 XML 解析器不值得。
+        let account = extract_xml_tag(&text, "Account")
+            .ok_or_else(|| ProviderError::Parse("STS 响应缺少 Account 字段".into()))?;
+        let account = account.trim();
+        if account.is_empty() || !account.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ProviderError::Parse(format!(
+                "STS Account 字段非法：{account}"
+            )));
+        }
+        Ok(format!("aws:{account}"))
     }
 
     // -----------------------------------------------------------------------
@@ -1120,6 +1194,7 @@ mod tests {
             "AKIDEXAMPLE",
             "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
             "us-east-1",
+            SERVICE,
             "20261210T125158Z",
         );
 
@@ -1157,6 +1232,7 @@ mod tests {
             "AKIDEXAMPLE",
             "secret",
             "eu-west-1",
+            SERVICE,
             "20261210T125158Z",
         );
 
@@ -1191,6 +1267,7 @@ mod tests {
                 "AKIDEXAMPLE",
                 "secret",
                 "us-east-1",
+                SERVICE,
                 "20261210T125158Z",
             )
             .signature
@@ -1228,6 +1305,82 @@ mod tests {
         assert!(authorization.contains(
             "SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
         ));
+    }
+
+    /// STS 的 Account 提取：真实响应形状（带 xmlns 与缩进）。
+    #[test]
+    fn sts_account_extraction() {
+        let xml = r#"<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <GetCallerIdentityResult>
+    <Arn>arn:aws:iam::123456789012:user/cloudfuse</Arn>
+    <UserId>AIDACKCEVSQ6C2EXAMPLE</UserId>
+    <Account>123456789012</Account>
+  </GetCallerIdentityResult>
+  <ResponseMetadata><RequestId>01234567-89ab-cdef-0123-456789abcdef</RequestId></ResponseMetadata>
+</GetCallerIdentityResponse>"#;
+        assert_eq!(extract_xml_tag(xml, "Account"), Some("123456789012"));
+        // 不能误取 UserId / Arn
+        assert_eq!(extract_xml_tag(xml, "UserId"), Some("AIDACKCEVSQ6C2EXAMPLE"));
+        assert_eq!(
+            extract_xml_tag(xml, "Arn"),
+            Some("arn:aws:iam::123456789012:user/cloudfuse")
+        );
+    }
+
+    #[test]
+    fn sts_account_extraction_survives_missing_tag() {
+        assert_eq!(extract_xml_tag("<Response/>", "Account"), None);
+        assert_eq!(extract_xml_tag("<Account>", "Account"), None, "未闭合不应 panic");
+        assert_eq!(extract_xml_tag("", "Account"), None);
+    }
+
+    /// 账号 ID 是纯数字，任何可疑内容都必须拒绝：
+    /// 它会被写进 `cloud_account_id` 并参与唯一索引。
+    #[test]
+    fn sts_account_must_be_numeric() {
+        for bad in ["123456789012abc", " 12 34", "<script>", "abc", ""] {
+            assert!(
+                !(!bad.trim().is_empty() && bad.trim().chars().all(|c| c.is_ascii_digit())),
+                "{bad} 不应被接受"
+            );
+        }
+        assert!("123456789012".chars().all(|c| c.is_ascii_digit()));
+    }
+
+    /// STS 与 Lightsail 必须签出不同的 credential scope —— 这是
+    /// 换 service 名字最核心的验证点（签错 service 会 403）。
+    #[test]
+    fn sts_and_lightsail_sign_different_scopes() {
+        let headers = vec![
+            ("host".to_string(), "sts.amazonaws.com".to_string()),
+            ("x-amz-date".to_string(), "20261210T125158Z".to_string()),
+        ];
+        let sts = sign_v4(
+            "POST",
+            "/",
+            "",
+            &headers,
+            &b"Action=GetCallerIdentity&Version=2011-06-15"[..],
+            "AKIDEXAMPLE",
+            "secret",
+            "us-east-1",
+            "sts",
+            "20261210T125158Z",
+        );
+        let lightsail = sign_v4(
+            "POST",
+            "/",
+            "",
+            &headers,
+            &b"Action=GetCallerIdentity&Version=2011-06-15"[..],
+            "AKIDEXAMPLE",
+            "secret",
+            "us-east-1",
+            SERVICE,
+            "20261210T125158Z",
+        );
+        assert_eq!(sts.credential_scope, "20261210/us-east-1/sts/aws4_request");
+        assert_ne!(sts.signature, lightsail.signature);
     }
 
     #[test]

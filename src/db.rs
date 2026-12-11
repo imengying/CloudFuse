@@ -314,10 +314,44 @@ impl Db {
         Ok(())
     }
 
+    /// 找出已占用该云账号 ID 的其它账号（用于「重复接入」提示）。
+    pub async fn find_account_by_cloud_id(
+        &self,
+        provider: ProviderId,
+        cloud_id: &str,
+        exclude_id: i64,
+    ) -> worker::Result<Option<i64>> {
+        #[derive(serde::Deserialize)]
+        struct IdRow {
+            id: i64,
+        }
+        let row: Option<IdRow> = self
+            .query_first(
+                "SELECT id FROM accounts
+                 WHERE provider = ? AND cloud_account_id = ? AND id <> ?
+                 LIMIT 1",
+                &[j_text(provider.as_str()), j_text(cloud_id), j_i64(exclude_id)],
+            )
+            .await?;
+        Ok(row.map(|row| row.id))
+    }
+
+    /// 写入云端账号 ID。
     pub async fn set_cloud_account_id(&self, id: i64, cloud_id: &str) -> worker::Result<()> {
         self.exec(
             "UPDATE accounts SET cloud_account_id = ? WHERE id = ?",
             &[j_text(cloud_id), j_i64(id)],
+        )
+        .await?;
+        Ok(())
+    }
+
+
+    /// 启用/停用账号（重复接入时自动停用）。
+    pub async fn set_account_enabled(&self, id: i64, enabled: bool) -> worker::Result<()> {
+        self.exec(
+            "UPDATE accounts SET enabled = ? WHERE id = ?",
+            &[JsValue::from_bool(enabled), j_i64(id)],
         )
         .await?;
         Ok(())

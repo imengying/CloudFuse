@@ -25,6 +25,7 @@
 
 pub mod aliyun;
 pub mod lightsail;
+pub mod pricing;
 pub mod quota;
 
 use serde::{Deserialize, Serialize};
@@ -718,6 +719,16 @@ pub struct BillingPeriod {
 impl BillingPeriod {
     pub fn contains(&self, at_ms: i64) -> bool {
         (self.start_ms..self.end_ms).contains(&at_ms)
+    }
+
+    /// 账期已经过去的比例（0.0..=1.0）。
+    ///
+    /// 用于把「当前用量」外推成「月末预估」。钳在 1.0 以内：
+    /// 超出账期的话外推会算出负数或虚高的值。
+    pub fn elapsed_ratio(&self, at_ms: i64) -> f64 {
+        let total = (self.end_ms - self.start_ms).max(1) as f64;
+        let elapsed = (at_ms - self.start_ms).max(0) as f64;
+        (elapsed / total).clamp(0.0, 1.0)
     }
 }
 

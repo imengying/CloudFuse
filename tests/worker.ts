@@ -51,6 +51,29 @@ const state: FixtureState = {
   ecsSpot: false,
   deniedRegions: [],
   lightsailCallLog: [],
+  stsCalls: 0,
+  /** 强制 STS 返回的账号 ID；`null` = 按 AccessKey 派生。 */
+  stsAccount: null as string | null,
+  /** 让 STS 拒绝凭据（模拟 InvalidClientTokenId）。 */
+  stsReject: false,
+}
+
+/**
+ * 由 AccessKey 派生一个稳定的 12 位账号 ID。
+ *
+ * 只为让夹具贴近真实 STS 语义（凭据决定账号）；**不是**任何真实哈希。
+ */
+function deriveAccountId(accessKey: string): string {
+  let hash = 0
+  for (const char of accessKey) hash = (hash * 31 + char.charCodeAt(0)) % 1_000_000_000_000
+  return String(hash).padStart(12, '0')
+}
+
+/** 清空账号表（连带实例/任务），用于「账号唯一性」这类依赖全局表的测试。 */
+async function clearAccounts(): Promise<void> {
+  for (const table of ['jobs', 'instances', 'usage_ledger', 'usage_current', 'quota_rules', 'balances', 'accounts']) {
+    await db.prepare(`DELETE FROM ${table}`).run()
+  }
 }
 
 function resetState(): void {
@@ -73,6 +96,9 @@ function resetState(): void {
   state.ecsSpot = false
   state.deniedRegions = []
   state.lightsailCallLog = []
+  state.stsCalls = 0
+  state.stsAccount = null
+  state.stsReject = false
 }
 
 const testDirectory = await mkdtemp(resolve(tmpdir(), 'cloudfuse-test-'))
@@ -194,6 +220,45 @@ const mf = new Miniflare({
     }
 
     // ---- AWS Lightsail（JSON 1.1）----
+    // STS：取真实账号 ID（Lightsail 响应里没有账号 ID）
+    if (url.hostname === 'sts.amazonaws.com') {
+      state.stsCalls += 1
+      const body = await request.text()
+      assert.match(body, /Action=GetCallerIdentity/)
+      assert.equal(request.method, 'POST')
+      assert.match(request.headers.get('authorization') ?? '', /^AWS4-HMAC-SHA256 Credential=/)
+      assert.match(
+        request.headers.get('authorization') ?? '',
+        /\/us-east-1\/sts\/aws4_request/,
+        'STS 必须用 sts 作为签名 service',
+      )
+      // 真实 STS 的账号由凭据决定：同一组密钥 → 同一账号，不同密钥 → 不同账号。
+      // `stsReject` 模拟凭据无效；`stsAccount` 可强制固定值（重复接入测试用）。
+      const accessKey = /Credential=([^/]+)\//.exec(
+        request.headers.get('authorization') ?? '',
+      )?.[1]
+      const account = state.stsReject
+        ? null
+        : (state.stsAccount ?? deriveAccountId(accessKey ?? ''))
+      if (!account) {
+        return new Response(
+          '<ErrorResponse><Error><Code>InvalidClientTokenId</Code></Error></ErrorResponse>',
+          { status: 403 },
+        )
+      }
+      return new Response(
+        `<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <GetCallerIdentityResult>
+    <Arn>arn:aws:iam::${account}:user/cloudfuse</Arn>
+    <UserId>AIDACKCEVSQ6C2EXAMPLE</UserId>
+    <Account>${account}</Account>
+  </GetCallerIdentityResult>
+  <ResponseMetadata><RequestId>01234567-89ab-cdef-0123-456789abcdef</RequestId></ResponseMetadata>
+</GetCallerIdentityResponse>`,
+        { status: 200, headers: { 'content-type': 'text/xml' } },
+      )
+    }
+
     if (url.hostname.startsWith('lightsail.')) {
       const target = request.headers.get('x-amz-target') ?? ''
       const region = url.hostname.split('.')[1] ?? ''
@@ -329,7 +394,10 @@ const mf = new Miniflare({
       })
     }
     if (url.hostname.startsWith('sts.')) {
-      return Response.json({ AccountId: '1234567890123456' })
+      // 阿里云同样按凭据区分账号
+      // 阿里云走 query string（AccessKeyId 在 URL 上）
+      const key = url.searchParams.get('AccessKeyId') ?? ''
+      return Response.json({ AccountId: deriveAccountId(key) })
     }
 
     throw new Error(`未拦截的出站请求：${url.origin}${url.pathname}`)
@@ -581,7 +649,7 @@ test('AWS：添加账号并采集实例流量', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 测试',
     credentials: {
-      access_key_id: 'AKIDEXAMPLE',
+      access_key_id: 'AKIDEXAMPLE-t10',
       secret_access_key: 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
     },
     config: { regions: ['us-east-1'] },
@@ -624,7 +692,7 @@ test('AWS：重复采集幂等（用量不翻倍）', async () => {
   const accountId = await createAccount({
     provider: 'aws_lightsail',
     name: 'AWS 幂等',
-    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    credentials: { access_key_id: 'AKIDEXAMPLE-t11', secret_access_key: 'secret' },
     config: { regions: ['us-east-1'] },
     enabled: true,
   })
@@ -667,7 +735,7 @@ test('AWS：跨月数据不计入本月', async () => {
   const accountId = await createAccount({
     provider: 'aws_lightsail',
     name: 'AWS 跨月',
-    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    credentials: { access_key_id: 'AKIDEXAMPLE-t12', secret_access_key: 'secret' },
     config: { regions: ['us-east-1'] },
     enabled: true,
   })
@@ -696,7 +764,7 @@ test('AWS：电源接口返回 403 且不产生任何出站请求', async () => 
   const accountId = await createAccount({
     provider: 'aws_lightsail',
     name: 'AWS 边界',
-    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    credentials: { access_key_id: 'AKIDEXAMPLE-t13', secret_access_key: 'secret' },
     config: { regions: ['us-east-1'] },
     enabled: true,
   })
@@ -723,7 +791,7 @@ test('AWS：超限动作不接受 stop_and_notify', async () => {
   const accountId = await createAccount({
     provider: 'aws_lightsail',
     name: 'AWS 动作校验',
-    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    credentials: { access_key_id: 'AKIDEXAMPLE-t14', secret_access_key: 'secret' },
     config: { regions: ['us-east-1'] },
     enabled: true,
   })
@@ -789,6 +857,111 @@ test('配额粒度必须与厂商能力匹配', async () => {
 })
 
 /**
+ * 账号身份来自 STS。
+ *
+ * Lightsail 的任何响应都不含账号 ID，靠它做「换号识别」是失效的。
+ * STS 的 `GetCallerIdentity` 无需 IAM 权限即可调用，是唯一可靠来源。
+ */
+test('AWS：账号身份取自 STS GetCallerIdentity', async () => {
+  resetState()
+  await clearAccounts()
+  state.stsAccount = '111122223333'
+  state.lightsailInstances = [
+    { name: 'id-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+  ]
+  state.lightsailTraffic = {}
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 身份',
+    credentials: { access_key_id: 'AKIDEXAMPLE-t15', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+
+  assert.ok(state.stsCalls > 0, '应调用 STS 取账号 ID')
+
+  const rows = await db
+    .prepare('SELECT id, cloud_account_id FROM accounts')
+    .all<{ id: number; cloud_account_id: string | null }>()
+  const mine = rows.results.find((item) => item.id === accountId)
+  assert.equal(mine?.cloud_account_id, 'aws:111122223333')
+})
+
+test('AWS：同一账号 ID 不能重复接入', async () => {
+  resetState()
+  await clearAccounts()
+  state.stsAccount = '999999999999'
+  state.lightsailInstances = []
+  state.lightsailTraffic = {}
+
+  const config = {
+    provider: 'aws_lightsail' as const,
+    credentials: { access_key_id: 'AKIDEXAMPLE-t16', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  }
+  await createAccount({ ...config, name: '第一个' })
+  const before = state.stsCalls
+
+  const res = await call('/api/v1/accounts', {
+    method: 'POST',
+    body: JSON.stringify({ ...config, name: '第二个' }),
+  })
+  // 建号本身是同步入库 + 异步校验，所以这里一定是 201
+  assert.equal(res.status, 201)
+  const payload = await json<{ account_id: number; job_id: string }>(res)
+  const job = await waitJob(payload.job_id)
+
+  assert.ok(
+    state.stsCalls > before,
+    `重复接入也应先校验身份（${before} -> ${state.stsCalls}）`,
+  )
+  // 冲突在 probe 之后才可知，因此表现为「job 失败 + 账号被停用」
+  assert.equal(job.status, 'failed', '重复接入的校验任务应失败')
+  assert.match(job.error_msg ?? '', /已被账号 #\d+ 接入/, '应说明与哪个账号冲突')
+
+  const dup = await db
+    .prepare('SELECT enabled, last_error FROM accounts WHERE id = ?')
+    .bind(payload.account_id)
+    .first<{ enabled: number; last_error: string | null }>()
+  assert.equal(dup?.enabled, 0, '重复账号必须被自动停用，否则会重复采集/重复告警')
+  assert.match(dup?.last_error ?? '', /已被账号 #\d+ 接入/)
+})
+
+test('AWS：STS 拒绝凭据时账号标记为不可用', async () => {
+  resetState()
+  await clearAccounts()
+  state.stsReject = true // 模拟 InvalidClientTokenId
+  state.lightsailInstances = []
+  state.lightsailTraffic = {}
+
+  const res = await call('/api/v1/accounts', {
+    method: 'POST',
+    body: JSON.stringify({
+      provider: 'aws_lightsail',
+      name: 'AWS 坏凭据',
+      credentials: { access_key_id: 'AKIDBROKEN', secret_access_key: 'wrong' },
+      config: { regions: ['us-east-1'] },
+      enabled: true,
+    }),
+  })
+  assert.equal(res.status, 201, '建号是同步入库')
+  const payload = await json<{ account_id: number; job_id: string }>(res)
+  const job = await waitJob(payload.job_id)
+  assert.equal(job.status, 'failed', 'STS 拒绝时校验任务应失败')
+  assert.match(job.error_msg ?? '', /凭据校验失败|STS/, '应指出凭据校验失败')
+
+  // 账号会留下来（用户可能只是想改密码），但必须带明确错误且不参与轮询
+  const row = await db
+    .prepare('SELECT enabled, last_error FROM accounts WHERE id = ?')
+    .bind(payload.account_id)
+    .first<{ enabled: number; last_error: string | null }>()
+  assert.ok(row?.last_error, '必须记录错误原因')
+  assert.match(row.last_error ?? '', /凭据校验失败|STS/)
+})
+
+/**
  * 区域套餐池。
  *
  * AWS 官方计费 FAQ 的 Example 3：同区域 2 台同套餐共享一个额度池，
@@ -809,7 +982,7 @@ test('AWS：概览下发区域套餐池（同区域同套餐共享额度）', as
   const accountId = await createAccount({
     provider: 'aws_lightsail',
     name: 'AWS 池',
-    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    credentials: { access_key_id: 'AKIDEXAMPLE-t17', secret_access_key: 'secret' },
     config: { regions: ['us-east-1'] },
     enabled: true,
   })
@@ -825,6 +998,10 @@ test('AWS：概览下发区域套餐池（同区域同套餐共享额度）', as
         used_bytes: number
         instance_count: number
         over: boolean
+        usd_per_gb: number
+        price_exact: boolean
+        overage_spent_usd: number
+        overage_projected_usd: number
         note: string
       }[]
     }[]
@@ -844,6 +1021,63 @@ test('AWS：概览下发区域套餐池（同区域同套餐共享额度）', as
   assert.equal(pool.used_bytes, 400_000_000_000, '池用量 = 同池实例用量之和')
   assert.equal(pool.over, false)
   assert.ok(pool.note.includes('同套餐 2 台共享'), `旁注应说明计费口径：${pool.note}`)
+  // 计价依据必须下发：前端不猜价格，只展示后端算好的数
+  assert.equal(pool.usd_per_gb, 0.09)
+  assert.equal(pool.price_exact, true)
+  assert.equal(pool.overage_spent_usd, 0, '未超额不应有已产生费用')
+  assert.ok(pool.note.includes('$0.09/GB'), `旁注应带单价：${pool.note}`)
+})
+
+/**
+ * 超额的池必须报出「已经花了多少钱」。
+ *
+ * 单实例视图看不出这件事：某台实例可能只用了额度的 60%，
+ * 但同池另一台已经把它撑爆 —— 钱是按池算的。
+ */
+test('AWS：池超额时报出已产生的费用', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    { name: 'over-1', bundleId: 'nano_3_0', state: 'running', region: 'ap-southeast-2', ipv4: null },
+  ]
+  // 悉尼套餐 1000 GB = 1e12 字节；昨天用掉 1.5 TB → 超 500 GB × $0.17
+  // 只用昨天：采集窗口是 [UTC 昨天 00:00, 最后一个整点)，当天数据还没结算
+  state.lightsailTraffic = {
+    [utcYesterday()]: { inBytes: 750_000_000_000, outBytes: 750_000_000_000 },
+  }
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 超额',
+    credentials: { access_key_id: 'AKIDOVERAGE', secret_access_key: 'secret' },
+    config: { regions: ['ap-southeast-2'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  const overview = await json<{
+    accounts: {
+      id: number
+      region_pools?: {
+        region: string
+        over: boolean
+        usd_per_gb: number
+        price_exact: boolean
+        overage_spent_usd: number
+        note: string
+      }[]
+    }[]
+  }>(await call('/api/v1/overview'))
+
+  const pool = overview.accounts
+    .find((item) => item.id === accountId)
+    ?.region_pools?.[0]
+  assert.ok(pool)
+  // 悉尼价高，不能用统一的 $0.09
+  assert.equal(pool.usd_per_gb, 0.17, '必须按区域取价，悉尼是 0.17')
+  assert.equal(pool.price_exact, true)
+  assert.ok(pool.note.includes('$0.17/GB'), `旁注应带区域单价：${pool.note}`)
+  assert.ok(pool.note.includes('已产生约 $'), `超额必须说明已花金额：${pool.note}`)
 })
 
 test('AWS：不同套餐不并入同一个池', async () => {
@@ -857,7 +1091,7 @@ test('AWS：不同套餐不并入同一个池', async () => {
   const accountId = await createAccount({
     provider: 'aws_lightsail',
     name: 'AWS 分池',
-    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    credentials: { access_key_id: 'AKIDEXAMPLE-t18', secret_access_key: 'secret' },
     config: { regions: ['us-east-1'] },
     enabled: true,
   })
@@ -888,7 +1122,7 @@ test('AWS：单个区域无权限时其余区域仍可用', async () => {
   const accountId = await createAccount({
     provider: 'aws_lightsail',
     name: 'AWS 区域隔离',
-    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    credentials: { access_key_id: 'AKIDEXAMPLE-t19', secret_access_key: 'secret' },
     config: { regions: ['us-east-1', 'eu-west-1'] },
     enabled: true,
   })
@@ -922,7 +1156,7 @@ test('AWS：所有区域都失败时才算整体失败', async () => {
   const accountId = await createAccount({
     provider: 'aws_lightsail',
     name: 'AWS 全失败',
-    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    credentials: { access_key_id: 'AKIDEXAMPLE-t20', secret_access_key: 'secret' },
     config: { regions: ['us-east-1'] },
     enabled: true,
   })
@@ -964,7 +1198,7 @@ test('阿里云：两个配额池 + 余额 + 实例', async () => {
   const accountId = await createAccount({
     provider: 'aliyun_cdt',
     name: '阿里云测试',
-    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    credentials: { access_key_id: 'LTAI-test-t1', access_key_secret: 'secret' },
     config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
     enabled: true,
   })
@@ -1019,7 +1253,7 @@ test('阿里云：阈值触发后停机并通知（恰好一次）', async () =>
   const accountId = await createAccount({
     provider: 'aliyun_cdt',
     name: '阿里云熔断',
-    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    credentials: { access_key_id: 'LTAI-test-t2', access_key_secret: 'secret' },
     config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
     enabled: true,
   })
@@ -1070,7 +1304,7 @@ test('阿里云：采集失败不写 0，而是标记 stale', async () => {
   const accountId = await createAccount({
     provider: 'aliyun_cdt',
     name: '阿里云失败',
-    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    credentials: { access_key_id: 'LTAI-test-t3', access_key_secret: 'secret' },
     config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
     enabled: true,
   })
@@ -1107,7 +1341,7 @@ test('阿里云：停机模式透传用户选择（节省/普通停机）', asyn
   const accountId = await createAccount({
     provider: 'aliyun_cdt',
     name: '停机模式',
-    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    credentials: { access_key_id: 'LTAI-test-t4', access_key_secret: 'secret' },
     config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
     enabled: true,
   })
@@ -1151,7 +1385,7 @@ test('阿里云：每日 HH:MM 定时会触发开关机', async () => {
   const accountId = await createAccount({
     provider: 'aliyun_cdt',
     name: '每日定时',
-    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    credentials: { access_key_id: 'LTAI-test-t5', access_key_secret: 'secret' },
     config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
     enabled: true,
   })
@@ -1233,7 +1467,7 @@ test('阿里云：定时巡检在 30 分钟内复用余额', async () => {
   const accountId = await createAccount({
     provider: 'aliyun_cdt',
     name: '余额复用',
-    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    credentials: { access_key_id: 'LTAI-test-t6', access_key_secret: 'secret' },
     config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
     enabled: true,
   })
@@ -1274,7 +1508,7 @@ test('阿里云：抢占式保活会拉起被回收的实例', async () => {
   const accountId = await createAccount({
     provider: 'aliyun_cdt',
     name: '保活',
-    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    credentials: { access_key_id: 'LTAI-test-t7', access_key_secret: 'secret' },
     config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
     enabled: true,
   })
@@ -1342,7 +1576,7 @@ test('阿里云：已触发熔断时不保活', async () => {
   const accountId = await createAccount({
     provider: 'aliyun_cdt',
     name: '熔断保活',
-    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    credentials: { access_key_id: 'LTAI-test-t8', access_key_secret: 'secret' },
     config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
     enabled: true,
   })
@@ -1392,7 +1626,7 @@ test('阿里云：非抢占式实例不保活', async () => {
   const accountId = await createAccount({
     provider: 'aliyun_cdt',
     name: '非抢占',
-    credentials: { access_key_id: 'LTAI-test', access_key_secret: 'secret' },
+    credentials: { access_key_id: 'LTAI-test-t9', access_key_secret: 'secret' },
     config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
     enabled: true,
   })

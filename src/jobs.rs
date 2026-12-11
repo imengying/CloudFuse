@@ -161,8 +161,33 @@ pub async fn execute(
                 .ok_or_else(|| "账号不存在".to_string())?;
             let runtime = crate::scheduler::build_runtime(&crypto, &account)
                 .map_err(|e| e.short())?;
-            let identity = runtime.client.probe().await.map_err(|e| e.short())?;
+            let identity = match runtime.client.probe().await {
+                Ok(identity) => identity,
+                Err(err) => {
+                    // 凭据无效必须落到账号上：否则卡片只显示「未验证」，
+                    // 用户不知道是密钥过期、权限不足还是区域写错。
+                    let message = err.short();
+                    let _ = db
+                        .set_account_verified(*account_id, Some(&message), now_ms())
+                        .await;
+                    return Err(message);
+                }
+            };
             if !identity.is_empty() {
+                // 云端账号 ID 要等 probe 之后才知道，唯一性只能在这里判。
+                // 同一云账号接入两次会让流量被重复采集、超限告警重复发，
+                // 所以直接停用新加的这一个（而不是悄悄共存）。
+                if let Some(other) = db
+                    .find_account_by_cloud_id(runtime.provider, &identity, *account_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    let message =
+                        format!("该云账号（{identity}）已被账号 #{other} 接入，请勿重复添加");
+                    let _ = db.set_account_verified(*account_id, Some(&message), now_ms()).await;
+                    let _ = db.set_account_enabled(*account_id, false).await;
+                    return Err(message);
+                }
                 let _ = db.set_cloud_account_id(*account_id, &identity).await;
             }
             let _ = db.set_account_verified(*account_id, None, now_ms()).await;
