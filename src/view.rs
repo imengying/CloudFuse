@@ -1,0 +1,143 @@
+//! # 展示层计算
+//!
+//! 所有「把字节换算成人类可读文本」「把百分比映射成语义色阶」这类逻辑
+//! 都放在这里，由后端算好再下发。
+//!
+//! ## 为什么不用前端算
+//!
+//! * **一致性**：同一个数值在卡片、图表、通知里必须长得一样。前端各写一份
+//!   `bytes / 1e9 + ' GB'`，一旦有人改了单位（GB ↔ GiB），就会出现
+//!   「卡片说 1.00 GB、通知说 1.07 GB」这种无法解释的差异。
+//! * **可测试**：Rust 侧能对边界值（0、恰好 1000、负数、超大值）写单元测试，
+//!   前端只负责把字符串塞进 DOM。
+//! * **单位口径只有一处**：项目统一用十进制 GB（1 GB = 10^9 字节），
+//!   这个约定写在 [`GB`] 上，任何需要换回字节的地方都引它。
+//!
+//! 前端因此只剩下「怎么排版」，不再有「怎么计算」。
+
+/// 十进制 GB。**全项目唯一的单位口径**。
+///
+/// 与云厂商账单一致（它们按 10^9 计），不是 GiB（2^30）。
+pub const GB: i64 = 1_000_000_000;
+
+/// 进度条的语义色阶。
+///
+/// 阈值 80% / 100% 是与界面提示文案配套的：≥80% 显示「接近超额线」，
+/// ≥100% 显示「已超限」。放在后端是为了让颜色与文案永远同源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageTone {
+    /// 额度未知（`quota_bytes` 为 `None`）。
+    Unknown,
+    Ok,
+    Warn,
+    Danger,
+}
+
+impl UsageTone {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Danger => "danger",
+        }
+    }
+}
+
+/// 由占用百分比决定色阶。
+pub fn tone_for_percent(percent: Option<f64>) -> UsageTone {
+    match percent {
+        None => UsageTone::Unknown,
+        Some(pct) if pct >= 100.0 => UsageTone::Danger,
+        Some(pct) if pct >= 80.0 => UsageTone::Warn,
+        Some(_) => UsageTone::Ok,
+    }
+}
+
+/// 进度条填充宽度（0..=100）。额度未知时为 0。
+pub fn bar_width(percent: Option<f64>) -> f64 {
+    percent.map(|p| p.clamp(0.0, 100.0)).unwrap_or(0.0)
+}
+
+/// 百分比展示文本（一位小数）。额度未知时返回 `None`。
+pub fn percent_text(percent: Option<f64>) -> Option<String> {
+    percent.map(|p| format!("{p:.1}%"))
+}
+
+/// 字节 → 十进制 GB 的数值（用于表单输入框，保留两位小数）。
+///
+/// 表单里用户填的是 GB，提交前要乘回 [`GB`]；这一对换算必须成对使用，
+/// 所以两个方向都放在这里。
+pub fn bytes_to_gb(bytes: i64) -> f64 {
+    let scaled = bytes.max(0) as f64 / GB as f64;
+    (scaled * 100.0).round() / 100.0
+}
+
+/// 十进制 GB → 字节。非法或负数返回 `None`（调用方据此拒绝提交，
+/// 而不是把它当成 0 —— 额度算成 0 会让熔断永不触发）。
+pub fn gb_to_bytes(gb: f64) -> Option<i64> {
+    if !gb.is_finite() || gb < 0.0 {
+        return None;
+    }
+    let bytes = (gb * GB as f64).round();
+    if bytes > i64::MAX as f64 {
+        return None;
+    }
+    Some(bytes as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tone_follows_the_same_thresholds_as_the_copy() {
+        assert_eq!(tone_for_percent(None), UsageTone::Unknown);
+        assert_eq!(tone_for_percent(Some(0.0)), UsageTone::Ok);
+        assert_eq!(tone_for_percent(Some(79.9)), UsageTone::Ok);
+        assert_eq!(tone_for_percent(Some(80.0)), UsageTone::Warn);
+        assert_eq!(tone_for_percent(Some(99.9)), UsageTone::Warn);
+        assert_eq!(tone_for_percent(Some(100.0)), UsageTone::Danger);
+        assert_eq!(tone_for_percent(Some(500.0)), UsageTone::Danger);
+    }
+
+    #[test]
+    fn bar_width_clamps_to_full() {
+        assert_eq!(bar_width(None), 0.0);
+        assert_eq!(bar_width(Some(42.5)), 42.5);
+        assert_eq!(bar_width(Some(150.0)), 100.0, "超额时条不应溢出容器");
+        assert_eq!(bar_width(Some(-5.0)), 0.0);
+    }
+
+    #[test]
+    fn percent_text_keeps_one_decimal() {
+        assert_eq!(percent_text(Some(10.0)).as_deref(), Some("10.0%"));
+        assert_eq!(percent_text(Some(10.04)).as_deref(), Some("10.0%"));
+        assert_eq!(percent_text(Some(120.46)).as_deref(), Some("120.5%"));
+        assert_eq!(percent_text(None), None);
+    }
+
+    /// GB ↔ 字节必须严格互逆：表单里填 1000 存进库是 1e12，
+    /// 再读出来还应当是 1000，不能变成 999.99 或 1000.01。
+    #[test]
+    fn gb_conversion_roundtrips() {
+        for gb in [0.0, 1.0, 5.0, 20.0, 200.0, 1000.0, 2000.0, 1234.56] {
+            let bytes = gb_to_bytes(gb).expect("合法输入");
+            assert_eq!(bytes_to_gb(bytes), gb, "{gb} GB 往返后应保持不变");
+        }
+        assert_eq!(gb_to_bytes(1.0), Some(1_000_000_000));
+        assert_eq!(bytes_to_gb(1_000_000_000_000), 1000.0);
+    }
+
+    /// 非法输入必须被拒绝，而不是悄悄变成 0 ——
+    /// 额度被算成 0 会让熔断永不触发。
+    #[test]
+    fn gb_conversion_rejects_invalid() {
+        assert!(gb_to_bytes(f64::NAN).is_none());
+        assert!(gb_to_bytes(f64::INFINITY).is_none());
+        assert!(gb_to_bytes(-1.0).is_none());
+        assert!(gb_to_bytes(f64::MAX).is_none(), "溢出应被拒绝");
+    }
+
+}

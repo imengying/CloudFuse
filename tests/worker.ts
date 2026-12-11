@@ -677,7 +677,7 @@ test('/providers 下发的能力矩阵与硬性约束一致', async () => {
     providers: {
       id: string
       capabilities: Record<string, boolean | string>
-      allowed_over_limit_actions: string[]
+      allowed_over_limit_actions: { value: string; label: string }[]
     }[]
   }>(await call('/api/v1/settings'))
 
@@ -686,7 +686,15 @@ test('/providers 下发的能力矩阵与硬性约束一致', async () => {
   // 光帆额度用完后继续计费，停机和超限停机是它唯一能止损的动作
   assert.equal(aws.capabilities.instance_power, true, '光帆必须支持启停')
   assert.equal(aws.capabilities.threshold_stop, true, '光帆必须支持超限停机')
-  assert.ok(aws.allowed_over_limit_actions.includes('stop_and_notify'))
+  assert.ok(
+    aws.allowed_over_limit_actions.some((action) => action.value === 'stop_and_notify'),
+    '光帆应支持超限停机',
+  )
+  // 文案由后端下发：前端不再维护第二份标签表，这里确保它非空
+  assert.ok(
+    aws.allowed_over_limit_actions.every((action) => action.label.length > 0),
+    '每个动作都必须带展示文案',
+  )
   // 这些仍然不支持
   assert.equal(aws.capabilities.balance_query, false, '光帆没有余额查询')
   assert.equal(aws.capabilities.scheduled_power, false, '不支持定时开关机')
@@ -1198,6 +1206,78 @@ test('AWS：只监控指定实例时其余实例不入库', async () => {
     ['watch-me'],
     '只应监控列表里的实例',
   )
+})
+
+/**
+ * 单位换算在服务端完成：前端只提交 GB。
+ *
+ * 这条测试同时钉住「GB → 字节」的口径（1 GB = 10^9），
+ * 以及阈值也接受 GB 输入。
+ */
+test('配额规则接受 GB 输入并换算为字节', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    { name: 'gb-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+  ]
+  state.lightsailTraffic = {}
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS GB 输入',
+    credentials: { access_key_id: 'AKIDGBINPUT', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  const res = await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'gb-1',
+    label: 'gb-1',
+    threshold_gb: 1.5,
+    quota_override_gb: 3,
+    over_limit_action: 'notify_only',
+    alert_enabled: true,
+    dns_enabled: false,
+  })
+  assert.equal(res.status, 200)
+  // 额度覆盖在**采集时**才生效（usage_current 是采样快照），所以再采一轮
+  await refreshAccount(accountId)
+
+  const overview = await json<{
+    accounts: {
+      id: number
+      quotas: { subject: string; threshold_bytes: number; quota_bytes: number | null; threshold_gb: number }[]
+    }[]
+  }>(await call('/api/v1/overview'))
+  const quota = overview.accounts
+    .find((item) => item.id === accountId)
+    ?.quotas.find((item) => item.subject === 'gb-1')
+  assert.equal(quota?.threshold_bytes, 1_500_000_000, '1.5 GB 应换算成 1.5e9 字节')
+  assert.equal(quota?.quota_bytes, 3_000_000_000, '3 GB 应换算成 3e9 字节')
+  // 回填表单用的 GB 值由后端算好
+  assert.equal(quota?.threshold_gb, 1.5)
+})
+
+test('配额规则拒绝非法 GB 输入', async () => {
+  resetState()
+  const accounts = await json<{ accounts: { id: number; quotas: { subject: string }[] }[] }>(
+    await call('/api/v1/overview'),
+  )
+  const account = accounts.accounts.find((item) => item.quotas.length > 0)
+  assert.ok(account)
+  const subject = account.quotas[0]!.subject
+
+  const negative = await setQuotaRule(account.id, {
+    scope: 'instance',
+    subject,
+    label: subject,
+    threshold_gb: -1,
+    over_limit_action: 'notify_only',
+    alert_enabled: true,
+    dns_enabled: false,
+  })
+  assert.equal(negative.status, 400, '负阈值必须被拒绝')
 })
 
 test('AWS：实例额度覆盖优先于 API 值', async () => {

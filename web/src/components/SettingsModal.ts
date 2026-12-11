@@ -9,7 +9,7 @@
  */
 
 import { api, type DnsGroup, type SettingsResponse } from '@/api/client'
-import { OVER_LIMIT_ACTION_LABELS, can } from '@/lib/capabilities'
+import { can } from '@/lib/capabilities'
 import { el } from '@/lib/dom'
 import { loadSettings, reportError, runJob } from '@/lib/actions'
 import { currentTheme, setThemeMode, type ThemeMode } from '@/lib/theme'
@@ -350,5 +350,3 @@ function capabilityTable(settings: SettingsResponse): HTMLElement {
   table.append(tbody)
   return table
 }
-
-export { OVER_LIMIT_ACTION_LABELS }

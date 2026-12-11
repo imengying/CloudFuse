@@ -91,7 +91,8 @@ export interface ProviderMeta {
   id: string
   name: string
   capabilities: Capabilities
-  allowed_over_limit_actions: string[]
+  /** 允许的超限动作，含服务端给出的展示文案。 */
+  allowed_over_limit_actions: { value: string; label: string }[]
   quota_scope: QuotaScope
   period_label: string
   credential_fields: CredentialField[]
@@ -148,10 +149,25 @@ export interface QuotaInfo {
   percent: number | null
   used_human: string
   quota_human: string | null
+  /** 入 / 出向展示文本，后端已格式化。 */
+  in_human: string
+  out_human: string
+  /** 阈值展示文本；null 表示未设置（而不是 0 GB）。 */
+  threshold_human: string | null
+  /** 进度条填充宽度 0..100，直接用作 CSS 宽度。 */
+  bar_width: number
+  /** 语义色阶，直接拼成 CSS 类名 `tone-*`。 */
+  tone: 'unknown' | 'ok' | 'warn' | 'danger'
+  /** 百分比文本（一位小数）；额度未知时为 null。 */
+  percent_text: string | null
+  /** 额度在表单里的 GB 数值，直接回填输入框。 */
+  quota_gb: number | null
   sample_status: 'ok' | 'stale' | 'error'
   sample_error: string | null
   sampled_at: number | null
   threshold_bytes: number
+  /** 阈值在表单里的 GB 数值（后端算好，前端直接回填）。 */
+  threshold_gb: number
   over_limit_action: string
   over_limit_label: string
   alert_enabled: boolean
@@ -171,7 +187,11 @@ export interface BalanceInfo {
   currency: string | null
   cash: number | null
   credit: number | null
+  /** 可用余额展示文本（含币种符号）。 */
   display: string
+  /** 现金 / 信用分展示文本，后端已按同一规则格式化。 */
+  cash_display: string | null
+  credit_display: string | null
 }
 
 /**
@@ -479,13 +499,19 @@ export const api = {
       scope: string
       subject: string
       label: string
-      quota_override_bytes: number | null
-      threshold_bytes: number
       over_limit_action: string
       alert_enabled: boolean
       dns_enabled: boolean
       dns_group_id?: number | null
       dns_label?: string
+      /**
+       * 前端只提交 GB，换算与校验在服务端完成。
+       * `*_bytes` 保留给脚本 / 外部调用（GB 优先）。
+       */
+      threshold_gb?: number
+      quota_override_gb?: number | null
+      threshold_bytes?: number
+      quota_override_bytes?: number | null
     },
   ) =>
     request<{ updated: boolean }>(`/accounts/${accountId}/quota-rules`, {

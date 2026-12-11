@@ -72,10 +72,3 @@ export function assertCapabilitiesShape(caps: unknown): Capabilities {
   }
   return caps as Capabilities
 }
-
-/** 超限动作的展示文案。 */
-export const OVER_LIMIT_ACTION_LABELS: Record<string, string> = {
-  notify_only: '仅通知',
-  stop_and_notify: '停机并通知',
-  withdraw_dns: '摘除 DNS 并通知',
-}

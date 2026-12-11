@@ -182,10 +182,19 @@ function renderForm(
         rows: '3',
         placeholder: 'web-1=1000',
       })
-      textarea.value = Object.entries(existingMap)
-        .map(([key, bytes]) => `${key}=${(Number(bytes) / 1e9).toFixed(0)}`)
+      // 输入按 GB 处理，直接提交给 `instance_quota_overrides_gb`：
+      // 字节换算由后端完成，前端不乘 10^9。
+      const textareaKey =
+        item.key === 'instance_quota_overrides' ? 'instance_quota_overrides_gb' : item.key
+      // 回填优先取后端算好的 GB 版本（后端会补这个字段），不再自己除
+      const gbSource =
+        item.key === 'instance_quota_overrides' && previous.instance_quota_overrides_gb
+          ? (previous.instance_quota_overrides_gb as Record<string, number>)
+          : existingMap
+      textarea.value = Object.entries(gbSource)
+        .map(([key, value]) => `${key}=${Math.round(Number(value))}`)
         .join('\n')
-      configValues[item.key] = existingMap
+      configValues[textareaKey] = gbSource
       textarea.addEventListener('input', () => {
         const map: Record<string, number> = {}
         for (const line of textarea.value.split('\n')) {
@@ -194,9 +203,9 @@ function renderForm(
           const gb = Number(rawGb)
           // 非法数值直接忽略：宁可少覆盖一个，也不要把额度算成 0
           if (!Number.isFinite(gb) || gb <= 0) continue
-          map[rawKey] = Math.round(gb * 1e9)
+          map[rawKey] = gb
         }
-        configValues[item.key] = map
+        configValues[textareaKey] = map
       })
       return field(item.label, textarea, item.hint)
     }

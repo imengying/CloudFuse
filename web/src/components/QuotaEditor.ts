@@ -10,7 +10,7 @@
  */
 
 import { api, type AccountOverview, type ProviderMeta, type QuotaInfo, type SettingsResponse } from '@/api/client'
-import { OVER_LIMIT_ACTION_LABELS, can } from '@/lib/capabilities'
+import { can } from '@/lib/capabilities'
 import { el } from '@/lib/dom'
 import { reportError, runJob } from '@/lib/actions'
 import { toast } from '@/lib/store'
@@ -43,19 +43,20 @@ export function openQuotaEditor(
   }
   const target = quota
 
-  const thresholdGb = textInput(String(target.threshold_bytes > 0 ? (target.threshold_bytes / 1e9).toFixed(2) : '0'), {
+  // 初值直接取后端下发的 GB 数值：前端不做字节换算
+  const thresholdGb = textInput(target.threshold_bytes > 0 ? String(target.threshold_gb) : '0', {
     type: 'number',
     placeholder: '0 表示不告警',
   })
-  const quotaGb = textInput(
-    target.quota_bytes !== null ? (target.quota_bytes / 1e9).toFixed(2) : '',
-    { type: 'number', placeholder: '留空使用套餐默认值' },
-  )
+  const quotaGb = textInput(target.quota_gb !== null ? String(target.quota_gb) : '', {
+    type: 'number',
+    placeholder: '留空使用套餐默认值',
+  })
 
-  // 候选项来自能力矩阵 —— 这是本文件最关键的一行
-  const actionOptions = provider.allowed_over_limit_actions.map((value) => ({
+  // 候选项与文案都来自后端 —— 前端不再维护第二份标签表
+  const actionOptions = provider.allowed_over_limit_actions.map(({ value, label }) => ({
     value,
-    label: OVER_LIMIT_ACTION_LABELS[value] ?? value,
+    label,
   }))
   const actionSelect = selectInput(actionOptions, target.over_limit_action)
 
@@ -162,17 +163,16 @@ export function openQuotaEditor(
   }
 
   async function save(): Promise<void> {
-    const thresholdBytes = Math.round(Number(thresholdGb.value || 0) * 1e9)
-    if (!Number.isFinite(thresholdBytes) || thresholdBytes < 0) {
+    // 只提交 GB 数值，换算与校验都在服务端完成（单位口径全项目一处）
+    const thresholdValue = Number(thresholdGb.value || 0)
+    if (!Number.isFinite(thresholdValue) || thresholdValue < 0) {
       toast('阈值不合法', 'warn')
       return
     }
     const overrideRaw = quotaGb.value.trim()
-    const overrideBytes =
-      provider.capabilities.quota_scope === 'instance' && overrideRaw !== ''
-        ? Math.round(Number(overrideRaw) * 1e9)
-        : null
-    if (overrideBytes !== null && (!Number.isFinite(overrideBytes) || overrideBytes < 0)) {
+    const isInstanceScope = provider.capabilities.quota_scope === 'instance'
+    const overrideValue = isInstanceScope && overrideRaw !== '' ? Number(overrideRaw) : null
+    if (overrideValue !== null && (!Number.isFinite(overrideValue) || overrideValue < 0)) {
       toast('套餐额度不合法', 'warn')
       return
     }
@@ -190,8 +190,8 @@ export function openQuotaEditor(
         scope: target.scope,
         subject: target.subject,
         label: target.label,
-        quota_override_bytes: overrideBytes,
-        threshold_bytes: thresholdBytes,
+        quota_override_gb: overrideValue,
+        threshold_gb: thresholdValue,
         over_limit_action: actionSelect.value,
         alert_enabled: alertToggle.querySelector('input')?.checked ?? true,
         dns_enabled: dnsEnabled,

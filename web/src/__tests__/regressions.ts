@@ -157,6 +157,7 @@ globalRecord.window = Object.assign(globalRecord.window ?? {}, {
 const { can, CAPABILITY_BOOLEAN_KEYS, REQUIRED_CAPABILITY_KEYS, assertCapabilitiesShape } =
   await import('@/lib/capabilities')
 const { accountCard } = await import('@/components/AccountCard')
+const { humanBytes } = await import('@/api/client')
 type AccountOverview = import('@/api/client').AccountOverview
 
 // ---------------------------------------------------------------------------
@@ -208,7 +209,15 @@ function aliyunAccount(): AccountOverview {
     last_error: null,
     config_version: 1,
     config: {},
-    balance: { amount: 100, currency: 'CNY', cash: 100, credit: 0, display: '¥100.00' },
+    balance: {
+      amount: 100,
+      currency: 'CNY',
+      cash: 100,
+      credit: 0,
+      display: '¥100.00',
+      cash_display: '¥100.00',
+      credit_display: '¥0.00',
+    },
     instances: [
       {
         key: 'i-abc',
@@ -247,10 +256,18 @@ function aliyunAccount(): AccountOverview {
         percent: 6,
         used_human: '12.00 GB',
         quota_human: '200.00 GB',
+        in_human: '12.00 GB',
+        out_human: '0 B',
+        threshold_human: '150.00 GB',
+        bar_width: 6,
+        tone: 'ok',
+        percent_text: '6.0%',
+        quota_gb: 200,
         sample_status: 'ok',
         sample_error: null,
         sampled_at: Date.now(),
         threshold_bytes: 150_000_000_000,
+        threshold_gb: 150,
         over_limit_action: 'stop_and_notify',
         over_limit_label: '停机并通知',
         alert_enabled: true,
@@ -306,10 +323,18 @@ function awsAccount(): AccountOverview {
         percent: 10,
         used_human: '100.00 GB',
         quota_human: '1.00 TB',
+        in_human: '30.00 GB',
+        out_human: '70.00 GB',
+        threshold_human: '800.00 GB',
+        bar_width: 10,
+        tone: 'ok',
+        percent_text: '10.0%',
+        quota_gb: 1000,
         sample_status: 'ok',
         sample_error: null,
         sampled_at: Date.now(),
         threshold_bytes: 800_000_000_000,
+        threshold_gb: 800,
         over_limit_action: 'withdraw_dns',
         over_limit_label: '摘除 DNS 并通知',
         alert_enabled: true,
@@ -424,7 +449,20 @@ test('入/出向拆分只对支持的厂商显示', () => {
 test('配额未知时不显示百分比', () => {
   const account = awsAccount()
   const quota = account.quotas[0]!
-  account.quotas = [{ ...quota, quota_bytes: null, percent: null, quota_human: null }]
+  // 后端对「额度未知」会给 percent_text = null、tone = unknown，
+  // 前端据此显示提示而不是 0%
+  account.quotas = [
+    {
+      ...quota,
+      quota_bytes: null,
+      percent: null,
+      quota_human: null,
+      quota_gb: null,
+      percent_text: null,
+      tone: 'unknown',
+      bar_width: 0,
+    },
+  ]
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
   assert.ok(text.includes('配额未知'), '配额未知时应明确提示')
   assert.ok(!text.includes('0.0%'), '不得把未知当成 0%')
@@ -496,6 +534,28 @@ test('未开启 DDNS 时不渲染徽标', () => {
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
   assert.ok(!text.includes('lightssail'), '未开启时不该出现域名')
   assert.ok(!text.includes('DDNS 未选分组'), '未开启也不该出现该提示')
+})
+
+/**
+ * 字节格式化有两份实现：Rust 的 `human_bytes` 与 TS 的 `humanBytes`。
+ *
+ * 为什么允许重复：图表 tooltip 每次鼠标移动都要格式化，不可能去请求后端；
+ * 但两份实现必须**逐字一致**，否则会出现「卡片 2.50 GB、图表 2.5 GB」
+ * 这种没法解释的差异。这里用同一组输入钉住两边 ——
+ * 对应的 Rust 用例在 `models.rs` 的 `human_bytes_*`。
+ */
+test('字节格式化与 Rust 侧保持一致', () => {
+  const cases: [number, string][] = [
+    [0, '0 B'],
+    [999, '999 B'],
+    [1_500, '1.50 KB'],
+    [2_500_000_000, '2.50 GB'],
+    [1_000_000_000_000, '1.00 TB'],
+    [-5, '0 B'],
+  ]
+  for (const [bytes, expected] of cases) {
+    assert.equal(humanBytes(bytes), expected, `${bytes} 字节`)
+  }
 })
 
 test('超限动作候选项由能力矩阵推导', () => {

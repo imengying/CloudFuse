@@ -90,6 +90,12 @@ pub struct LightsailConfig {
     /// 用户为实例手动指定的月度额度，覆盖内置 bundle 表。
     /// 键为实例名（`instanceName`）。
     pub instance_quota_overrides: BTreeMap<String, i64>,
+    /// 同上，但以 **GB** 提交（表单与 API 都用这个）。
+    ///
+    /// 库内统一存字节，换算集中在这里完成 —— 前端不需要知道
+    /// 「1 GB = 10^9 字节」，也不必自己乘除（乘错一次就是 1000 倍偏差）。
+    #[serde(default, skip_serializing)]
+    pub instance_quota_overrides_gb: BTreeMap<String, f64>,
     /// 用户手动维护「要监控哪些实例」。为空 = 监控所选区域内的全部实例。
     #[serde(default)]
     pub monitored_instances: Vec<String>,
@@ -117,12 +123,32 @@ impl LightsailConfig {
         Self {
             regions,
             default_threshold_bytes: self.default_threshold_bytes.max(0),
-            instance_quota_overrides: self
-                .instance_quota_overrides
-                .iter()
-                .map(|(k, v)| (k.trim().to_string(), (*v).max(0)))
-                .filter(|(k, _)| !k.is_empty())
-                .collect(),
+            // GB 版本优先（表单路径），再做一次换算合并进字节表
+            instance_quota_overrides: {
+                let mut merged: BTreeMap<String, i64> = self
+                    .instance_quota_overrides
+                    .iter()
+                    .map(|(k, v)| (k.trim().to_string(), (*v).max(0)))
+                    .filter(|(k, _)| !k.is_empty())
+                    .collect();
+                for (key, gb) in &self.instance_quota_overrides_gb {
+                    let key = key.trim().to_string();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    // 非法或非正数视为「移除覆盖」，与表单留空同义
+                    match crate::view::gb_to_bytes(*gb) {
+                        Some(bytes) if bytes > 0 => {
+                            merged.insert(key, bytes);
+                        }
+                        _ => {
+                            merged.remove(&key);
+                        }
+                    }
+                }
+                merged
+            },
+            instance_quota_overrides_gb: BTreeMap::new(),
             monitored_instances: monitored,
         }
     }

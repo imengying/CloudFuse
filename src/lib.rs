@@ -30,6 +30,7 @@ mod jobs;
 mod models;
 mod notifier;
 mod provider;
+mod view;
 mod runtime;
 mod scheduler;
 mod tasks;
@@ -257,12 +258,22 @@ struct ProviderMetaOut {
     name: &'static str,
     capabilities: Capabilities,
     /// 该厂商允许的超限动作。
-    allowed_over_limit_actions: Vec<&'static str>,
+    /// 允许的超限动作，连同**服务端给出的展示文案**。
+    ///
+    /// 早先前端自己维护一张 `{值: 文案}` 表，两边一旦不同步就会出现
+    /// 「下拉里叫法变了、通知文案没变」这种割裂。
+    allowed_over_limit_actions: Vec<OverLimitActionOut>,
     quota_scope: &'static str,
     period_label: &'static str,
     /// 凭据字段（前端据此渲染表单）。
     credential_fields: Vec<CredentialField>,
     config_fields: Vec<ConfigField>,
+}
+
+#[derive(Serialize)]
+struct OverLimitActionOut {
+    value: &'static str,
+    label: &'static str,
 }
 
 #[derive(Serialize)]
@@ -317,7 +328,13 @@ struct BalanceOut {
     currency: Option<String>,
     cash: Option<f64>,
     credit: Option<f64>,
+    /// 可用余额的展示文本（含币种符号）。
     display: String,
+    /// 现金 / 信用分的展示文本；后端未提供时为 `None`。
+    ///
+    /// 与 `display` 同一套格式化规则，前端不再各写 `.toFixed(2)`。
+    cash_display: Option<String>,
+    credit_display: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -368,10 +385,25 @@ struct QuotaOut {
     percent: Option<f64>,
     used_human: String,
     quota_human: Option<String>,
+    /// 入 / 出向的展示文本（仅能力允许时才有意义，但算好不影响渲染）。
+    in_human: String,
+    out_human: String,
+    /// 阈值展示文本；阈值为 0 时为 `None`（表示「未设置」而非「0 GB」）。
+    threshold_human: Option<String>,
+    /// 进度条填充宽度（0..=100），前端直接用作 CSS 宽度。
+    bar_width: f64,
+    /// 语义色阶（ok / warn / danger / unknown），前端映射成 CSS 类名。
+    tone: &'static str,
+    /// 百分比展示文本（一位小数）；额度未知时为 `None`。
+    percent_text: Option<String>,
+    /// 额度在表单里的 GB 数值（两位小数）—— 直接回填输入框，不再换算。
+    quota_gb: Option<f64>,
     sample_status: String,
     sample_error: Option<String>,
     sampled_at: Option<i64>,
     threshold_bytes: i64,
+    /// 阈值在表单里的 GB 数值（直接回填输入框）。
+    threshold_gb: f64,
     over_limit_action: &'static str,
     over_limit_label: &'static str,
     alert_enabled: bool,
@@ -417,7 +449,10 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
                 allowed_over_limit_actions: caps
                     .allowed_over_limit_actions()
                     .into_iter()
-                    .map(|action| action.as_str())
+                    .map(|action| OverLimitActionOut {
+                        value: action.as_str(),
+                        label: action.label(),
+                    })
                     .collect(),
                 quota_scope: caps.quota_scope.as_str(),
                 period_label: caps.period_label,
@@ -542,8 +577,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
             continue;
         };
         let caps = provider.capabilities();
-        let config: serde_json::Value =
-            serde_json::from_str(&account.provider_config).unwrap_or(serde_json::json!({}));
+        let config = config_for_form(&account.provider_config, provider);
 
         let instances = app.db.list_instances(account.id).await.unwrap_or_default();
         let rules = app.db.list_quota_rules(account.id).await.unwrap_or_default();
@@ -569,6 +603,12 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
             config,
             balance: balance.map(|(balance, _sampled_at)| BalanceOut {
                 display: models::human_amount(balance.amount, balance.currency.as_deref()),
+                cash_display: balance
+                    .cash
+                    .map(|value| models::human_amount(value, balance.currency.as_deref())),
+                credit_display: balance
+                    .credit
+                    .map(|value| models::human_amount(value, balance.currency.as_deref())),
                 amount: balance.amount,
                 currency: balance.currency,
                 cash: balance.cash,
@@ -589,6 +629,43 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
         timezone: app.timezone.clone(),
         dns_groups: groups_dto,
     })
+}
+
+/// 账号配置下发给表单前的整形。
+///
+/// 库内的额度覆盖存的是**字节**，但表单里用户填的是 GB。与其让前端
+/// 各写一遍 `bytes / 1e9`（乘错一次就是 1000 倍偏差），不如在这里补一份
+/// `instance_quota_overrides_gb`，前端直接回填。
+fn config_for_form(raw: &str, provider: ProviderId) -> serde_json::Value {
+    let mut value: serde_json::Value =
+        serde_json::from_str(raw).unwrap_or(serde_json::json!({}));
+    if provider != ProviderId::AwsLightsail {
+        return value;
+    }
+    let Some(map) = value
+        .get("instance_quota_overrides")
+        .and_then(|node| node.as_object())
+        .cloned()
+    else {
+        return value;
+    };
+    let gb: serde_json::Map<String, serde_json::Value> = map
+        .into_iter()
+        .filter_map(|(key, bytes)| {
+            let bytes = bytes.as_i64()?;
+            Some((
+                key,
+                serde_json::Value::from(view::bytes_to_gb(bytes)),
+            ))
+        })
+        .collect();
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "instance_quota_overrides_gb".into(),
+            serde_json::Value::Object(gb),
+        );
+    }
+    value
 }
 
 /// 实例 DTO。**电源相关字段只在能力允许时出现**，前端无需二次判断。
@@ -676,6 +753,7 @@ fn build_quotas(
             .iter()
             .find(|record| record.scope == row.scope && record.subject == row.subject);
 
+        let percent = provider::quota::usage_percent(row.used_bytes, row.quota_bytes);
         out.push(QuotaOut {
             scope: scope.as_str(),
             subject: row.subject.clone(),
@@ -685,13 +763,24 @@ fn build_quotas(
             in_bytes: row.in_bytes,
             out_bytes: row.out_bytes,
             quota_bytes: row.quota_bytes,
-            percent: provider::quota::usage_percent(row.used_bytes, row.quota_bytes),
+            percent,
             used_human: models::human_bytes(row.used_bytes),
             quota_human: row.quota_bytes.map(models::human_bytes),
+            in_human: models::human_bytes(row.in_bytes),
+            out_human: models::human_bytes(row.out_bytes),
+            threshold_human: rule
+                .map(|rule| rule.threshold_bytes)
+                .filter(|bytes| *bytes > 0)
+                .map(models::human_bytes),
+            bar_width: view::bar_width(percent),
+            tone: view::tone_for_percent(percent).as_str(),
+            percent_text: view::percent_text(percent),
+            quota_gb: row.quota_bytes.map(view::bytes_to_gb),
             sample_status: row.sample_status.clone(),
             sample_error: row.sample_error.clone(),
             sampled_at: row.sampled_at,
             threshold_bytes: rule.map(|rule| rule.threshold_bytes).unwrap_or(0),
+            threshold_gb: view::bytes_to_gb(rule.map(|rule| rule.threshold_bytes).unwrap_or(0)),
             over_limit_action: action.as_str(),
             over_limit_label: action.label(),
             alert_enabled: rule.is_some_and(|rule| rule.alert_on()),
@@ -1121,8 +1210,14 @@ struct QuotaRuleInput {
     subject: String,
     #[serde(default)]
     label: String,
+    /// 额度覆盖：优先用 GB 版本（前端表单的直接输入），保留字节版本用于兼容脚本调用。
+    #[serde(default)]
+    quota_override_gb: Option<f64>,
     #[serde(default)]
     quota_override_bytes: Option<i64>,
+    /// 阈值：同上，GB 优先。
+    #[serde(default)]
+    threshold_gb: Option<f64>,
     #[serde(default)]
     threshold_bytes: i64,
     #[serde(default)]
@@ -1181,12 +1276,30 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
             "capability_unsupported",
         );
     }
-    if input.threshold_bytes < 0 {
-        return error_response(400, "阈值不能为负数");
-    }
-    if input.quota_override_bytes.is_some_and(|value| value < 0) {
-        return error_response(400, "配额覆盖值不能为负数");
-    }
+    // 单位换算统一在服务端做：前端只提交用户输入的 GB 数值。
+    // 这样「1 GB = 10^9 字节」这个口径全项目只有一处。
+    let threshold_bytes = match input.threshold_gb {
+        Some(gb) => match view::gb_to_bytes(gb) {
+            Some(bytes) => bytes,
+            None => return error_response(400, "阈值必须是大于等于 0 的数字"),
+        },
+        None if input.threshold_bytes < 0 => {
+            return error_response(400, "阈值不能为负数");
+        }
+        None => input.threshold_bytes,
+    };
+    let quota_override_bytes = match input.quota_override_gb {
+        Some(gb) => match view::gb_to_bytes(gb) {
+            // 0 表示「清除覆盖」，与留空等价
+            Some(0) => None,
+            Some(bytes) => Some(bytes),
+            None => return error_response(400, "额度覆盖必须是大于等于 0 的数字"),
+        },
+        None if input.quota_override_bytes.is_some_and(|value| value < 0) => {
+            return error_response(400, "配额覆盖值不能为负数");
+        }
+        None => input.quota_override_bytes,
+    };
 
     // DDNS 校验：能力闸门 + 分组存在性 + 记录名合法性。
     // 开启联动却没选分组是常见误操作 —— 与其静默不发布，不如直接拒绝。
@@ -1232,8 +1345,8 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
             scope,
             subject,
             input.label.trim(),
-            input.quota_override_bytes,
-            input.threshold_bytes,
+            quota_override_bytes,
+            threshold_bytes,
             action.as_str(),
             input.alert_enabled,
             dns_enabled,
@@ -2215,15 +2328,34 @@ mod tests {
         assert!(aws.capabilities.instance_power);
         assert!(aws.capabilities.threshold_stop);
         assert!(!aws.capabilities.scheduled_power);
-        assert!(aws.allowed_over_limit_actions.contains(&"stop_and_notify"));
-        assert!(aws.allowed_over_limit_actions.contains(&"withdraw_dns"));
+        assert!(
+            aws.allowed_over_limit_actions
+                .iter()
+                .any(|action| action.value == "stop_and_notify")
+        );
+        assert!(
+            aws.allowed_over_limit_actions
+                .iter()
+                .any(|action| action.value == "withdraw_dns")
+        );
+        // 文案由服务端下发，前端不再维护第二份表
+        assert!(
+            aws.allowed_over_limit_actions
+                .iter()
+                .all(|action| !action.label.is_empty())
+        );
         assert_eq!(aws.quota_scope, "instance");
         // 前端需要完整凭据字段（含可选的 session_token）
         assert!(aws.credential_fields.iter().any(|f| f.key == "session_token"));
 
         let aliyun = meta.iter().find(|m| m.id == "aliyun_cdt").unwrap();
         assert!(aliyun.capabilities.instance_power);
-        assert!(aliyun.allowed_over_limit_actions.contains(&"stop_and_notify"));
+        assert!(
+            aliyun
+                .allowed_over_limit_actions
+                .iter()
+                .any(|action| action.value == "stop_and_notify")
+        );
         assert_eq!(aliyun.quota_scope, "account");
     }
 

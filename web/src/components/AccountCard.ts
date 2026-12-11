@@ -100,7 +100,10 @@ function balanceStrip(account: AccountOverview): HTMLElement {
     balance
       ? el(
           'span',
-          { class: 'balance-detail', text: `现金 ${balance.cash?.toFixed(2) ?? '—'} / 信用 ${balance.credit?.toFixed(2) ?? '—'}` },
+          {
+            class: 'balance-detail',
+            text: `现金 ${balance.cash_display ?? '—'} / 信用 ${balance.credit_display ?? '—'}`,
+          },
         )
       : null,
   )
@@ -162,30 +165,28 @@ function quotaRow(
   handlers: AccountCardHandlers,
 ): HTMLElement {
   const caps = account.capabilities
-  const percent = quota.percent
-  const tone = percent === null ? 'unknown' : percent >= 100 ? 'danger' : percent >= 80 ? 'warn' : 'ok'
 
+  // 色阶、宽度、百分比文本全部由后端算好：
+  // 前端只负责把它们塞进 DOM，不再做任何数值判断或单位换算。
   const bar = el(
     'div',
     { class: 'meter', role: 'progressbar', 'aria-label': `${quota.label} 配额占用` },
     el('div', {
-      class: `meter-fill tone-${tone}`,
-      style: `width:${percent === null ? 0 : Math.min(percent, 100)}%`,
+      class: `meter-fill tone-${quota.tone}`,
+      style: `width:${quota.bar_width}%`,
     }),
   )
 
   const details = [
     el('span', { text: `已用 ${quota.used_human}` }),
     quota.quota_human ? el('span', { text: `套餐 ${quota.quota_human}` }) : null,
-    percent === null
-      ? el('span', { class: 'text-warn', text: '配额未知（请手动填写）' })
-      : el('span', { text: `${percent.toFixed(1)}%` }),
-    quota.threshold_bytes > 0
-      ? el('span', { text: `阈值 ${(quota.threshold_bytes / 1e9).toFixed(2)} GB` })
-      : null,
+    quota.percent_text
+      ? el('span', { text: quota.percent_text })
+      : el('span', { class: 'text-warn', text: '配额未知（请手动填写）' }),
+    quota.threshold_human ? el('span', { text: `阈值 ${quota.threshold_human}` }) : null,
     // 入/出向拆分：仅 usage_split_in_out 的厂商
     can(caps, 'usage_split_in_out')
-      ? el('span', { class: 'text-muted', text: `入 ${(quota.in_bytes / 1e9).toFixed(2)} GB / 出 ${(quota.out_bytes / 1e9).toFixed(2)} GB` })
+      ? el('span', { class: 'text-muted', text: `入 ${quota.in_human} / 出 ${quota.out_human}` })
       : null,
   ].filter((node): node is HTMLElement => node !== null)
 
