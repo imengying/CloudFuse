@@ -1075,8 +1075,12 @@ fn parse_instance(item: &Value, fallback_region: &str) -> Option<InstanceDescrip
         bundle_id,
         monthly_quota_bytes,
         status: parse_status(state),
+        // Lightsail 的公网 IPv4 字段是 `publicIpAddress`。
+        // `ipv4Address` 是早期文档与部分 SDK 包装层用的名字，这里两者都认，
+        // 避免凭一个来源就把自己钉死在可能不存在的字段上。
         public_ip: item
-            .get("ipv4Address")
+            .get("publicIpAddress")
+            .or_else(|| item.get("ipv4Address"))
             .and_then(Value::as_str)
             .filter(|ip| !ip.is_empty())
             .map(str::to_string),
@@ -1679,7 +1683,7 @@ mod tests {
             "blueprintId": "amazon_linux_2023",
             "state": { "name": "running", "code": 16 },
             "location": { "regionName": "us-east-1", "availabilityZone": "us-east-1a" },
-            "ipv4Address": "54.0.0.1",
+            "publicIpAddress": "54.0.0.1",
             "ipv6Addresses": ["2600:1f18::1/128"],
             "privateIpAddress": "172.26.0.5"
         });
@@ -1700,6 +1704,19 @@ mod tests {
             Some(1_000_000_000_000),
             "nano 套餐 1 TB"
         );
+    }
+
+    #[test]
+    fn parse_instance_accepts_legacy_ipv4_field() {
+        // 个别 SDK 包装层仍返回 `ipv4Address`，不能因此丢掉公网 IP
+        let item = json!({
+            "name": "legacy",
+            "state": { "name": "running" },
+            "location": { "regionName": "us-east-1" },
+            "ipv4Address": "54.0.0.9"
+        });
+        let instance = parse_instance(&item, "us-east-1").unwrap();
+        assert_eq!(instance.public_ip.as_deref(), Some("54.0.0.9"));
     }
 
     #[test]

@@ -463,7 +463,9 @@ function toLightsailJson(instance: LightsailInstance) {
     blueprintId: 'amazon_linux_2023',
     state: { name: instance.state, code: 16 },
     location: { regionName: instance.region, availabilityZone: `${instance.region}a` },
-    ipv4Address: instance.ipv4,
+    // 真实字段名是 publicIpAddress —— 夹具必须与线上一致，
+    // 否则「读错字段」这类缺陷会一路绿灯（早期就因此漏掉过公网 IP）。
+    publicIpAddress: instance.ipv4,
     ipv6Addresses: instance.ipv6 ? [instance.ipv6] : [],
     privateIpAddress: '172.26.0.9',
   }

@@ -54,6 +54,14 @@ html[data-theme='dark'] {
   box-sizing: border-box;
 }
 
+/* `hidden` 属性必须永远赢过组件自己的 display。
+   UA 样式表里 `[hidden] { display: none }` 的优先级低于任何类选择器，
+   所以只要某个类写了 `display: flex`，元素即使设了 `hidden` 也会显示 ——
+   曾让概览页顶部常驻一条空的红色错误横幅。 */
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   background: var(--bg);
