@@ -17,7 +17,8 @@ PRAGMA foreign_keys = ON;
 -- ---------------------------------------------------------------------------
 -- settings：全局配置 KV
 --   schema_version / timezone / daily_report / advanced
---   telegram / bark / turnstile / cloudflare_dns
+--   telegram / bark / turnstile / advanced / daily_report
+--   （Cloudflare 凭据已迁到 dns_groups，每个分组一份）
 -- 管理员账号密码不在此表，只来自环境变量（ADMIN_USERNAME / ADMIN_PASSWORD）。
 -- ---------------------------------------------------------------------------
 CREATE TABLE settings (
@@ -124,7 +125,12 @@ CREATE TABLE quota_rules (
   over_limit_action   TEXT    NOT NULL DEFAULT 'notify_only'
     CHECK (over_limit_action IN ('notify_only', 'stop_and_notify', 'withdraw_dns')),
   alert_enabled       INTEGER NOT NULL DEFAULT 1,
+  -- DDNS 联动：dns_enabled 为 1 时，该主体会以 dns_label 发布到 dns_group_id 指定的分组。
   dns_enabled         INTEGER NOT NULL DEFAULT 0,
+  -- 指向 dns_groups.id。NULL = 尚未选择分组（UI 显示「未选择」，不发布任何记录）。
+  dns_group_id        INTEGER,
+  -- 记录名（不含分组域名）。空串 = 用实例名派生。
+  dns_label           TEXT    NOT NULL DEFAULT '',
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
   PRIMARY KEY (account_id, scope, subject)
@@ -211,13 +217,33 @@ CREATE TABLE usage_ledger (
 CREATE INDEX idx_usage_ledger_day ON usage_ledger (account_id, day);
 
 -- ---------------------------------------------------------------------------
+-- dns_groups：DDNS 分组。一个分组 = 一个 Cloudflare Zone + 一个默认域名后缀。
+--
+-- 之所以要分组：不同业务线常常落在不同 Zone（甚至不同 Cloudflare 账号），
+-- 而「实例名 + 全局后缀」的旧模型逼所有人共用一个域名。
+-- 分组独立存 Token（AES-GCM 加密），互不影响。
+-- ---------------------------------------------------------------------------
+CREATE TABLE dns_groups (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT    NOT NULL,
+  zone_id     TEXT    NOT NULL,
+  -- 记录名后缀，例如 `lightsail.example.com`：实例记录会成为 `<label>.lightsail.example.com`
+  suffix      TEXT    NOT NULL,
+  token_enc   TEXT    NOT NULL,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_dns_groups_name ON dns_groups (name);
+
+-- ---------------------------------------------------------------------------
 -- dns_records：每个 quota subject 对应一条 Cloudflare A 记录的收敛状态
--- 凭据（Zone / Token）在 settings.cloudflare_dns，跨账号共享。
+-- Zone / Token 来自 dns_groups（每个主体绑定一个分组）。
 -- ---------------------------------------------------------------------------
 CREATE TABLE dns_records (
   account_id   INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
   scope        TEXT    NOT NULL CHECK (scope IN ('account', 'instance')),
   subject      TEXT    NOT NULL DEFAULT '',
+  group_id     INTEGER,
   zone_id      TEXT    NOT NULL DEFAULT '',
   name         TEXT    NOT NULL DEFAULT '',
   record_id    TEXT,
@@ -312,5 +338,4 @@ INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
   ('advanced',        '{"log_level":"error","job_lock_ttl_ms":600000,"session_ttl_ms":604800000,"history_hourly_keep":25,"history_daily_keep":31}', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('telegram',        '{"enabled":false,"token_enc":null,"chat_id":null}', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('bark',            '{"enabled":false,"server_url":"https://api.day.app","device_key_enc":null,"normal_level":"active","alert_level":"critical"}', CAST(strftime('%s','now') AS INTEGER) * 1000),
-  ('turnstile',       '{"enabled":false,"site_key":null,"secret_enc":null}', CAST(strftime('%s','now') AS INTEGER) * 1000),
-  ('cloudflare_dns',  '{"zone_id":"","name_suffix":"","token_enc":null}', CAST(strftime('%s','now') AS INTEGER) * 1000);
+  ('turnstile',       '{"enabled":false,"site_key":null,"secret_enc":null}', CAST(strftime('%s','now') AS INTEGER) * 1000);

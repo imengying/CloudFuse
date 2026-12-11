@@ -203,7 +203,6 @@ pub mod setting_key {
     pub const TELEGRAM: &str = "telegram";
     pub const BARK: &str = "bark";
     pub const TURNSTILE: &str = "turnstile";
-    pub const CLOUDFLARE_DNS: &str = "cloudflare_dns";
 }
 
 /// `accounts` 行。
@@ -326,6 +325,10 @@ pub struct QuotaRuleRow {
     pub over_limit_action: String,
     pub alert_enabled: i64,
     pub dns_enabled: i64,
+    /// 绑定的 DDNS 分组；`None` = 未选（此时即使 dns_enabled 为真也不发布）。
+    pub dns_group_id: Option<i64>,
+    /// 记录名（不含分组后缀）。空串 = 用实例名派生。
+    pub dns_label: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -953,6 +956,8 @@ mod tests {
             over_limit_action: "withdraw_dns".into(),
             alert_enabled: 1,
             dns_enabled: 1,
+            dns_group_id: Some(1),
+            dns_label: String::new(),
             created_at: 0,
             updated_at: 0,
         };

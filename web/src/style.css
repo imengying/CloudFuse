@@ -99,8 +99,16 @@ p {
 
 .brand {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
+}
+
+/* 标志：与 favicon 同一份 SVG，尺寸固定避免布局抖动 */
+.brand-mark {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: 7px;
 }
 
 .brand h1 {

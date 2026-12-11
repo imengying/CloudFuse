@@ -255,6 +255,9 @@ function aliyunAccount(): AccountOverview {
         over_limit_label: '停机并通知',
         alert_enabled: true,
         dns_enabled: true,
+        dns_group_id: 1,
+        dns_label: '',
+        dns_record_name: 'overseas.lightsail.example.com',
         threshold_fired: false,
         dns: null,
       },
@@ -323,8 +326,17 @@ function awsAccount(): AccountOverview {
         over_limit_label: '摘除 DNS 并通知',
         alert_enabled: true,
         dns_enabled: true,
+        dns_group_id: 1,
+        dns_label: '',
+        dns_record_name: 'web-1.lightsail.example.com',
         threshold_fired: false,
-        dns: { name: 'web-1.light.example.com', published_ip: '54.0.0.1', desired_state: 'published', last_error: null },
+        dns: {
+          group_name: '主站',
+          name: 'web-1.lightsail.example.com',
+          published_ip: '54.0.0.1',
+          desired_state: 'published',
+          last_error: null,
+        },
       },
     ],
   }
@@ -466,6 +478,36 @@ test('光帆运行时显示固定 IPv6 且不做换 IP 提示', () => {
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
   assert.ok(text.includes('2600:1f18::9（固定）'), 'IPv6 应标注为固定')
   assert.ok(!text.includes('新的 IPv4'), '运行时不该提示换 IP')
+})
+
+/**
+ * DDNS 分组：实例侧只能在「设置里已建好的分组」里选。
+ *
+ * 关键行为是「开了但没选分组」不能假装已发布 —— 否则用户会以为
+ * 记录已经生效，等到发现域名不解析已经过去很久。
+ */
+test('DDNS 徽标展示分组名与完整域名', () => {
+  const account = awsAccount()
+  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(text.includes('主站 · web-1.lightsail.example.com'), `实际文本：${text}`)
+})
+
+test('开了 DDNS 但未选分组时明确提示', () => {
+  const account = awsAccount()
+  account.quotas[0]!.dns_group_id = null
+  account.quotas[0]!.dns_record_name = null
+  account.quotas[0]!.dns = null
+  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(text.includes('DDNS 未选分组'), '必须提示还没真正发布')
+  assert.ok(!text.includes('lightsail.example.com'), '未选分组时不该显示任何域名')
+})
+
+test('未开启 DDNS 时不渲染徽标', () => {
+  const account = awsAccount()
+  account.quotas[0]!.dns_enabled = false
+  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(!text.includes('lightssail'), '未开启时不该出现域名')
+  assert.ok(!text.includes('DDNS 未选分组'), '未开启也不该出现该提示')
 })
 
 test('无池数据时不渲染旁注', () => {

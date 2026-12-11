@@ -14,9 +14,16 @@
 //! 本模块负责把 Cloudflare 侧拉齐到该状态。这样两家云共用一份实现，
 //! 也天然获得幂等性：重复执行同一期望状态不会产生多余调用。
 //!
+//! ## 分组
+//!
+//! 每个主体属于**一个** DNS 分组（`dns_groups` 一行 = 一个 Zone + 一个后缀）。
+//! 分组各自持有 Token（AES-GCM 加密），互不影响 —— 不同业务线可以落在
+//! 不同 Cloudflare 账号下。主体在实例界面点「开启 DDNS」并选中分组后，
+//! 才会被发布；未选分组时既不发布也不报错。
+//!
 //! ## 安全
 //!
-//! * Zone ID 与 API Token 存在 `settings.cloudflare_dns`，Token 用 AES-GCM 加密。
+//! * 每个分组的 Zone ID 与 API Token 存在 `dns_groups`，Token 用 AES-GCM 加密。
 //! * 错误信息**绝不包含响应原文**（代理/异常响应可能回显凭据），只保留
 //!   HTTP 状态码与 Cloudflare 错误码。
 //! * 记录固定 `proxied = false`（仅 DNS）与 `ttl = 300`。
@@ -29,101 +36,135 @@ use worker::{Headers, Method, Request, RequestInit, wasm_bindgen::JsValue};
 pub const TTL: u32 = 300;
 
 // ===========================================================================
-// 配置
+// 分组
 // ===========================================================================
 
-/// 跨账号共享的 Cloudflare 凭据（存 `settings.cloudflare_dns`）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CloudflareDnsConfig {
-    /// Zone ID（32 位十六进制）。
+/// 一个 DDNS 分组：一个 Cloudflare Zone + 一个记录名后缀。
+///
+/// 分组的价值在于「实例名 + 全局后缀」没法表达多业务线：不同 Zone、
+/// 不同 Cloudflare 账号必须能共存。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DnsGroup {
+    pub id: i64,
+    pub name: String,
     pub zone_id: String,
-    /// 子域后缀，例如 `lightsail`：主体的记录名会成为 `light.example.com`。
-    ///
-    /// 账号级主体（阿里云流量池）不参与 DNS 联动，因此这里只给实例级主体用。
-    pub name_suffix: String,
+    /// 记录名后缀，例如 `lightsail.example.com`。
+    pub suffix: String,
     /// API Token 密文。
-    pub token_enc: Option<String>,
+    pub token_enc: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
-impl CloudflareDnsConfig {
+impl DnsGroup {
     /// 配置是否完整可用。
     pub fn configured(&self) -> bool {
-        let zone = self.zone_id.trim();
-        zone.len() == 32
-            && zone.bytes().all(|b| b.is_ascii_hexdigit())
-            && valid_domain(&self.name_suffix)
-            && self.token_enc.as_deref().is_some_and(|v| !v.is_empty())
+        valid_zone_id(&self.zone_id) && valid_domain(&self.suffix) && !self.token_enc.is_empty()
+    }
+
+    /// 完整记录名：`<label>.<suffix>`。
+    pub fn record_name(&self, label: &str) -> String {
+        format!("{}.{}", instance_label_to_record(label), self.suffix)
     }
 
     /// 下发给前端的形状（不含密文）。
-    pub fn dto(&self) -> CloudflareDnsDto {
-        CloudflareDnsDto {
+    pub fn dto(&self) -> DnsGroupDto {
+        DnsGroupDto {
+            id: self.id,
+            name: self.name.clone(),
             zone_id: self.zone_id.clone(),
-            name_suffix: self.name_suffix.clone(),
-            token_configured: self.token_enc.is_some(),
+            suffix: self.suffix.clone(),
+            token_configured: !self.token_enc.is_empty(),
             configured: self.configured(),
+            usage: 0,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct CloudflareDnsDto {
+pub struct DnsGroupDto {
+    pub id: i64,
+    pub name: String,
     pub zone_id: String,
-    pub name_suffix: String,
+    pub suffix: String,
     pub token_configured: bool,
     pub configured: bool,
+    /// 有多少个主体在用这个分组（删除前提示用）。
+    #[serde(skip_serializing_if = "is_zero")]
+    pub usage: i64,
 }
 
-/// 前端提交的 DNS 配置。
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
+/// 前端提交的分组配置（新建或修改）。
 #[derive(Debug, Clone, Deserialize)]
-pub struct CloudflareDnsInput {
+pub struct DnsGroupInput {
+    /// 修改时由前端带上，用于「留空 Token 则沿用已存值」。
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub zone_id: String,
-    pub name_suffix: String,
-    /// 留空表示沿用已存 Token。
+    #[serde(default)]
+    pub suffix: String,
+    /// 留空表示沿用已存 Token（仅修改时有意义）。
     #[serde(default)]
     pub api_token: Option<String>,
 }
 
-impl CloudflareDnsInput {
-    pub fn apply(
-        &self,
-        previous: &CloudflareDnsConfig,
-        encrypt: impl Fn(&str) -> Result<String, String>,
-    ) -> Result<CloudflareDnsConfig, String> {
+impl DnsGroupInput {
+    /// 校验并规范化。`previous` 为 `None` 表示新建。
+    pub fn normalize(&self) -> Result<NormalizedGroup, String> {
+        let name = self.name.trim().to_string();
+        if name.is_empty() || name.chars().count() > 32 {
+            return Err("分组名称不能为空且不超过 32 字".into());
+        }
         let zone_id = self.zone_id.trim().to_ascii_lowercase();
-        let name_suffix = self
-            .name_suffix
+        if !valid_zone_id(&zone_id) {
+            return Err("Cloudflare Zone ID 应为 32 位十六进制字符".into());
+        }
+        let suffix = self
+            .suffix
             .trim()
             .trim_end_matches('.')
             .to_ascii_lowercase();
-        let supplied = self
+        if !valid_domain(&suffix) {
+            return Err("请填写完整域名，例如 lightsail.example.com".into());
+        }
+        let token = self
             .api_token
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        if zone_id.len() != 32 || !zone_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Cloudflare Zone ID 应为 32 位十六进制字符".into());
-        }
-        if !valid_domain(&name_suffix) {
-            return Err("请填写完整域名，例如 light.example.com".into());
-        }
-        if supplied.is_none() && previous.token_enc.is_none() {
-            return Err("请填写 Cloudflare API Token".into());
-        }
-        if supplied.is_some_and(|s| s.len() > 512 || s.contains(['\r', '\n'])) {
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if token.as_deref().is_some_and(|s| s.len() > 512 || s.contains(['\r', '\n'])) {
             return Err("Cloudflare API Token 格式不合法".into());
         }
-        Ok(CloudflareDnsConfig {
+        Ok(NormalizedGroup {
+            name,
             zone_id,
-            name_suffix,
-            token_enc: match supplied {
-                Some(token) => Some(encrypt(token)?),
-                None => previous.token_enc.clone(),
-            },
+            suffix,
+            token,
         })
     }
+}
+
+/// 校验通过、尚未加密的分组字段。
+#[derive(Debug, Clone)]
+pub struct NormalizedGroup {
+    pub name: String,
+    pub zone_id: String,
+    pub suffix: String,
+    /// `None` = 沿用旧 Token。
+    pub token: Option<String>,
+}
+
+pub fn valid_zone_id(zone_id: &str) -> bool {
+    let zone = zone_id.trim();
+    zone.len() == 32 && zone.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// 域名合法性：至少两段，每段字母数字与连字符。
@@ -203,6 +244,8 @@ impl DesiredState {
 /// `dns_records` 表一行（收敛状态）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DnsRecordState {
+    /// 绑定的分组（`dns_groups.id`）。分组换了要重新发布。
+    pub group_id: Option<i64>,
     pub zone_id: String,
     pub name: String,
     pub record_id: Option<String>,
@@ -217,12 +260,21 @@ pub struct DnsRecordState {
 }
 
 impl DnsRecordState {
-    pub fn new(zone_id: &str, name: &str) -> Self {
+    pub fn new(group_id: i64, zone_id: &str, name: &str) -> Self {
         Self {
+            group_id: Some(group_id),
             zone_id: zone_id.to_string(),
             name: name.to_string(),
             ..Self::default()
         }
+    }
+
+    /// 当前状态是否还对应这个分组与记录名。
+    ///
+    /// 换了分组或改了记录名，旧记录必须先在**旧 Zone** 里删掉，
+    /// 否则会留下一条永远没人回收的 A 记录。
+    pub fn matches(&self, group_id: i64, name: &str) -> bool {
+        self.group_id == Some(group_id) && self.name.eq_ignore_ascii_case(name)
     }
 
     /// 当前是否已经处于期望状态（无需任何调用）。
@@ -258,6 +310,51 @@ pub struct CloudflareDns<'a> {
 }
 
 impl CloudflareDns<'_> {
+    /// 校验 Zone 可访问，返回 Zone 名。
+    ///
+    /// 只读一次 `GET /zones/{id}`：同时验证 Token 权限与 Zone ID 正确性。
+    pub async fn check_zone(&self) -> Result<String, String> {
+        let headers = Headers::new();
+        headers
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .map_err(|_| "认证头构造失败")?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get).with_headers(headers);
+        let request = Request::new_with_init(
+            &format!(
+                "https://api.cloudflare.com/client/v4/zones/{}",
+                self.zone_id
+            ),
+            &init,
+        )
+        .map_err(|_| "请求构造失败")?;
+
+        let (status, text) = crate::runtime::fetch_text(request, 4_000)
+            .await
+            .map_err(|_| "Cloudflare 请求失败或超时")?;
+        let value: Value = serde_json::from_str(&text).map_err(|_| "Cloudflare 返回了无效响应")?;
+        if status == 401 || status == 403 {
+            return Err("API Token 无效或没有该 Zone 的读取权限".into());
+        }
+        if status == 404 {
+            return Err("Zone ID 不存在，或 Token 无权访问".into());
+        }
+        if value.get("success").and_then(Value::as_bool) != Some(true) {
+            // 不回显响应原文（可能含凭据）
+            let code = value
+                .pointer("/errors/0/code")
+                .and_then(Value::as_i64)
+                .map(|code| format!("（错误码 {code}）"))
+                .unwrap_or_default();
+            return Err(format!("Cloudflare 拒绝了请求{code}"));
+        }
+        Ok(value
+            .pointer("/result/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string())
+    }
+
     async fn call(&self, method: Method, suffix: &str, body: Option<Value>) -> Result<Value, String> {
         let headers = Headers::new();
         headers
@@ -434,7 +531,7 @@ mod tests {
     #[test]
     fn convergence_semantics() {
         // 期望发布但没有记录 → 未收敛
-        let mut state = DnsRecordState::new("z", "a.example.com");
+        let mut state = DnsRecordState::new(1, "z", "a.example.com");
         state.desired_state = DesiredState::Published;
         assert!(!state.converged());
 
@@ -453,86 +550,96 @@ mod tests {
     }
 
     #[test]
-    fn dns_config_requires_complete_fields() {
-        let mut config = CloudflareDnsConfig::default();
-        assert!(!config.configured());
+    fn group_requires_complete_fields() {
+        let mut group = DnsGroup::default();
+        assert!(!group.configured());
 
-        config.zone_id = "a".repeat(32);
-        assert!(!config.configured(), "缺 token");
+        group.zone_id = "a".repeat(32);
+        assert!(!group.configured(), "缺 token");
 
-        config.token_enc = Some("cipher".into());
-        assert!(!config.configured(), "缺域名");
+        group.token_enc = "cipher".into();
+        assert!(!group.configured(), "缺后缀");
 
-        config.name_suffix = "light.example.com".into();
-        assert!(config.configured());
+        group.suffix = "lightsail.example.com".into();
+        assert!(group.configured());
 
-        config.zone_id = "zzz".into();
-        assert!(!config.configured(), "Zone ID 必须是十六进制");
+        group.zone_id = "zzz".into();
+        assert!(!group.configured(), "Zone ID 必须是十六进制");
+    }
+
+    /// 记录名 = 实例名规范化 + 分组后缀。
+    /// 这是「实例界面开 DDNS 就能用」的核心：用户不需要自己拼域名。
+    #[test]
+    fn record_name_combines_label_and_group_suffix() {
+        let group = DnsGroup {
+            id: 1,
+            name: "主站".into(),
+            zone_id: "a".repeat(32),
+            suffix: "lightsail.example.com".into(),
+            token_enc: "cipher".into(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert_eq!(group.record_name("web-1"), "web-1.lightsail.example.com");
+        // 实例名里的大写与下划线会被规范化
+        assert_eq!(
+            group.record_name("Web_Server 01"),
+            "web-server-01.lightsail.example.com"
+        );
+        // 自定义记录名走同一条规范化
+        assert_eq!(group.record_name("API"), "api.lightsail.example.com");
     }
 
     #[test]
-    fn dto_never_leaks_token() {
-        let config = CloudflareDnsConfig {
+    fn group_dto_never_leaks_token() {
+        let group = DnsGroup {
+            id: 7,
+            name: "主站".into(),
             zone_id: "a".repeat(32),
-            name_suffix: "light.example.com".into(),
-            token_enc: Some("super-secret-ciphertext".into()),
+            suffix: "light.example.com".into(),
+            token_enc: "super-secret-ciphertext".into(),
+            created_at: 0,
+            updated_at: 0,
         };
-        let json = serde_json::to_string(&config.dto()).unwrap();
+        let json = serde_json::to_string(&group.dto()).unwrap();
         assert!(!json.contains("super-secret-ciphertext"));
         assert!(json.contains("\"token_configured\":true"));
         assert!(json.contains("\"configured\":true"));
     }
 
     #[test]
-    fn input_keeps_token_when_blank() {
-        let error_free = |value: &str| Ok::<String, String>(value.to_string());
-        let previous = CloudflareDnsConfig {
-            zone_id: "b".repeat(32),
-            name_suffix: "light.example.com".into(),
-            token_enc: Some("existing".into()),
-        };
-        let input = CloudflareDnsInput {
+    fn group_input_normalizes_and_keeps_blank_token() {
+        let input = DnsGroupInput {
+            id: None,
+            name: "  主站  ".into(),
             zone_id: "B".repeat(32),
-            name_suffix: " LIGHT.Example.com. ".into(),
+            suffix: " LIGHT.Example.com. ".into(),
             api_token: Some("   ".into()),
         };
-        let next = input.apply(&previous, error_free).unwrap();
-        assert_eq!(next.zone_id, "b".repeat(32));
-        assert_eq!(next.name_suffix, "light.example.com");
-        assert_eq!(next.token_enc.as_deref(), Some("existing"));
+        let normalized = input.normalize().unwrap();
+        assert_eq!(normalized.name, "主站");
+        assert_eq!(normalized.zone_id, "b".repeat(32));
+        assert_eq!(normalized.suffix, "light.example.com");
+        assert!(normalized.token.is_none(), "空白 Token 表示沿用旧值");
     }
 
     #[test]
-    fn input_rejects_bad_values() {
-        let encrypt = |value: &str| Ok::<String, String>(value.to_string());
-        let previous = CloudflareDnsConfig::default();
-
-        let bad_zone = CloudflareDnsInput {
-            zone_id: "not-a-zone".into(),
-            name_suffix: "light.example.com".into(),
-            api_token: Some("t".into()),
+    fn group_input_rejects_bad_fields() {
+        let base = |name: &str, zone: &str, suffix: &str| DnsGroupInput {
+            id: None,
+            name: name.into(),
+            zone_id: zone.into(),
+            suffix: suffix.into(),
+            api_token: Some("token".into()),
         };
-        assert!(bad_zone.apply(&previous, encrypt).is_err());
-
-        let bad_name = CloudflareDnsInput {
-            zone_id: "c".repeat(32),
-            name_suffix: "light".into(),
-            api_token: Some("t".into()),
-        };
-        assert!(bad_name.apply(&previous, encrypt).is_err());
-
-        let no_token = CloudflareDnsInput {
-            zone_id: "c".repeat(32),
-            name_suffix: "light.example.com".into(),
-            api_token: None,
-        };
-        assert!(no_token.apply(&previous, encrypt).is_err());
-
-        let newline = CloudflareDnsInput {
-            zone_id: "c".repeat(32),
-            name_suffix: "light.example.com".into(),
-            api_token: Some("bad\ntoken".into()),
-        };
-        assert!(newline.apply(&previous, encrypt).is_err());
+        assert!(base("", &"a".repeat(32), "a.com").normalize().is_err(), "空名称");
+        assert!(base("x", "short", "a.com").normalize().is_err(), "Zone ID");
+        assert!(base("x", &"a".repeat(32), "nodot").normalize().is_err(), "后缀");
+        assert!(
+            base("x", &"a".repeat(32), "a.com")
+                .normalize()
+                .is_ok()
+        );
     }
+
 }

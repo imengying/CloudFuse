@@ -358,12 +358,13 @@ CREATE INDEX idx_usage_ledger_day ON usage_ledger (account_id, day);
 
 -- ---------------------------------------------------------------------------
 -- dns_records：每个 subject 对应一条 Cloudflare A 记录的收敛状态
--- 凭据（Zone/Token）在 settings.cloudflare_dns，跨账号共享。
+-- Zone / Token 来自 dns_groups（每个 subject 绑定一个分组）。
 -- ---------------------------------------------------------------------------
 CREATE TABLE dns_records (
   account_id   INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
   scope        TEXT    NOT NULL CHECK (scope IN ('account', 'instance')),
   subject      TEXT    NOT NULL DEFAULT '',
+  group_id     INTEGER,
   zone_id      TEXT    NOT NULL,
   name         TEXT    NOT NULL,
   record_id    TEXT,
@@ -893,7 +894,24 @@ AccountCard
 └ WarningList     来自 usage_current.sample_error / provider 侧 warnings
 ```
 
-### 5.4 DNS 联动的两种语义（需确认）
+### 5.4 DDNS 分组模型
+
+一个 `dns_groups` 行 = 一个 Cloudflare Zone + 一个记录名后缀 + 一份加密 Token。
+
+**为什么需要分组**：不同业务线常常落在不同 Zone（甚至不同 Cloudflare 账号），
+「实例名 + 全局后缀」的旧模型逼所有人共用一个域名。
+
+**交互**：分组只在设置页创建/编辑；实例侧只有「开启 DDNS + 选分组 + 记录名」，
+不逼迫用户在给单台机器开联动时去填 Zone 与 Token。记录名留空即取实例名，
+这是「点了开关就能用」的关键。
+
+**边界行为**（都有测试钉住）：
+- 开了开关但没选分组 → 保存直接 400（`dns_group_required`），不静默不发布；
+- 分组被删除 → 引用它的规则自动解绑并关掉联动，并回答「解绑了几个实例」；
+- 换分组或改记录名 → **先在旧 Zone 删掉旧记录**再发布，否则会留下无人回收的 A 记录；
+- 「测试连接」只读一次 `GET /zones/{id}`，同时验证 Token 权限与 Zone ID。
+
+### 5.5 DNS 联动的两种语义
 
 | Provider | 触发条件 | 动作 |
 | --- | --- | --- |

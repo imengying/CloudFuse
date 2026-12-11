@@ -52,6 +52,8 @@ export interface FixtureState {
   stsAccount: string | null
   /** 让 STS 拒绝凭据（模拟 InvalidClientTokenId）。 */
   stsReject: boolean
+  /** 让 Cloudflare 拒绝 Zone 读取（模拟 Token 权限不足）。 */
+  dnsZoneDenied: boolean
   /** 最近一次电源指令打到的区域。 */
   lastPowerRegion: string | null
   /** 开机后依次分配的 IPv4 主机号。 */

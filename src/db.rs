@@ -30,6 +30,16 @@ fn j_text(value: &str) -> JsValue {
     JsValue::from_str(value)
 }
 
+/// 概览页用的记录视图（只读，够渲染即可）。
+#[derive(Debug, Clone, Default)]
+pub struct DnsRecordView {
+    pub scope: String,
+    pub subject: String,
+    pub published_ip: Option<String>,
+    pub desired_state: String,
+    pub last_error: Option<String>,
+}
+
 fn j_opt_text(value: Option<&str>) -> JsValue {
     match value {
         Some(v) => JsValue::from_str(v),
@@ -638,13 +648,16 @@ impl Db {
         over_limit_action: &str,
         alert_enabled: bool,
         dns_enabled: bool,
+        dns_group_id: Option<i64>,
+        dns_label: &str,
         now: i64,
     ) -> worker::Result<()> {
         self.exec(
             "INSERT INTO quota_rules
                (account_id, scope, subject, label, quota_override_bytes, threshold_bytes,
-                over_limit_action, alert_enabled, dns_enabled, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                over_limit_action, alert_enabled, dns_enabled, dns_group_id, dns_label,
+                created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(account_id, scope, subject) DO UPDATE SET
                 label = excluded.label,
                 quota_override_bytes = excluded.quota_override_bytes,
@@ -652,6 +665,8 @@ impl Db {
                 over_limit_action = excluded.over_limit_action,
                 alert_enabled = excluded.alert_enabled,
                 dns_enabled = excluded.dns_enabled,
+                dns_group_id = excluded.dns_group_id,
+                dns_label = excluded.dns_label,
                 updated_at = excluded.updated_at",
             &[
                 j_i64(account_id),
@@ -663,6 +678,8 @@ impl Db {
                 j_text(over_limit_action),
                 j_bool(alert_enabled),
                 j_bool(dns_enabled),
+                j_opt_i64(dns_group_id),
+                j_text(dns_label),
                 j_i64(now),
                 j_i64(now),
             ],
@@ -1055,8 +1072,173 @@ impl Db {
     }
 
     // =======================================================================
+    // dns_groups
+    // =======================================================================
+
+    pub async fn list_dns_groups(&self) -> worker::Result<Vec<crate::dns::DnsGroup>> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            id: i64,
+            name: String,
+            zone_id: String,
+            suffix: String,
+            token_enc: String,
+            created_at: i64,
+            updated_at: i64,
+        }
+        let rows: Vec<Row> = self
+            .query(
+                "SELECT id, name, zone_id, suffix, token_enc, created_at, updated_at
+                 FROM dns_groups ORDER BY name COLLATE NOCASE",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| crate::dns::DnsGroup {
+                id: row.id,
+                name: row.name,
+                zone_id: row.zone_id,
+                suffix: row.suffix,
+                token_enc: row.token_enc,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            })
+            .collect())
+    }
+
+    pub async fn get_dns_group(&self, id: i64) -> worker::Result<Option<crate::dns::DnsGroup>> {
+        Ok(self.list_dns_groups().await?.into_iter().find(|g| g.id == id))
+    }
+
+    /// 新建分组。名称重复时返回 `Err`（名字是用户用来认人的唯一标识）。
+    pub async fn create_dns_group(
+        &self,
+        name: &str,
+        zone_id: &str,
+        suffix: &str,
+        token_enc: &str,
+        now: i64,
+    ) -> worker::Result<i64> {
+        let id = self
+            .insert(
+                "INSERT INTO dns_groups (name, zone_id, suffix, token_enc, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                &[
+                    j_text(name),
+                    j_text(zone_id),
+                    j_text(suffix),
+                    j_text(token_enc),
+                    j_i64(now),
+                    j_i64(now),
+                ],
+            )
+            .await?;
+        Ok(id)
+    }
+
+    pub async fn update_dns_group(
+        &self,
+        id: i64,
+        name: &str,
+        zone_id: &str,
+        suffix: &str,
+        token_enc: &str,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE dns_groups SET name = ?, zone_id = ?, suffix = ?, token_enc = ?, updated_at = ?
+             WHERE id = ?",
+            &[
+                j_text(name),
+                j_text(zone_id),
+                j_text(suffix),
+                j_text(token_enc),
+                j_i64(now),
+                j_i64(id),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 删除分组。引用它的主体会失去联动目标，因此一并把规则置为「未选分组」。
+    pub async fn delete_dns_group(&self, id: i64, now: i64) -> worker::Result<()> {
+        self.exec(
+            "UPDATE quota_rules SET dns_group_id = NULL, dns_enabled = 0, updated_at = ?
+             WHERE dns_group_id = ?",
+            &[j_i64(now), j_i64(id)],
+        )
+        .await?;
+        self.exec("DELETE FROM dns_groups WHERE id = ?", &[j_i64(id)])
+            .await?;
+        Ok(())
+    }
+
+    /// 分组换了 Zone / 后缀：已发布记录名失效，清掉状态让下轮重建。
+    ///
+    /// 只清状态不删记录 —— 旧 Zone 里的 A 记录会在下次收敛时按
+    /// 「记录名不匹配」的路径被删除（那时才知道该去哪个 Zone 删）。
+    pub async fn forget_dns_records_for_group(&self, group_id: i64) -> worker::Result<()> {
+        self.exec(
+            "UPDATE dns_records SET record_id = NULL, published_ip = NULL,
+                    pending_ip = NULL, desired_state = 'unknown'
+             WHERE group_id = ?",
+            &[j_i64(group_id)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 统计每个分组被多少主体使用（设置界面要提示「删除会解绑 N 个实例」）。
+    pub async fn dns_group_usage(&self) -> worker::Result<HashMap<i64, i64>> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            dns_group_id: i64,
+            n: i64,
+        }
+        let rows: Vec<Row> = self
+            .query(
+                "SELECT dns_group_id, COUNT(*) AS n FROM quota_rules
+                 WHERE dns_group_id IS NOT NULL GROUP BY dns_group_id",
+                &[],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|row| (row.dns_group_id, row.n)).collect())
+    }
+
+    // =======================================================================
     // dns_records
     // =======================================================================
+
+    /// 某账号下所有主体的记录状态（概览页一次取完，避免 N+1 查询）。
+    pub async fn list_dns_records(&self, account_id: i64) -> worker::Result<Vec<DnsRecordView>> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            scope: String,
+            subject: String,
+            published_ip: Option<String>,
+            desired_state: String,
+            last_error: Option<String>,
+        }
+        let rows: Vec<Row> = self
+            .query(
+                "SELECT scope, subject, published_ip, desired_state, last_error
+                 FROM dns_records WHERE account_id = ?",
+                &[j_i64(account_id)],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| DnsRecordView {
+                scope: row.scope,
+                subject: row.subject,
+                published_ip: row.published_ip,
+                desired_state: row.desired_state,
+                last_error: row.last_error,
+            })
+            .collect())
+    }
 
     pub async fn get_dns_record(
         &self,
@@ -1066,6 +1248,7 @@ impl Db {
     ) -> worker::Result<Option<crate::dns::DnsRecordState>> {
         #[derive(serde::Deserialize)]
         struct Row {
+            group_id: Option<i64>,
             zone_id: String,
             name: String,
             record_id: Option<String>,
@@ -1078,13 +1261,14 @@ impl Db {
         }
         Ok(self
             .query_first::<Row>(
-                "SELECT zone_id, name, record_id, published_ip, desired_state, pending_ip,
-                        missing_once, last_error, updated_at
+                "SELECT group_id, zone_id, name, record_id, published_ip, desired_state,
+                        pending_ip, missing_once, last_error, updated_at
                  FROM dns_records WHERE account_id = ? AND scope = ? AND subject = ?",
                 &[j_i64(account_id), j_text(scope.as_str()), j_text(subject)],
             )
             .await?
             .map(|row| crate::dns::DnsRecordState {
+                group_id: row.group_id,
                 zone_id: row.zone_id,
                 name: row.name,
                 record_id: row.record_id,
@@ -1106,10 +1290,11 @@ impl Db {
     ) -> worker::Result<()> {
         self.exec(
             "INSERT INTO dns_records
-               (account_id, scope, subject, zone_id, name, record_id, published_ip,
+               (account_id, scope, subject, group_id, zone_id, name, record_id, published_ip,
                 desired_state, pending_ip, missing_once, last_error, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(account_id, scope, subject) DO UPDATE SET
+                group_id = excluded.group_id,
                 zone_id = excluded.zone_id,
                 name = excluded.name,
                 record_id = excluded.record_id,
@@ -1123,6 +1308,7 @@ impl Db {
                 j_i64(account_id),
                 j_text(scope.as_str()),
                 j_text(subject),
+                state.group_id.map(j_i64).unwrap_or(JsValue::NULL),
                 j_text(&state.zone_id),
                 j_text(&state.name),
                 j_opt_text(state.record_id.as_deref()),

@@ -168,7 +168,21 @@ export class App {
       el(
         'header',
         { class: 'topbar' },
-        el('div', { class: 'brand' }, el('h1', { text: 'CloudFuse' }), el('span', { class: 'brand-sub', text: '多云流量监控' })),
+        el(
+          'div',
+          { class: 'brand' },
+          // 标志与 favicon 是同一份 SVG：改一处不会两边不一致
+          el('img', {
+            class: 'brand-mark',
+            src: '/favicon.svg',
+            alt: '',
+            width: '26',
+            height: '26',
+            'aria-hidden': 'true',
+          }),
+          el('h1', { text: 'CloudFuse' }),
+          el('span', { class: 'brand-sub', text: '多云流量监控' }),
+        ),
         el(
           'div',
           { class: 'topbar-actions' },

@@ -395,6 +395,12 @@ struct QuotaOut {
     over_limit_label: &'static str,
     alert_enabled: bool,
     dns_enabled: bool,
+    /// 绑定的 DDNS 分组 ID（`None` = 未选）。
+    dns_group_id: Option<i64>,
+    /// 记录名（不含分组后缀）；空串表示按实例名派生。
+    dns_label: String,
+    /// 实际会发布的完整域名（未选分组时为 `None`）。
+    dns_record_name: Option<String>,
     threshold_fired: bool,
     /// DNS 状态（仅实例级主体）。
     dns: Option<DnsOut>,
@@ -402,6 +408,8 @@ struct QuotaOut {
 
 #[derive(Serialize)]
 struct DnsOut {
+    /// 所属分组名（便于在卡片上一眼看出发布到哪个域名）。
+    group_name: String,
     name: String,
     published_ip: Option<String>,
     desired_state: String,
@@ -412,7 +420,8 @@ struct DnsOut {
 struct OverviewOut {
     accounts: Vec<OverviewAccount>,
     timezone: String,
-    cloudflare_dns: bool,
+    /// DDNS 分组列表（不含 Token）。实例侧的「开启 DDNS」下拉框直接用它。
+    dns_groups: Vec<dns::DnsGroupDto>,
 }
 
 fn provider_meta() -> Vec<ProviderMetaOut> {
@@ -529,6 +538,8 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
     let accounts = app.db.list_accounts().await?;
     let mut out = Vec::with_capacity(accounts.len());
 
+    // 分组是整个实例共享的配置，循环外取一次
+    let dns_groups = app.db.list_dns_groups().await.unwrap_or_default();
     for account in accounts {
         let Some(provider) = account.provider_id() else {
             continue;
@@ -540,8 +551,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
         let instances = app.db.list_instances(account.id).await.unwrap_or_default();
         let rules = app.db.list_quota_rules(account.id).await.unwrap_or_default();
         let usage = app.db.list_usage(account.id).await.unwrap_or_default();
-        let dns_config: dns::CloudflareDnsConfig =
-            Db::json_from_map(&app.settings_map, setting_key::CLOUDFLARE_DNS);
+        let dns_records = app.db.list_dns_records(account.id).await.unwrap_or_default();
         // 余额只有能力允许时才查（数据库里也只会被这些账号写入）
         let balance = if caps.balance_query {
             app.db.get_balance(account.id).await.unwrap_or(None)
@@ -618,19 +628,24 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
                 .iter()
                 .map(|instance| instance_out(instance, &caps))
                 .collect(),
-            quotas: build_quotas(&caps, &instances, &rules, &usage, &dns_config),
+            quotas: build_quotas(
+                &caps,
+                &instances,
+                &rules,
+                &usage,
+                &dns_groups,
+                &dns_records,
+            ),
             region_pools,
         });
     }
 
+    let groups_dto: Vec<dns::DnsGroupDto> =
+        dns_groups.iter().map(dns::DnsGroup::dto).collect();
     Ok(OverviewOut {
         accounts: out,
         timezone: app.timezone.clone(),
-        cloudflare_dns: Db::json_from_map::<dns::CloudflareDnsConfig>(
-            &app.settings_map,
-            setting_key::CLOUDFLARE_DNS,
-        )
-        .configured(),
+        dns_groups: groups_dto,
     })
 }
 
@@ -694,7 +709,8 @@ fn build_quotas(
     instances: &[InstanceRow],
     rules: &[QuotaRuleRow],
     usage: &[UsageCurrentRow],
-    dns_config: &dns::CloudflareDnsConfig,
+    dns_groups: &[dns::DnsGroup],
+    dns_records: &[db::DnsRecordView],
 ) -> Vec<QuotaOut> {
     let mut out = Vec::new();
     for row in usage {
@@ -723,6 +739,21 @@ fn build_quotas(
             .and_then(|rule| OverLimitAction::parse(&rule.over_limit_action))
             .unwrap_or(OverLimitAction::NotifyOnly);
 
+        // DDNS 绑定：分组 + 记录名（留空则按实例名派生）
+        let bound_group = rule
+            .and_then(|rule| rule.dns_group_id)
+            .and_then(|id| dns_groups.iter().find(|group| group.id == id));
+        let dns_label = rule.map(|rule| rule.dns_label.clone()).unwrap_or_default();
+        let label_for_record = if dns_label.trim().is_empty() {
+            dns::instance_label_to_record(&row.subject)
+        } else {
+            dns_label.clone()
+        };
+        let dns_record_name = bound_group.map(|group| group.record_name(&label_for_record));
+        let record_state = dns_records
+            .iter()
+            .find(|record| record.scope == row.scope && record.subject == row.subject);
+
         out.push(QuotaOut {
             scope: scope.as_str(),
             subject: row.subject.clone(),
@@ -743,16 +774,18 @@ fn build_quotas(
             over_limit_label: action.label(),
             alert_enabled: rule.is_some_and(|rule| rule.alert_on()),
             dns_enabled: rule.is_some_and(|rule| rule.dns_on()),
+            dns_group_id: bound_group.map(|group| group.id),
+            dns_label,
+            dns_record_name: dns_record_name.clone(),
             threshold_fired: row.threshold_fired_this_period(),
-            dns: (scope == QuotaScope::Instance && dns_config.configured()).then(|| DnsOut {
-                name: format!(
-                    "{}.{}",
-                    dns::instance_label_to_record(&row.subject),
-                    dns_config.name_suffix
-                ),
-                published_ip: None,
-                desired_state: "unknown".into(),
-                last_error: None,
+            dns: dns_record_name.map(|name| DnsOut {
+                group_name: bound_group.map(|group| group.name.clone()).unwrap_or_default(),
+                name,
+                published_ip: record_state.and_then(|r| r.published_ip.clone()),
+                desired_state: record_state
+                    .map(|r| r.desired_state.clone())
+                    .unwrap_or_else(|| "unknown".into()),
+                last_error: record_state.and_then(|r| r.last_error.clone()),
             }),
         });
     }
@@ -1176,6 +1209,12 @@ struct QuotaRuleInput {
     alert_enabled: bool,
     #[serde(default)]
     dns_enabled: bool,
+    /// 选中的 DDNS 分组；`null` = 不发布。
+    #[serde(default)]
+    dns_group_id: Option<i64>,
+    /// 记录名（不含后缀）。留空 = 用实例名派生。
+    #[serde(default)]
+    dns_label: String,
 }
 
 async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request) -> worker::Result<Response> {
@@ -1227,6 +1266,44 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
         return error_response(400, "配额覆盖值不能为负数");
     }
 
+    // DDNS 校验：能力闸门 + 分组存在性 + 记录名合法性。
+    // 开启联动却没选分组是常见误操作 —— 与其静默不发布，不如直接拒绝。
+    let mut dns_enabled = input.dns_enabled;
+    if dns_enabled && !caps.dns_linkage {
+        return error_with_code(
+            403,
+            format!("{} 不支持 DNS 联动", provider.display_name()),
+            "capability_unsupported",
+        );
+    }
+    if let Some(group_id) = input.dns_group_id {
+        let Some(group) = app.db.get_dns_group(group_id).await? else {
+            return error_with_code(400, "DDNS 分组不存在", "unknown_dns_group");
+        };
+        if dns_enabled && !group.configured() {
+            return error_response(400, "该分组配置不完整，请先在设置里补全 Zone / Token");
+        }
+    } else if dns_enabled {
+        return error_with_code(
+            400,
+            "开启 DDNS 需要先选择一个分组",
+            "dns_group_required",
+        );
+    }
+    let dns_label = input.dns_label.trim().to_ascii_lowercase();
+    if !dns_label.is_empty() {
+        // 记录名会拼成 `<label>.<suffix>`，不能自带点或非法字符
+        if !dns::valid_domain(&format!("{dns_label}.example.com"))
+            || dns_label.contains('.')
+            || dns_label.chars().count() > 63
+        {
+            return error_response(400, "记录名只能包含字母、数字与连字符，且不超过 63 字符");
+        }
+    }
+    if input.dns_group_id.is_none() {
+        dns_enabled = false;
+    }
+
     app.db
         .save_quota_rule(
             account_id,
@@ -1237,7 +1314,9 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
             input.threshold_bytes,
             action.as_str(),
             input.alert_enabled,
-            input.dns_enabled,
+            dns_enabled,
+            input.dns_group_id,
+            &dns_label,
             now_ms(),
         )
         .await?;
@@ -1465,6 +1544,29 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
             return submit_job(app, jobs::JobTask::RefreshAll { remaining }, None).await;
         }
         ("history", Method::Get) => return handle_history(app, &req).await,
+        // DDNS 分组：设置页的增删改查
+        ("dns-groups", Method::Get) if segments.len() == 3 => {
+            return handle_list_dns_groups(app).await;
+        }
+        ("dns-groups", Method::Post) if segments.len() == 3 => {
+            return handle_create_dns_group(app, req).await;
+        }
+        ("dns-groups", Method::Put) if segments.len() == 4 => {
+            let Some(id) = parse_id(segments[3]) else {
+                return error_response(400, "分组 ID 无效");
+            };
+            return handle_update_dns_group(app, id, req).await;
+        }
+        ("dns-groups", Method::Delete) if segments.len() == 4 => {
+            let Some(id) = parse_id(segments[3]) else {
+                return error_response(400, "分组 ID 无效");
+            };
+            return handle_delete_dns_group(app, id).await;
+        }
+        // 测试连接：不落库，直接用提交的凭据打一次 Cloudflare
+        ("dns-groups", Method::Post) if segments.get(3) == Some(&"test") => {
+            return handle_test_dns_group(app, req).await;
+        }
         ("settings", Method::Get) => return handle_get_settings(app).await,
         ("settings", Method::Put) => return handle_update_settings(app, req).await,
         ("sessions", Method::Get) => {
@@ -1660,6 +1762,178 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
     })
 }
 
+// ===========================================================================
+// DDNS 分组
+// ===========================================================================
+
+async fn handle_list_dns_groups(app: &AppCtx) -> worker::Result<Response> {
+    let groups = app.db.list_dns_groups().await?;
+    let usage = app.db.dns_group_usage().await.unwrap_or_default();
+    let items: Vec<dns::DnsGroupDto> = groups
+        .iter()
+        .map(|group| {
+            let mut dto = group.dto();
+            dto.usage = usage.get(&group.id).copied().unwrap_or(0);
+            dto
+        })
+        .collect();
+    ok(&serde_json::json!({ "groups": items }))
+}
+
+async fn handle_create_dns_group(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
+    let input: dns::DnsGroupInput = match read_json(&mut req).await {
+        Ok(input) => input,
+        Err(err) => return error_response(400, err),
+    };
+    let normalized = match input.normalize() {
+        Ok(value) => value,
+        Err(err) => return error_response(400, err),
+    };
+    let Some(token) = normalized.token.clone() else {
+        return error_response(400, "请填写 Cloudflare API Token");
+    };
+    let now = now_ms();
+    let id = app
+        .db
+        .create_dns_group(
+            &normalized.name,
+            &normalized.zone_id,
+            &normalized.suffix,
+            &encrypt_dns_token(&app.crypto, 0, &token)?,
+            now,
+        )
+        .await;
+    let id = match id {
+        Ok(id) => id,
+        Err(err) => {
+            // 名称唯一索引冲突是最常见的失败原因，给一句人能读的话
+            let text = err.to_string();
+            if text.contains("UNIQUE") {
+                return error_with_code(400, "分组名称已存在", "duplicate_group_name");
+            }
+            return Err(err);
+        }
+    };
+    // AAD 绑定分组 ID，所以创建后要用真实 ID 重新加密一次
+    app.db
+        .update_dns_group(
+            id,
+            &normalized.name,
+            &normalized.zone_id,
+            &normalized.suffix,
+            &encrypt_dns_token(&app.crypto, id, &token)?,
+            now,
+        )
+        .await?;
+    json_response(&serde_json::json!({ "id": id }), 201, None)
+}
+
+async fn handle_update_dns_group(
+    app: &AppCtx,
+    id: i64,
+    mut req: Request,
+) -> worker::Result<Response> {
+    let Some(existing) = app.db.get_dns_group(id).await? else {
+        return error_response(404, "分组不存在");
+    };
+    let input: dns::DnsGroupInput = match read_json(&mut req).await {
+        Ok(input) => input,
+        Err(err) => return error_response(400, err),
+    };
+    let normalized = match input.normalize() {
+        Ok(value) => value,
+        Err(err) => return error_response(400, err),
+    };
+    let token_enc = match normalized.token.as_deref() {
+        Some(token) => encrypt_dns_token(&app.crypto, id, token)?,
+        None => existing.token_enc.clone(),
+    };
+    app.db
+        .update_dns_group(
+            id,
+            &normalized.name,
+            &normalized.zone_id,
+            &normalized.suffix,
+            &token_enc,
+            now_ms(),
+        )
+        .await?;
+    // Zone 或后缀改了，已发布的记录名就失效了：让下一轮收敛重建
+    if existing.zone_id != normalized.zone_id || existing.suffix != normalized.suffix {
+        app.db.forget_dns_records_for_group(id).await?;
+    }
+    ok(&serde_json::json!({ "updated": true }))
+}
+
+async fn handle_delete_dns_group(app: &AppCtx, id: i64) -> worker::Result<Response> {
+    if app.db.get_dns_group(id).await?.is_none() {
+        return error_response(404, "分组不存在");
+    }
+    let usage = app
+        .db
+        .dns_group_usage()
+        .await
+        .unwrap_or_default()
+        .get(&id)
+        .copied()
+        .unwrap_or(0);
+    app.db.delete_dns_group(id, now_ms()).await?;
+    ok(&serde_json::json!({ "deleted": true, "unbound": usage }))
+}
+
+/// 用提交的凭据验证「Zone 可访问」—— 不落库。
+///
+/// 只做一次 `GET /zones/{id}`：它能同时验证 Token 权限与 Zone ID 正确性，
+/// 比让用户等下一轮 Cron 才发现配错要好。
+async fn handle_test_dns_group(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
+    let input: dns::DnsGroupInput = match read_json(&mut req).await {
+        Ok(input) => input,
+        Err(err) => return error_response(400, err),
+    };
+    let normalized = match input.normalize() {
+        Ok(value) => value,
+        Err(err) => return error_response(400, err),
+    };
+    // 修改分支：没填新 Token 时用已存的
+    let token = match normalized.token {
+        Some(token) => token,
+        None => {
+            let Some(id) = input.id else {
+                return error_response(400, "请填写 API Token");
+            };
+            let Some(group) = app.db.get_dns_group(id).await? else {
+                return error_response(404, "分组不存在");
+            };
+            match crate::scheduler::decrypt_dns_token(&app.crypto, &group) {
+                Ok(token) => token,
+                Err(err) => return error_response(400, err),
+            }
+        }
+    };
+    let client = dns::CloudflareDns {
+        zone_id: &normalized.zone_id,
+        token: &token,
+    };
+    match client.check_zone().await {
+        Ok(zone_name) => ok(&serde_json::json!({
+            "ok": true,
+            "zone_name": zone_name,
+            "suffix": normalized.suffix,
+        })),
+        Err(err) => error_with_code(400, err, "dns_check_failed"),
+    }
+}
+
+fn encrypt_dns_token(
+    crypto: &crate::crypto::Crypto,
+    group_id: i64,
+    token: &str,
+) -> worker::Result<String> {
+    crypto
+        .encrypt(token, &crypto::aad("dns_group", &group_id.to_string()))
+        .map_err(|err| worker::Error::RustError(format!("Token 加密失败：{err}")))
+}
+
 async fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
     let telegram: models::TelegramConfig =
         Db::json_from_map(&app.settings_map, setting_key::TELEGRAM);
@@ -1668,8 +1942,8 @@ async fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
         Db::json_from_map(&app.settings_map, setting_key::TURNSTILE);
     let daily_report: models::DailyReportConfig =
         Db::json_from_map(&app.settings_map, setting_key::DAILY_REPORT);
-    let dns_config: dns::CloudflareDnsConfig =
-        Db::json_from_map(&app.settings_map, setting_key::CLOUDFLARE_DNS);
+    let dns_groups = app.db.list_dns_groups().await.unwrap_or_default();
+    let dns_usage = app.db.dns_group_usage().await.unwrap_or_default();
 
     // 只下发「是否已配置」，绝不下发密文
     ok(&serde_json::json!({
@@ -1694,7 +1968,14 @@ async fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
             "configured": turnstile.secret_enc.is_some(),
         },
         "daily_report": daily_report,
-        "cloudflare_dns": dns_config.dto(),
+        "dns_groups": dns_groups
+            .iter()
+            .map(|group| {
+                let mut dto = group.dto();
+                dto.usage = dns_usage.get(&group.id).copied().unwrap_or(0);
+                dto
+            })
+            .collect::<Vec<_>>(),
         "providers": provider_meta(),
     }))
 }
@@ -1711,8 +1992,6 @@ struct SettingsInput {
     turnstile: Option<serde_json::Value>,
     #[serde(default)]
     daily_report: Option<models::DailyReportConfig>,
-    #[serde(default)]
-    cloudflare_dns: Option<dns::CloudflareDnsInput>,
     #[serde(default)]
     advanced: Option<models::AdvancedConfig>,
 }
@@ -1849,27 +2128,6 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
             .set_setting(
                 setting_key::DAILY_REPORT,
                 &serde_json::to_string(&config).unwrap_or_default(),
-                now,
-            )
-            .await?;
-    }
-
-    if let Some(dns_input) = input.cloudflare_dns {
-        let previous: dns::CloudflareDnsConfig =
-            Db::json_from_map(&app.settings_map, setting_key::CLOUDFLARE_DNS);
-        let crypto = &app.crypto;
-        let next = match dns_input.apply(&previous, |plaintext| {
-            crypto
-                .encrypt(plaintext, &crypto::aad("cloudflare_dns", "token"))
-                .map_err(|e| e.to_string())
-        }) {
-            Ok(next) => next,
-            Err(err) => return error_response(400, err),
-        };
-        app.db
-            .set_setting(
-                setting_key::CLOUDFLARE_DNS,
-                &serde_json::to_string(&next).unwrap_or_default(),
                 now,
             )
             .await?;
@@ -2112,7 +2370,7 @@ mod tests {
             threshold_action_done: 0,
             updated_at: 1,
         }];
-        let quotas = build_quotas(&caps, &[], &[], &usage, &dns::CloudflareDnsConfig::default());
+        let quotas = build_quotas(&caps, &[], &[], &usage, &[], &[]);
         assert_eq!(quotas.len(), 1);
         assert_eq!(quotas[0].percent, None, "配额未知时不能算百分比");
         assert_eq!(quotas[0].used_human, "500 B");

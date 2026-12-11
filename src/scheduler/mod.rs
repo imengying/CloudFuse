@@ -24,7 +24,7 @@ use crate::collector::{
     should_alert_collect_failure, threshold_dedupe_key,
 };
 use crate::db::Db;
-use crate::dns::{CloudflareDns, CloudflareDnsConfig, DesiredState, DnsRecordState};
+use crate::dns::{CloudflareDns, DesiredState, DnsGroup, DnsRecordState};
 use crate::models::{
     self,
     AccountRow, DailyReportConfig, InstanceRow, QuotaRuleRow, UsageCurrentRow, now_ms,
@@ -615,25 +615,20 @@ async fn withdraw_dns(
     scope: QuotaScope,
     subject: &str,
 ) -> Result<String, String> {
-    let config = load_dns_config_row(db).await.unwrap_or_default();
-    if !config.configured() {
-        return Err("未配置 Cloudflare DNS".into());
-    }
-    let token = decrypt_dns_token(crypto, &config)?;
+    let Some((group, label)) = load_dns_binding(db, account_id, scope, subject).await else {
+        return Err("该主体未绑定 DDNS 分组".into());
+    };
+    let token = decrypt_dns_token(crypto, &group)?;
     let client = CloudflareDns {
-        zone_id: &config.zone_id,
+        zone_id: &group.zone_id,
         token: &token,
     };
-    let name = format!(
-        "{}.{}",
-        crate::dns::instance_label_to_record(subject),
-        config.name_suffix
-    );
+    let name = group.record_name(&label);
     let mut state = db
         .get_dns_record(account_id, scope, subject)
         .await
         .map_err(|e| e.to_string())?
-        .unwrap_or_else(|| DnsRecordState::new(&config.zone_id, &name));
+        .unwrap_or_else(|| DnsRecordState::new(group.id, &group.zone_id, &name));
 
     let removed = if let Some(record_id) = state.record_id.clone() {
         client.delete(&record_id).await?;
@@ -715,23 +710,24 @@ async fn send_threshold_alert(
 // DNS 配置
 // ===========================================================================
 
-/// 解密 DNS Token 的入口。
+/// 解密某个分组的 API Token。
 ///
-/// DNS 配置是全局的（跨账号共享），因此需要主密钥而不只是单个账号的凭据。
-/// 这里把 `Crypto` 通过 [`AccountRuntime`] 之外的方式传入会更清晰，
-/// 因此单独提供这个工具函数。
+/// 每个分组各自持有 Token（AAD 里带上分组 ID，密文不能跨组复用）。
 pub fn decrypt_dns_token(
     crypto: &crate::crypto::Crypto,
-    config: &CloudflareDnsConfig,
+    group: &DnsGroup,
 ) -> Result<String, String> {
-    let ciphertext = config
-        .token_enc
-        .as_deref()
-        .ok_or_else(|| "未配置 DNS Token".to_string())?;
+    if group.token_enc.is_empty() {
+        return Err("该分组未配置 API Token".into());
+    }
     crypto
-        .try_decrypt(ciphertext, &crate::crypto::aad("cloudflare_dns", "token"))
-        .ok_or_else(|| "DNS Token 解密失败（MASTER_KEY 可能已更换）".to_string())
+        .try_decrypt(
+            &group.token_enc,
+            &crate::crypto::aad("dns_group", &group.id.to_string()),
+        )
+        .ok_or_else(|| "API Token 解密失败（MASTER_KEY 可能已更换）".to_string())
 }
+
 
 // ===========================================================================
 // DNS 收敛
@@ -778,36 +774,62 @@ pub fn dns_wants_published(
 }
 
 /// 把 Cloudflare 侧收敛到期望状态。已收敛时**不产生任何调用**。
+///
+/// `label` 是记录名（不含分组后缀）；`group` 提供 Zone 与后缀。
+#[allow(clippy::too_many_arguments)]
 pub async fn reconcile_dns(
     db: &Db,
+    crypto: &crate::crypto::Crypto,
     account_id: i64,
     instance: &InstanceRow,
     want_published: bool,
-    config: &CloudflareDnsConfig,
+    group: &DnsGroup,
+    label: &str,
     token: &str,
 ) -> Result<String, String> {
     let scope = QuotaScope::Instance;
     let subject = instance.instance_key.as_str();
-    let expected_name = format!(
-        "{}.{}",
-        crate::dns::instance_label_to_record(subject),
-        config.name_suffix
-    );
+    let expected_name = group.record_name(label);
     let now = now_ms();
 
-    let mut state = db
+    let existing = db
         .get_dns_record(account_id, scope, subject)
         .await
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(|| DnsRecordState::new(&config.zone_id, &expected_name));
+        .map_err(|e| e.to_string())?;
 
-    // 域名或 Zone 改了：旧状态不再适用
-    if state.zone_id != config.zone_id || !state.name.eq_ignore_ascii_case(&expected_name) {
-        state = DnsRecordState::new(&config.zone_id, &expected_name);
-    }
+    // 换了分组或改了记录名：**必须先在旧 Zone 里把旧记录删掉**，
+    // 否则那条 A 记录再也没人回收（它指向的旧实例 IP 会一直留着）。
+    let mut state = match existing {
+        Some(state) if state.matches(group.id, &expected_name) => state,
+        Some(mut stale) => {
+            if let Some(record_id) = stale.record_id.clone()
+                && let Some(old_group) = db
+                    .get_dns_group(stale.group_id.unwrap_or_default())
+                    .await
+                    .ok()
+                    .flatten()
+                && let Ok(old_token) = decrypt_dns_token(crypto, &old_group)
+            {
+                let old_client = CloudflareDns {
+                    zone_id: &old_group.zone_id,
+                    token: &old_token,
+                };
+                let _ = old_client.delete(&record_id).await;
+            }
+            stale.group_id = Some(group.id);
+            stale.zone_id = group.zone_id.clone();
+            stale.name = expected_name.clone();
+            stale.record_id = None;
+            stale.published_ip = None;
+            stale.pending_ip = None;
+            stale.last_error = None;
+            stale
+        }
+        None => DnsRecordState::new(group.id, &group.zone_id, &expected_name),
+    };
 
     let client = CloudflareDns {
-        zone_id: &config.zone_id,
+        zone_id: &group.zone_id,
         token,
     };
 
@@ -1266,44 +1288,54 @@ pub async fn run_account_cron(
 
     // DNS 收敛
     if caps.dns_linkage {
-        let config = load_dns_config_row(db).await.unwrap_or_default();
-        if config.configured() {
-            match decrypt_dns_token(crypto, &config) {
-                Ok(token) if !token.is_empty() => {
-                    let rules = db.list_quota_rules(account.id).await.unwrap_or_default();
-                    let usage = db.list_usage(account.id).await.unwrap_or_default();
-                    for instance in &instances {
-                        let rule = rules.iter().find(|rule| {
-                            rule.scope == QuotaScope::Instance.as_str()
-                                && rule.subject == instance.instance_key
-                        });
-                        // 未开启 DNS 的主体完全不参与收敛（零调用）
-                        if rule.is_none_or(|rule| !rule.dns_on()) {
-                            continue;
-                        }
-                        let row = usage.iter().find(|row| {
-                            row.scope == QuotaScope::Instance.as_str()
-                                && row.subject == instance.instance_key
-                        });
-                        let want = dns_wants_published(&caps, instance, row, rule);
-                        match reconcile_dns(db, account.id, instance, want, &config, &token).await {
-                            Ok(message) => {
-                                if message != "DNS 已是最新" {
-                                    report
-                                        .notes
-                                        .push(format!("{}：{message}", instance.instance_key));
-                                }
-                            }
-                            Err(err) => {
-                                report.retry_needed = true;
-                                report
-                                    .notes
-                                    .push(format!("{}：DNS {err}", instance.instance_key));
-                            }
-                        }
+        let rules = db.list_quota_rules(account.id).await.unwrap_or_default();
+        let usage = db.list_usage(account.id).await.unwrap_or_default();
+        for instance in &instances {
+            let rule = rules.iter().find(|rule| {
+                rule.scope == QuotaScope::Instance.as_str()
+                    && rule.subject == instance.instance_key
+            });
+            // 未开启 DNS、或开了但没选分组：完全跳过（零调用）。
+            // 同一个分组在多实例间共享，这里按主体逐个解密 Token，
+            // 避免把「用哪个 Token」隐式绑定到全局配置上。
+            let Some((group, label)) = load_dns_binding(
+                db,
+                account.id,
+                QuotaScope::Instance,
+                &instance.instance_key,
+            )
+            .await
+            else {
+                continue;
+            };
+            let Ok(token) = decrypt_dns_token(crypto, &group) else {
+                report.retry_needed = true;
+                report.notes.push(format!(
+                    "{}：分组「{}」的 Token 无法解密",
+                    instance.instance_key, group.name
+                ));
+                continue;
+            };
+            let row = usage.iter().find(|row| {
+                row.scope == QuotaScope::Instance.as_str() && row.subject == instance.instance_key
+            });
+            let want = dns_wants_published(&caps, instance, row, rule);
+            match reconcile_dns(db, crypto, account.id, instance, want, &group, &label, &token)
+                .await
+            {
+                Ok(message) => {
+                    if message != "DNS 已是最新" {
+                        report
+                            .notes
+                            .push(format!("{}：{message}", instance.instance_key));
                     }
                 }
-                _ => {}
+                Err(err) => {
+                    report.retry_needed = true;
+                    report
+                        .notes
+                        .push(format!("{}：DNS {err}", instance.instance_key));
+                }
             }
         }
     }
@@ -1420,13 +1452,31 @@ async fn run_keep_alive(
     }
 }
 
-/// 读取 DNS 配置（不解密）。
-pub async fn load_dns_config_row(db: &Db) -> Result<CloudflareDnsConfig, String> {
-    db.get_setting(crate::models::setting_key::CLOUDFLARE_DNS)
-        .await
-        .map_err(|e| e.to_string())?
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .ok_or_else(|| "未配置 Cloudflare DNS".to_string())
+/// 读取某个主体的 DNS 绑定（分组 + 记录名）。
+///
+/// 未开启、未选分组、或分组不完整时返回 `None` —— 调用方据此跳过联动。
+pub async fn load_dns_binding(
+    db: &Db,
+    account_id: i64,
+    scope: QuotaScope,
+    subject: &str,
+) -> Option<(DnsGroup, String)> {
+    let rule = db.get_quota_rule(account_id, scope, subject).await.ok()??;
+    if !rule.dns_on() {
+        return None;
+    }
+    let group_id = rule.dns_group_id?;
+    let group = db.get_dns_group(group_id).await.ok()??;
+    if !group.configured() {
+        return None;
+    }
+    // 记录名留空时用实例名派生，符合「点了开关就能用」的默认预期
+    let label = if rule.dns_label.trim().is_empty() {
+        crate::dns::instance_label_to_record(subject)
+    } else {
+        rule.dns_label.clone()
+    };
+    Some((group, label))
 }
 
 // ===========================================================================
@@ -1562,6 +1612,8 @@ mod tests {
             over_limit_action: "withdraw_dns".into(),
             alert_enabled: 1,
             dns_enabled: if dns_on { 1 } else { 0 },
+            dns_group_id: Some(1),
+            dns_label: String::new(),
             created_at: 0,
             updated_at: 0,
         }

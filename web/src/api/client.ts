@@ -128,6 +128,8 @@ export interface InstanceInfo {
 }
 
 export interface DnsInfo {
+  /** 所属分组名，便于在卡片上看出发布到哪个域名。 */
+  group_name: string
   name: string
   published_ip: string | null
   desired_state: string
@@ -154,6 +156,12 @@ export interface QuotaInfo {
   over_limit_label: string
   alert_enabled: boolean
   dns_enabled: boolean
+  /** 绑定的 DDNS 分组；null = 未选（此时不会发布任何记录）。 */
+  dns_group_id: number | null
+  /** 记录名（不含分组后缀）；空串 = 按实例名派生。 */
+  dns_label: string
+  /** 实际会发布的完整域名；未选分组时为 null。 */
+  dns_record_name: string | null
   threshold_fired: boolean
   dns: DnsInfo | null
 }
@@ -164,6 +172,33 @@ export interface BalanceInfo {
   cash: number | null
   credit: number | null
   display: string
+}
+
+/**
+ * DDNS 分组：一个 Cloudflare Zone + 一个记录名后缀。
+ *
+ * 实例侧「开启 DDNS」的下拉框直接用它，所以分组是配置的唯一来源，
+ * 不再有全局的 Zone / 后缀设置。
+ */
+export interface DnsGroup {
+  id: number
+  name: string
+  zone_id: string
+  suffix: string
+  token_configured: boolean
+  configured: boolean
+  /** 有多少个实例在使用（删除前提示）。 */
+  usage?: number
+}
+
+/** 提交给后端的分组配置。 */
+export interface DnsGroupInput {
+  /** 修改时带上，用于「留空 Token 则沿用已存值」。 */
+  id?: number
+  name: string
+  zone_id: string
+  suffix: string
+  api_token?: string
 }
 
 /** 区域套餐池：光帆的真实计费单位（同区域同套餐共享一个额度池）。 */
@@ -200,7 +235,7 @@ export interface AccountOverview {
 export interface OverviewResponse {
   accounts: AccountOverview[]
   timezone: string
-  cloudflare_dns: boolean
+  dns_groups: DnsGroup[]
 }
 
 export interface SessionResponse {
@@ -303,12 +338,7 @@ export interface SettingsResponse {
     timezone: string
     last_sent_date: string | null
   }
-  cloudflare_dns: {
-    zone_id: string
-    name_suffix: string
-    token_configured: boolean
-    configured: boolean
-  }
+  dns_groups: DnsGroup[]
   providers: ProviderMeta[]
 }
 
@@ -437,6 +467,23 @@ export const api = {
   refreshAccount: (id: number) =>
     request<AcceptedJob>(`/accounts/${id}/refresh`, { method: 'POST' }),
   refreshAll: () => request<AcceptedJob>('/refresh', { method: 'POST' }),
+  // DDNS 分组
+  listDnsGroups: () =>
+    request<{ groups: DnsGroup[] }>('/dns-groups'),
+  createDnsGroup: (input: DnsGroupInput) =>
+    request<{ id: number }>('/dns-groups', { method: 'POST', body: JSON.stringify(input) }),
+  updateDnsGroup: (id: number, input: DnsGroupInput) =>
+    request<{ updated: boolean }>(`/dns-groups/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  deleteDnsGroup: (id: number) =>
+    request<{ deleted: boolean; unbound: number }>(`/dns-groups/${id}`, { method: 'DELETE' }),
+  testDnsGroup: (input: DnsGroupInput) =>
+    request<{ ok: boolean; zone_name: string; suffix: string }>('/dns-groups/test', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
   dnsSync: (id: number) =>
     request<AcceptedJob>(`/accounts/${id}/dns-sync`, { method: 'POST' }),
 
@@ -452,6 +499,8 @@ export const api = {
       over_limit_action: string
       alert_enabled: boolean
       dns_enabled: boolean
+      dns_group_id?: number | null
+      dns_label?: string
     },
   ) =>
     request<{ updated: boolean }>(`/accounts/${accountId}/quota-rules`, {

@@ -213,7 +213,20 @@ function quotaRow(
     badges.push(el('span', { class: 'badge badge--danger', text: '已超限' }))
   }
   if (quota.dns_enabled) {
-    badges.push(el('span', { class: 'badge', text: `DNS ${quota.dns?.name ?? ''}` }))
+    // 开了但没选分组 = 还不会发布，别用「DNS xxx」让人以为已经生效
+    if (!quota.dns_group_id) {
+      badges.push(el('span', { class: 'badge badge--warn', text: 'DDNS 未选分组' }))
+    } else {
+      const name = quota.dns?.name ?? quota.dns_record_name ?? ''
+      const group = quota.dns?.group_name
+      badges.push(
+        el('span', {
+          class: 'badge',
+          'data-cap': 'dns_record',
+          text: group ? `${group} · ${name}` : name,
+        }),
+      )
+    }
   }
 
   return el(

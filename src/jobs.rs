@@ -296,8 +296,6 @@ pub async fn execute(
             if !runtime.capabilities.dns_linkage {
                 return Err("当前云厂商不支持 DNS 联动".into());
             }
-            let config = crate::scheduler::load_dns_config_row(&db).await?;
-            let token = crate::scheduler::decrypt_dns_token(&crypto, &config)?;
             let rules = db.list_quota_rules(*account_id).await.map_err(|e| e.to_string())?;
             let usage = db.list_usage(*account_id).await.map_err(|e| e.to_string())?;
             let instances = db
@@ -310,9 +308,19 @@ pub async fn execute(
                     rule.scope == crate::provider::QuotaScope::Instance.as_str()
                         && rule.subject == instance.instance_key
                 });
-                if rule.is_none_or(|rule| !rule.dns_on()) {
+                // 必须选了分组才会发布：只开开关不选分组 = 还没决定发到哪
+                let Some(binding) = crate::scheduler::load_dns_binding(
+                    &db,
+                    *account_id,
+                    crate::provider::QuotaScope::Instance,
+                    &instance.instance_key,
+                )
+                .await
+                else {
                     continue;
-                }
+                };
+                let (group, label) = binding;
+                let token = crate::scheduler::decrypt_dns_token(&crypto, &group)?;
                 let row = usage.iter().find(|row| {
                     row.scope == crate::provider::QuotaScope::Instance.as_str()
                         && row.subject == instance.instance_key
@@ -325,10 +333,12 @@ pub async fn execute(
                 );
                 match crate::scheduler::reconcile_dns(
                     &db,
+                    &crypto,
                     *account_id,
                     instance,
                     want,
-                    &config,
+                    &group,
+                    &label,
                     &token,
                 )
                 .await

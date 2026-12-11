@@ -56,6 +56,8 @@ const state: FixtureState = {
   stsAccount: null as string | null,
   /** 让 STS 拒绝凭据（模拟 InvalidClientTokenId）。 */
   stsReject: false,
+  /** 让 Cloudflare 拒绝 Zone 读取（模拟 Token 权限不足）。 */
+  dnsZoneDenied: false,
   /** 最近一次电源指令打到的区域。 */
   lastPowerRegion: null as string | null,
   /** 开机后依次分配的 IPv4 主机号。 */
@@ -103,6 +105,7 @@ function resetState(): void {
   state.stsCalls = 0
   state.stsAccount = null
   state.stsReject = false
+  state.dnsZoneDenied = false
   state.lastPowerRegion = null
   state.ipAllocCounter = 0
 }
@@ -188,6 +191,16 @@ const mf = new Miniflare({
       const zoneId = parts[4] ?? ''
       const recordId = parts[6]
       const ok = (result: unknown) => Response.json({ success: true, result })
+      // GET /zones/{id}：分组「测试连接」用，返回 Zone 名
+      if (request.method === 'GET' && parts.length === 5) {
+        if (state.dnsZoneDenied) {
+          return new Response(
+            JSON.stringify({ success: false, errors: [{ code: 9109 }] }),
+            { status: 403 },
+          )
+        }
+        return ok({ id: zoneId, name: 'example.com', status: 'active' })
+      }
       if (request.method === 'GET') {
         assert.equal(url.searchParams.get('type'), 'A')
         const name = url.searchParams.get('name')
@@ -205,7 +218,8 @@ const mf = new Miniflare({
         return ok({ id: recordId })
       }
       const body = (await request.json()) as { name: string; content: string }
-      assert.equal(body.name.endsWith('.example.com'), true)
+      // 分组可以有不同的后缀，所以只断言「是完整域名」
+      assert.ok(body.name.includes('.'), `记录名应是完整域名：${body.name}`)
       const record = { id: recordId ?? `record-${state.dnsCalls}`, zoneId, ...body }
       if (request.method === 'PATCH' && recordId) {
         const index = state.dnsRecords.findIndex((item) => item.id === recordId)
@@ -578,6 +592,30 @@ async function setQuotaRule(accountId: number, body: Record<string, unknown>) {
     method: 'PUT',
     body: JSON.stringify(body),
   })
+}
+
+/** 新建一个 DDNS 分组，返回 ID。 */
+async function createDnsGroup(overrides: Record<string, unknown> = {}): Promise<number> {
+  const response = await call('/api/v1/dns-groups', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: `分组-${Math.random().toString(36).slice(2, 8)}`,
+      zone_id: 'a'.repeat(32),
+      suffix: 'lightsail.example.com',
+      api_token: 'cf-token',
+      ...overrides,
+    }),
+  })
+  const payload = await json<{ id: number }>(response)
+  assert.equal(response.status, 201, JSON.stringify(payload))
+  return payload.id
+}
+
+/** 触发一次 DNS 收敛（走 dns_sync 任务）。 */
+async function dnsSync(accountId: number): Promise<void> {
+  const response = await call(`/api/v1/accounts/${accountId}/dns-sync`, { method: 'POST' })
+  const job = await json<{ job_id: string }>(response)
+  await waitJob(job.job_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1219,6 +1257,287 @@ async function history(
   assert.equal(response.status, 200)
   return json(response)
 }
+
+// ===========================================================================
+// DDNS 分组
+// ===========================================================================
+
+/**
+ * 分组的核心价值：一个分组 = 一个 Zone + 一个后缀。
+ *
+ * 不同业务线常常落在不同 Zone，旧的「实例名 + 全局后缀」没法表达这件事。
+ */
+test('DDNS：分组增删改查与重名拒绝', async () => {
+  await clearAccounts()
+  const id = await createDnsGroup({ name: '主站', suffix: 'a.example.com' })
+
+  const list = await json<{ groups: { id: number; name: string; suffix: string }[] }>(
+    await call('/api/v1/dns-groups'),
+  )
+  const created = list.groups.find((group) => group.id === id)
+  assert.ok(created)
+  assert.equal(created.name, '主站')
+  assert.equal(created.suffix, 'a.example.com')
+
+  // 重名：名字是用户认人的唯一标识，不能重复
+  const dup = await call('/api/v1/dns-groups', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: '主站',
+      zone_id: 'b'.repeat(32),
+      suffix: 'b.example.com',
+      api_token: 'token',
+    }),
+  })
+  assert.equal(dup.status, 400)
+  assert.equal((await json<{ code: string }>(dup)).code, 'duplicate_group_name')
+
+  // 改名 + 换后缀
+  const upd = await call(`/api/v1/dns-groups/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      name: '主站改',
+      zone_id: 'a'.repeat(32),
+      suffix: 'c.example.com',
+      api_token: '',
+    }),
+  })
+  assert.equal(upd.status, 200)
+
+  const after = await json<{ groups: { id: number; name: string; suffix: string }[] }>(
+    await call('/api/v1/dns-groups'),
+  )
+  const changed = after.groups.find((group) => group.id === id)
+  assert.equal(changed?.name, '主站改')
+  assert.equal(changed?.suffix, 'c.example.com')
+
+  // 删掉后列表里不再出现
+  assert.equal((await call(`/api/v1/dns-groups/${id}`, { method: 'DELETE' })).status, 200)
+  const final = await json<{ groups: { id: number }[] }>(await call('/api/v1/dns-groups'))
+  assert.ok(!final.groups.some((group) => group.id === id))
+})
+
+test('DDNS：测试连接能识别无效凭据', async () => {
+  resetState()
+  const ok = await call('/api/v1/dns-groups/test', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: '测试',
+      zone_id: 'a'.repeat(32),
+      suffix: 'x.example.com',
+      api_token: 'cf-token',
+    }),
+  })
+  assert.equal(ok.status, 200)
+  assert.equal((await json<{ zone_name: string }>(ok)).zone_name, 'example.com')
+
+  state.dnsZoneDenied = true
+  const bad = await call('/api/v1/dns-groups/test', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: '测试',
+      zone_id: 'a'.repeat(32),
+      suffix: 'x.example.com',
+      api_token: 'wrong',
+    }),
+  })
+  assert.equal(bad.status, 400)
+  assert.match((await json<{ error: string }>(bad)).error, /Token/)
+})
+
+test('DDNS：开启联动必须先选分组', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    { name: 'dns-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.1' },
+  ]
+  state.lightsailTraffic = {}
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS DDNS 校验',
+    credentials: { access_key_id: 'AKIDDNSREQ', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  const missing = await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'dns-1',
+    label: 'dns-1',
+    threshold_bytes: 0,
+    over_limit_action: 'notify_only',
+    alert_enabled: true,
+    dns_enabled: true,
+    dns_group_id: null,
+  })
+  assert.equal(missing.status, 400)
+  assert.equal((await json<{ code: string }>(missing)).code, 'dns_group_required')
+
+  const unknown = await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'dns-1',
+    label: 'dns-1',
+    threshold_bytes: 0,
+    over_limit_action: 'notify_only',
+    alert_enabled: true,
+    dns_enabled: true,
+    dns_group_id: 999_999,
+  })
+  assert.equal(unknown.status, 400)
+  assert.equal((await json<{ code: string }>(unknown)).code, 'unknown_dns_group')
+})
+
+/**
+ * 端到端：实例开启 DDNS → 选分组 → 收敛后在**该分组的 Zone** 里发布记录。
+ *
+ * 记录名留空时用实例名，这是「点了开关就能用」的关键。
+ */
+test('DDNS：实例开启联动后发布到所选分组', async () => {
+  resetState()
+  await clearAccounts()
+  state.dnsRecords = []
+  state.dnsCalls = 0
+  state.lightsailInstances = [
+    { name: 'dns-2', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.42' },
+  ]
+  state.lightsailTraffic = {}
+  const zoneA = 'a'.repeat(32)
+  const groupId = await createDnsGroup({ name: '博客', zone_id: zoneA, suffix: 'blog.example.com' })
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS DDNS 发布',
+    credentials: { access_key_id: 'AKIDDNSPUB', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  const saved = await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'dns-2',
+    label: 'dns-2',
+    threshold_bytes: 0,
+    over_limit_action: 'notify_only',
+    alert_enabled: true,
+    dns_enabled: true,
+    dns_group_id: groupId,
+    dns_label: '',
+  })
+  assert.equal(saved.status, 200)
+
+  // 概览里应能看出「会发布成什么域名」
+  const overview = await json<{
+    accounts: {
+      id: number
+      quotas: { subject: string; dns_record_name: string | null; dns_group_id: number | null }[]
+    }[]
+    dns_groups: { id: number; name: string }[]
+  }>(await call('/api/v1/overview'))
+  const quota = overview.accounts
+    .find((item) => item.id === accountId)
+    ?.quotas.find((item) => item.subject === 'dns-2')
+  assert.equal(quota?.dns_group_id, groupId)
+  // 留空 = 用实例名
+  assert.equal(quota?.dns_record_name, 'dns-2.blog.example.com')
+  assert.ok(overview.dns_groups.some((group) => group.id === groupId), '概览应下发分组')
+
+  await dnsSync(accountId)
+
+  const record = state.dnsRecords.find((item) => item.name === 'dns-2.blog.example.com')
+  assert.ok(record, `应发布到分组的域名，实际：${JSON.stringify(state.dnsRecords)}`)
+  assert.equal(record.content, '54.0.0.42')
+  assert.equal(record.zoneId, zoneA, '必须写进该分组自己的 Zone')
+})
+
+test('DDNS：自定义记录名同样生效', async () => {
+  resetState()
+  await clearAccounts()
+  state.dnsRecords = []
+  state.lightsailInstances = [
+    { name: 'dns-3', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.77' },
+  ]
+  state.lightsailTraffic = {}
+  const groupId = await createDnsGroup({ name: 'API', suffix: 'api.example.com' })
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS DDNS 自定义名',
+    credentials: { access_key_id: 'AKIDDNSCUSTOM', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'dns-3',
+    label: 'dns-3',
+    threshold_bytes: 0,
+    over_limit_action: 'notify_only',
+    alert_enabled: true,
+    dns_enabled: true,
+    dns_group_id: groupId,
+    dns_label: 'web',
+  })
+  await dnsSync(accountId)
+
+  assert.ok(
+    state.dnsRecords.some((item) => item.name === 'web.api.example.com'),
+    `应使用自定义记录名，实际：${JSON.stringify(state.dnsRecords)}`,
+  )
+})
+
+/**
+ * 删除分组会解绑使用它的实例。
+ *
+ * 不做级联删除记录会留下「无人回收」的 A 记录 —— 那条记录会一直
+ * 指向旧 IP，直到有人手动去 Cloudflare 删。
+ */
+test('DDNS：删除分组会解绑实例并停止发布', async () => {
+  resetState()
+  await clearAccounts()
+  state.dnsRecords = []
+  state.lightsailInstances = [
+    { name: 'dns-4', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.88' },
+  ]
+  state.lightsailTraffic = {}
+  const groupId = await createDnsGroup({ name: '临时', suffix: 'tmp.example.com' })
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS DDNS 删除',
+    credentials: { access_key_id: 'AKIDDNSDEL', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+  await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'dns-4',
+    label: 'dns-4',
+    threshold_bytes: 0,
+    over_limit_action: 'notify_only',
+    alert_enabled: true,
+    dns_enabled: true,
+    dns_group_id: groupId,
+  })
+
+  const del = await call(`/api/v1/dns-groups/${groupId}`, { method: 'DELETE' })
+  assert.equal(del.status, 200)
+  assert.equal((await json<{ unbound: number }>(del)).unbound, 1, '应报告解绑了几个实例')
+
+  const overview = await json<{
+    accounts: {
+      id: number
+      quotas: { subject: string; dns_enabled: boolean; dns_group_id: number | null }[]
+    }[]
+  }>(await call('/api/v1/overview'))
+  const quota = overview.accounts
+    .find((item) => item.id === accountId)
+    ?.quotas.find((item) => item.subject === 'dns-4')
+  assert.equal(quota?.dns_enabled, false, '分组没了就必须关掉联动')
+  assert.equal(quota?.dns_group_id, null)
+})
 
 test('AWS：不同套餐不并入同一个池', async () => {
   resetState()

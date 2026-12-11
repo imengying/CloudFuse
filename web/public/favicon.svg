@@ -1,19 +1,46 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+<!--
+  CloudFuse 标志
+  ============================================================================
+  概念：**用量柱顶到配额线，越线即断**。
+
+  这个产品只做两件事：量流量、到线就断。图标因此直接画这两件事 ——
+  一条横线是配额上限，三根递增的柱子是用量；最高的那根**在线下方停住**，
+  与横线之间留出断口。断口就是「已熔断」这个状态本身。
+
+  为什么不用「云 + 熔丝」那套隐喻（已试并否）：
+  * 云形 + 箭头 —— 与产品名无关，且和一堆「云盘」类图标撞脸；
+  * 熔丝中段上拱 + 两颗熔珠 —— 16px 下糊成「胡子/人脸」；
+  * 折角断线 / 折角 + 火花 —— 分别读成「方括号」和「山丘」。
+  柱 + 线是唯一在小尺寸下仍然成立、又和界面里的配额进度条同源的形状。
+
+  取舍：柱宽 3.2、线宽 2.4，16px 下仍是三柱一线而非一团白点。
+
+  配色沿用面板的 accent（#2563eb → #0ea5e9），与界面同源。
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32"
+     role="img" aria-label="CloudFuse">
   <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+    <linearGradient id="cf-bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#2563eb" />
       <stop offset="1" stop-color="#0ea5e9" />
     </linearGradient>
   </defs>
-  <rect width="32" height="32" rx="8" fill="url(#g)" />
-  <path
-    d="M22.5 20.5H12a5 5 0 1 1 4.79-6.42h1.28a3.5 3.5 0 1 1 0 7H12"
-    fill="none"
-    stroke="#fff"
-    stroke-width="2"
-    stroke-linecap="round"
-    stroke-linejoin="round"
-  />
-  <path d="M11 24.5h9" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" opacity=".65" />
+
+  <rect width="32" height="32" rx="8" fill="url(#cf-bg)" />
+
+  <!-- 配额上限线 -->
+  <path d="M6.4 10.4 H25.6" stroke="#ffffff" stroke-width="2.4"
+        stroke-linecap="round" opacity="0.95" />
+
+  <!-- 三根用量柱：递增，透明度递减表示「已发生的用量」 -->
+  <path d="M9.4 24.8 V19.6" stroke="#ffffff" stroke-width="3.2"
+        stroke-linecap="round" opacity="0.62" />
+  <path d="M16 24.8 V17.2" stroke="#ffffff" stroke-width="3.2"
+        stroke-linecap="round" opacity="0.82" />
+  <!-- 最高柱停在配额线下方，断口即熔断 -->
+  <path d="M22.6 24.8 V13.4" stroke="#ffffff" stroke-width="3.2"
+        stroke-linecap="round" />
+  <path d="M22.6 11.4 V10.4" stroke="#ffffff" stroke-width="3.2"
+        stroke-linecap="round" opacity="0.38" />
 </svg>
