@@ -142,8 +142,7 @@ pub async fn consume(env: &Env, message: &TaskMessage) -> Result<()> {
         }
         TaskMessage::Maintenance { report_due } => {
             let db = Db::new(env);
-            let advanced = advanced_config(env).await?;
-            let report = db.housekeeping(now_ms(), advanced.retention()).await?;
+            let report = db.housekeeping(now_ms()).await?;
             log_info!(
                 "{}",
                 serde_json::json!({
@@ -187,13 +186,4 @@ async fn timezone(env: &Env) -> Result<String> {
         .get_setting(crate::models::setting_key::TIMEZONE)
         .await?
         .unwrap_or_else(|| crate::models::DEFAULT_TIMEZONE.to_string()))
-}
-
-async fn advanced_config(env: &Env) -> Result<crate::models::AdvancedConfig> {
-    Ok(Db::new(env)
-        .get_setting(crate::models::setting_key::ADVANCED)
-        .await?
-        .and_then(|raw| serde_json::from_str::<crate::models::AdvancedConfig>(&raw).ok())
-        .unwrap_or_default()
-        .normalized())
 }

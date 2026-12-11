@@ -2004,6 +2004,95 @@ test('阿里云：非抢占式实例不保活', async () => {
   assert.equal(state.powerCalls, before, '非抢占式实例不该被保活拉起')
 })
 
+test('清理只保留最近 32 天的历史、日志与任务', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    { name: 'keep-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+  ]
+  state.lightsailTraffic = {}
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 保留',
+    credentials: { access_key_id: 'AKIDKEEP', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  const DAY = 86_400_000
+  const now = Date.now()
+  // 边界：32 天前 1 毫秒应被删，31 天前应保留
+  const ages = {
+    expired: now - 32 * DAY - 1,
+    boundary: now - 32 * DAY + DAY, // 31 天前
+    fresh: now - DAY,
+  }
+
+  for (const [name, at] of Object.entries(ages)) {
+    await db
+      .prepare(
+        `INSERT INTO usage_history (account_id, scope, subject, bucket, recorded_at, used_bytes, quota_bytes, period)
+         VALUES (?, 'instance', 'keep-1', 'day', ?, ?, ?, '2026-12')`,
+      )
+      .bind(accountId, at, 1_000, 2_000)
+      .run()
+    await db
+      .prepare(
+        `INSERT INTO event_logs (account_id, scope, subject, kind, detail, created_at)
+         VALUES (?, 'instance', 'keep-1', ?, ?, ?)`,
+      )
+      .bind(accountId, `test_${name}`, name, at)
+      .run()
+  }
+  // 任务：7 天前应删，3 天前应留
+  for (const [id, at, status] of [
+    ['job-old', now - 8 * DAY, 'success'],
+    ['job-fresh', now - 3 * DAY, 'success'],
+  ] as const) {
+    await db
+      .prepare('INSERT INTO jobs (id, account_id, job_type, status, created_at) VALUES (?, ?, ?, ?, ?)')
+      .bind(id, accountId, 'collect', status, at)
+      .run()
+  }
+
+  const before = await db
+    .prepare('SELECT COUNT(*) AS n FROM usage_history WHERE account_id = ?')
+    .bind(accountId)
+    .first<{ n: number }>()
+  assert.ok((before?.n ?? 0) >= 3, '前置：应已写入三条历史')
+
+  // 触发维护任务
+  const worker = await mf.getWorker()
+  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: new Date(now) })
+  await new Promise((resolve) => setTimeout(resolve, 2_500))
+
+  const history = await db
+    .prepare('SELECT recorded_at FROM usage_history WHERE account_id = ?')
+    .bind(accountId)
+    .all<{ recorded_at: number }>()
+  const kept = history.results.map((row) => row.recorded_at)
+  assert.ok(!kept.includes(ages.expired), '32 天前的历史必须被删除')
+  assert.ok(kept.includes(ages.boundary), '31 天前的历史必须保留')
+  assert.ok(kept.includes(ages.fresh), '最近的历史必须保留')
+
+  const logs = await db
+    .prepare("SELECT kind FROM event_logs WHERE account_id = ? AND kind LIKE 'test_%'")
+    .bind(accountId)
+    .all<{ kind: string }>()
+  const kinds = logs.results.map((row) => row.kind)
+  assert.ok(!kinds.includes('test_expired'), '32 天前的日志必须被删除')
+  assert.ok(kinds.includes('test_boundary'), '31 天前的日志必须保留')
+
+  const jobs = await db
+    .prepare('SELECT id FROM jobs WHERE account_id = ?')
+    .bind(accountId)
+    .all<{ id: string }>()
+  const jobIds = jobs.results.map((row) => row.id)
+  assert.ok(!jobIds.includes('job-old'), '7 天前的任务必须被删除')
+  assert.ok(jobIds.includes('job-fresh'), '3 天前的任务必须保留')
+})
+
 // ===========================================================================
 // 5. 收尾
 // ===========================================================================
@@ -2155,3 +2244,11 @@ test('策略标签：DDNS 开了但没选分组要单独警告', async () => {
     `未选分组必须单独警告，实际：${JSON.stringify(tags)}`,
   )
 })
+
+/**
+ * 数据保留：最近 32 天。
+ *
+ * 留 32 而非 31 天，是为了让边界那天的采样在被裁掉前完整保留一个整天 ——
+ * 图表只读 31 个天桶，卡在 31 天会裁掉一条还没被读过的记录。
+ */
+

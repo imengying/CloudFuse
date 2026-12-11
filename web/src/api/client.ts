@@ -354,8 +354,6 @@ export interface SettingsResponse {
     log_level: string
     job_lock_ttl_ms: number
     session_ttl_ms: number
-    history_hourly_keep: number
-    history_daily_keep: number
   }
   telegram: { enabled: boolean; chat_id: string | null; configured: boolean }
   bark: {

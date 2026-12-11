@@ -421,21 +421,28 @@ pub struct UsageHistoryResponse {
     pub period_label: String,
 }
 
-/// 历史保留策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HistoryRetention {
-    pub hourly_keep: usize,
-    pub daily_keep: usize,
-}
+// ---------------------------------------------------------------------------
+// 数据保留
+// ---------------------------------------------------------------------------
+// 保留期是写死的常量，不做成配置项：图表读多少点由前端固定，
+// 把它开放成设置只会让人调出一个「界面上永远看不到」的值。
+//
+// 留 32 天而非 31 天，是为了让边界那天的采样在被裁掉前完整保留一个整天。
 
-impl Default for HistoryRetention {
-    fn default() -> Self {
-        Self {
-            hourly_keep: 25,
-            daily_keep: 31,
-        }
-    }
-}
+/// 历史数据保留天数（小时桶与天桶同此）。
+pub const HISTORY_RETENTION_DAYS: i64 = 32;
+
+/// 操作日志保留天数。与流量历史一致。
+pub const LOG_RETENTION_DAYS: i64 = 32;
+
+/// 任务记录保留天数。任务只是状态机快照，排障价值随时间衰减得更快。
+pub const JOB_RETENTION_DAYS: i64 = 7;
+
+/// 图表读取的小时桶点数（当月逐小时）。
+pub const CHART_HOURLY_POINTS: i64 = 25;
+
+/// 图表读取的天桶点数（一个自然月）。
+pub const CHART_DAILY_POINTS: i64 = 31;
 
 // ===========================================================================
 // 任务
@@ -643,8 +650,6 @@ pub struct AdvancedConfig {
     pub log_level: String,
     pub job_lock_ttl_ms: i64,
     pub session_ttl_ms: i64,
-    pub history_hourly_keep: u32,
-    pub history_daily_keep: u32,
 }
 
 impl Default for AdvancedConfig {
@@ -653,8 +658,6 @@ impl Default for AdvancedConfig {
             log_level: "error".into(),
             job_lock_ttl_ms: 600_000,
             session_ttl_ms: crate::crypto::SESSION_TTL_MS,
-            history_hourly_keep: 25,
-            history_daily_keep: 31,
         }
     }
 }
@@ -673,18 +676,9 @@ impl AdvancedConfig {
             session_ttl_ms: self
                 .session_ttl_ms
                 .clamp(3_600_000, 30 * 24 * 60 * 60 * 1000),
-            history_hourly_keep: self.history_hourly_keep.clamp(6, 168),
-            history_daily_keep: self.history_daily_keep.clamp(2, 400),
         }
     }
 
-    pub fn retention(&self) -> HistoryRetention {
-        let normalized = self.normalized();
-        HistoryRetention {
-            hourly_keep: normalized.history_hourly_keep as usize,
-            daily_keep: normalized.history_daily_keep as usize,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -922,8 +916,6 @@ mod tests {
             log_level: "VERBOSE".into(),
             job_lock_ttl_ms: 1,
             session_ttl_ms: i64::MAX,
-            history_hourly_keep: 0,
-            history_daily_keep: 99_999,
         };
         let normalized = wild.normalized();
         assert_eq!(normalized.log_level, "error");
@@ -932,16 +924,21 @@ mod tests {
             normalized.session_ttl_ms,
             30 * 24 * 60 * 60 * 1000
         );
-        assert_eq!(normalized.history_hourly_keep, 6);
-        assert_eq!(normalized.history_daily_keep, 400);
     }
 
     #[test]
     fn advanced_config_defaults_are_sane() {
         let config = AdvancedConfig::default().normalized();
         assert_eq!(config.log_level, "error");
-        assert_eq!(config.retention().hourly_keep, 25);
-        assert_eq!(config.retention().daily_keep, 31);
+    }
+
+    #[test]
+    fn retention_constants_leave_a_full_boundary_day() {
+        // 图表只读 31 个天桶，所以保留 31 天就够 —— 但那样边界那天会在
+        // 还没被读过之前被裁掉。32 天保证最后一天完整存在。
+        assert_eq!(CHART_DAILY_POINTS, 31);
+        assert_eq!(HISTORY_RETENTION_DAYS, CHART_DAILY_POINTS + 1);
+        assert_eq!(LOG_RETENTION_DAYS, HISTORY_RETENTION_DAYS);
     }
 
     #[test]

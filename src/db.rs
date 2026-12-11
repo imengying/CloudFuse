@@ -17,8 +17,9 @@ use worker::wasm_bindgen::JsValue;
 use worker::{D1Database, D1PreparedStatement, Env};
 
 use crate::models::{
-    AccountRow, EventLogFilter, EventLogRow, HistoryRetention, InstanceRow, JobRow, QuotaRuleRow,
-    SessionRow, UsageCurrentRow, UsageSample, UsageUpdate,
+    AccountRow, CHART_DAILY_POINTS, CHART_HOURLY_POINTS, EventLogFilter, EventLogRow,
+    HISTORY_RETENTION_DAYS, InstanceRow, JOB_RETENTION_DAYS, JobRow, LOG_RETENTION_DAYS,
+    QuotaRuleRow, SessionRow, UsageCurrentRow, UsageSample, UsageUpdate,
 };
 use crate::provider::{ProviderId, QuotaScope};
 
@@ -1063,7 +1064,6 @@ impl Db {
         account_id: i64,
         scope: QuotaScope,
         subject: &str,
-        retention: HistoryRetention,
     ) -> worker::Result<(Vec<UsageSample>, Vec<UsageSample>)> {
         let hourly = self
             .query::<UsageSample>(
@@ -1074,7 +1074,7 @@ impl Db {
                     j_i64(account_id),
                     j_text(scope.as_str()),
                     j_text(subject),
-                    j_i64(retention.hourly_keep as i64),
+                    j_i64(CHART_HOURLY_POINTS),
                 ],
             )
             .await?;
@@ -1087,7 +1087,7 @@ impl Db {
                     j_i64(account_id),
                     j_text(scope.as_str()),
                     j_text(subject),
-                    j_i64(retention.daily_keep as i64),
+                    j_i64(CHART_DAILY_POINTS),
                 ],
             )
             .await?;
@@ -1740,15 +1740,16 @@ impl Db {
     // =======================================================================
 
     /// 执行一次清理。返回各类删除行数，用于日志与测试断言。
-    pub async fn housekeeping(
-        &self,
-        now: i64,
-        retention: HistoryRetention,
-    ) -> worker::Result<HousekeepingReport> {
-        let history_cutoff = now - 40 * 86_400_000;
-        // 保留「最近 N 条」而不是「最近 N 天」：小时桶 25 条、天桶 31 条。
-        // 用窗口函数做不到 D1 的兼容性保证，因此用「时间 + 条数」双保险：
-        // 先按时间砍掉 40 天前，再按条数截断。
+    ///
+    /// 保留期见 [`HISTORY_RETENTION_DAYS`] 等常量：全部按「自然日」统一裁剪，
+    /// 不再对小时桶用更短的窗口 —— 图表固定读 25 个小时桶，采集频率一变
+    /// 那个窗口就可能盖不住读数，界面上会出现空洞。
+    pub async fn housekeeping(&self, now: i64) -> worker::Result<HousekeepingReport> {
+        const DAY_MS: i64 = 86_400_000;
+        let history_cutoff = now - HISTORY_RETENTION_DAYS * DAY_MS;
+        let log_cutoff = now - LOG_RETENTION_DAYS * DAY_MS;
+        let job_cutoff = now - JOB_RETENTION_DAYS * DAY_MS;
+
         let history = self
             .exec(
                 "DELETE FROM usage_history WHERE recorded_at < ?",
@@ -1756,30 +1757,25 @@ impl Db {
             )
             .await?;
 
-        let hour_cutoff = now - 48 * 3_600_000;
+        // 日账本按账期前缀读取（`YYYY-MM-%`），跨月的行永远读不到，
+        // 所以可以随历史一起裁掉 —— 它只用于当月求和，不参与历史图表。
         self.exec(
-            "DELETE FROM usage_history WHERE bucket = 'hour' AND recorded_at < ?",
-            &[j_i64(hour_cutoff)],
-        )
-        .await?;
-        let day_cutoff = now - (retention.daily_keep as i64 + 5) * 86_400_000;
-        self.exec(
-            "DELETE FROM usage_history WHERE bucket = 'day' AND recorded_at < ?",
-            &[j_i64(day_cutoff)],
+            "DELETE FROM usage_ledger WHERE synced_at < ?",
+            &[j_i64(history_cutoff)],
         )
         .await?;
 
         let jobs = self
             .exec(
                 "DELETE FROM jobs WHERE created_at < ? AND status IN ('success', 'failed')",
-                &[j_i64(now - 7 * 86_400_000)],
+                &[j_i64(job_cutoff)],
             )
             .await?;
 
         let events = self
             .exec(
                 "DELETE FROM event_logs WHERE created_at < ?",
-                &[j_i64(now - 32 * 86_400_000)],
+                &[j_i64(log_cutoff)],
             )
             .await?;
 
@@ -1787,8 +1783,14 @@ impl Db {
             .await?;
         self.exec("DELETE FROM login_attempts WHERE expires_at <= ?", &[j_i64(now)])
             .await?;
-        self.exec("DELETE FROM locks WHERE expires_at <= ?", &[j_i64(now)])
-            .await?;
+        // 只清没人持有的锁：正在跑的任务还要靠它互斥
+        self.exec(
+            "DELETE FROM locks WHERE expires_at <= ? AND NOT EXISTS (
+                SELECT 1 FROM jobs WHERE jobs.id = locks.owner AND jobs.status IN ('pending', 'running')
+             )",
+            &[j_i64(now)],
+        )
+        .await?;
 
         Ok(HousekeepingReport {
             history,

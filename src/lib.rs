@@ -1984,7 +1984,7 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
     let rule = app.db.get_quota_rule(account_id, scope, &subject).await?;
     let (hourly, daily) = app
         .db
-        .usage_history(account_id, scope, &subject, app.advanced.retention())
+        .usage_history(account_id, scope, &subject)
         .await?;
     let account = app.db.get_account(account_id).await?;
     let period_label = account
