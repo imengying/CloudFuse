@@ -215,27 +215,72 @@ p {
   color: var(--danger);
 }
 
-/* 自绘 tooltip（原生 title 无法跟随主题） */
-.icon-button[data-tip]::after {
+/* --------------------------------------------------------------------------
+   自绘 tooltip
+   --------------------------------------------------------------------------
+   原生 title 无法跟随主题，也不受控于 z-index，所以统一用伪元素画。
+   任何元素带上 `data-tip` 即生效 —— 不只图标按钮，余额明细、阈值刻度、
+   策略胶囊都用它。
+   -------------------------------------------------------------------------- */
+[data-tip] {
+  position: relative;
+}
+
+[data-tip]::after {
   content: attr(data-tip);
   position: absolute;
-  bottom: -30px;
+  z-index: 60;
   left: 50%;
-  transform: translateX(-50%);
+  bottom: calc(100% + 8px);
+  transform: translate(-50%, 4px);
+  max-width: 260px;
+  width: max-content;
+  /* 允许多行：余额明细、错误原因这类文案一行放不下 */
+  white-space: pre-line;
+  line-height: 1.5;
+  text-align: left;
   background: var(--text);
   color: var(--bg-elev);
   font-size: 11px;
-  padding: 3px 8px;
-  border-radius: 5px;
-  white-space: nowrap;
+  font-weight: 400;
+  padding: 5px 9px;
+  border-radius: 6px;
+  box-shadow: var(--shadow);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.12s;
-  z-index: 10;
+  transition:
+    opacity 0.12s,
+    transform 0.12s;
+}
+
+[data-tip]:hover::after,
+[data-tip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, 0);
+}
+
+/* 图标按钮在顶栏，提示朝下更不容易被裁掉 */
+.icon-button[data-tip]::after {
+  bottom: auto;
+  top: calc(100% + 8px);
+  transform: translate(-50%, -4px);
 }
 
 .icon-button[data-tip]:hover::after {
-  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+/* 顶栏最右侧的按钮：提示靠右对齐，避免溢出屏幕 */
+.topbar-actions [data-tip]::after {
+  left: auto;
+  right: 0;
+  transform: translate(0, -4px);
+}
+
+.topbar-actions [data-tip]:hover::after {
+  transform: translate(0, 0);
 }
 
 .fab {
@@ -505,27 +550,72 @@ p {
   color: var(--danger);
 }
 
-/* 自绘 tooltip（原生 title 无法跟随主题） */
-.icon-button[data-tip]::after {
+/* --------------------------------------------------------------------------
+   自绘 tooltip
+   --------------------------------------------------------------------------
+   原生 title 无法跟随主题，也不受控于 z-index，所以统一用伪元素画。
+   任何元素带上 `data-tip` 即生效 —— 不只图标按钮，余额明细、阈值刻度、
+   策略胶囊都用它。
+   -------------------------------------------------------------------------- */
+[data-tip] {
+  position: relative;
+}
+
+[data-tip]::after {
   content: attr(data-tip);
   position: absolute;
-  bottom: -30px;
+  z-index: 60;
   left: 50%;
-  transform: translateX(-50%);
+  bottom: calc(100% + 8px);
+  transform: translate(-50%, 4px);
+  max-width: 260px;
+  width: max-content;
+  /* 允许多行：余额明细、错误原因这类文案一行放不下 */
+  white-space: pre-line;
+  line-height: 1.5;
+  text-align: left;
   background: var(--text);
   color: var(--bg-elev);
   font-size: 11px;
-  padding: 3px 8px;
-  border-radius: 5px;
-  white-space: nowrap;
+  font-weight: 400;
+  padding: 5px 9px;
+  border-radius: 6px;
+  box-shadow: var(--shadow);
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.12s;
-  z-index: 10;
+  transition:
+    opacity 0.12s,
+    transform 0.12s;
+}
+
+[data-tip]:hover::after,
+[data-tip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, 0);
+}
+
+/* 图标按钮在顶栏，提示朝下更不容易被裁掉 */
+.icon-button[data-tip]::after {
+  bottom: auto;
+  top: calc(100% + 8px);
+  transform: translate(-50%, -4px);
 }
 
 .icon-button[data-tip]:hover::after {
-  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+/* 顶栏最右侧的按钮：提示靠右对齐，避免溢出屏幕 */
+.topbar-actions [data-tip]::after {
+  left: auto;
+  right: 0;
+  transform: translate(0, -4px);
+}
+
+.topbar-actions [data-tip]:hover::after {
+  transform: translate(0, 0);
 }
 
 .fab {

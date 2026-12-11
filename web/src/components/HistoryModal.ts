@@ -11,6 +11,34 @@ import { api, formatTime, humanBytes, type UsageHistoryResponse } from '@/api/cl
 import { icons } from '@/lib/icons'
 import { openModal } from '@/components/Modal'
 import { toast } from '@/lib/store'
+import type echartsType from '@/lib/echarts'
+
+/**
+ * ECharts 的共享加载 promise。
+ *
+ * 悬停预加载与真正打开图表都会调用它 —— 缓存 promise 保证只发一次
+ * `import()`，不会因为先后触发而重复下载 chunk。
+ */
+let echartsPromise: Promise<typeof echartsType> | null = null
+
+function loadECharts(): Promise<typeof echartsType> {
+  echartsPromise ??= import('@/lib/echarts').then((module) => module.default)
+  return echartsPromise
+}
+
+/**
+ * 预加载图表模块。
+ *
+ * 由卡片的「历史」按钮在 `pointerenter` / `focus` 时调用：用户从悬停到
+ * 点下通常有几百毫秒，足够把 chunk 拉下来，点开时图表几乎立即可见。
+ * 失败时静默 —— 预加载不该产生任何用户可见的错误。
+ */
+export function preloadHistoryChart(): void {
+  void loadECharts().catch(() => {
+    // 预加载失败无关紧要：真正打开时会再走一次，并给出错误提示
+    echartsPromise = null
+  })
+}
 
 export interface HistoryTarget {
   accountId: number
@@ -68,7 +96,7 @@ function renderHistory(data: UsageHistoryResponse): Node[] {
 
   // 图表在节点挂载后再初始化（需要容器有尺寸）
   requestAnimationFrame(() => {
-    void import('@/lib/echarts').then(({ default: echarts }) => {
+    void loadECharts().then((echarts) => {
       drawChart(echarts, hourly, data.hourly)
       drawChart(echarts, daily, data.daily)
     })

@@ -588,6 +588,23 @@ test('策略标签按后端的色阶渲染', () => {
   )
 })
 
+/**
+ * 预加载图表模块不得把 ECharts 拉进首屏。
+ *
+ * 卡片「历史」按钮在悬停时调用 `preloadHistoryChart()`，它内部是动态
+ * `import()`。一旦有人把它改成静态 import，首屏体积会从 17 KB 涨到
+ * 接近 190 KB —— 这里直接查源码，把这种退化挡在构建之前。
+ */
+test('HistoryModal 只用动态 import 加载 ECharts', () => {
+  const source = readFileSync(join(componentsDir(), 'HistoryModal.ts'), 'utf8')
+  const staticImport = /^\s*import\s+(?!type\b)[^\n]*from\s+['"]@\/lib\/echarts['"]/m.test(source)
+  assert.ok(!staticImport, '不得静态 import @/lib/echarts，否则 ECharts 会进首屏')
+  assert.ok(
+    /import\(['"]@\/lib\/echarts['"]\)/.test(source),
+    '应通过动态 import() 加载',
+  )
+})
+
 test('未开启 DDNS 时不渲染徽标', () => {
   const account = awsAccount()
   account.quotas[0]!.dns_enabled = false

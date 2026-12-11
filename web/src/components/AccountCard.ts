@@ -18,7 +18,7 @@ import { formatTime, relativeTime } from '@/api/client'
 import { can } from '@/lib/capabilities'
 import { icons, type IconNode } from '@/lib/icons'
 import { refreshAccount } from '@/lib/actions'
-import { openHistory } from '@/components/HistoryModal'
+import { openHistory, preloadHistoryChart } from '@/components/HistoryModal'
 import { toast } from '@/lib/store'
 
 export interface AccountCardHandlers {
@@ -113,23 +113,38 @@ function header(account: AccountOverview, handlers: AccountCardHandlers): HTMLEl
   )
 }
 
-/** 余额条：只有 `balance_query` 为真时才会被调用。 */
+/**
+ * 余额条：只有 `balance_query` 为真时才会被调用。
+ *
+ * 现金 / 信用分放在悬浮提示里而不是直接铺在卡片上 —— 它们只在
+ * 「余额够不够」的判断出问题时才需要看，平时是噪音。
+ */
 function balanceStrip(account: AccountOverview): HTMLElement {
   const balance = account.balance
+  if (!balance) {
+    return el(
+      'div',
+      { class: 'balance-strip', 'data-cap': 'balance' },
+      el('span', { class: 'balance-label', text: '账户余额' }),
+      el('strong', { class: 'balance-value', text: '未采样' }),
+    )
+  }
+
+  // 只列出确实有值的分项：接口不一定同时返回现金和信用
+  const parts: string[] = []
+  if (balance.cash_display !== null) parts.push(`现金 ${balance.cash_display}`)
+  if (balance.credit_display !== null) parts.push(`信用 ${balance.credit_display}`)
+  const tip = parts.length > 0 ? parts.join('\n') : ''
+
   return el(
     'div',
     { class: 'balance-strip', 'data-cap': 'balance' },
     el('span', { class: 'balance-label', text: '账户余额' }),
-    el('strong', { class: 'balance-value', text: balance ? balance.display : '未采样' }),
-    balance
-      ? el(
-          'span',
-          {
-            class: 'balance-detail',
-            text: `现金 ${balance.cash_display ?? '—'} / 信用 ${balance.credit_display ?? '—'}`,
-          },
-        )
-      : null,
+    el('strong', {
+      class: 'balance-value',
+      ...(tip ? { 'data-tip': tip, 'data-cap': 'balance_detail' } : {}),
+      text: balance.display,
+    }),
   )
 }
 
@@ -284,6 +299,9 @@ function quotaRow(
         text: '历史',
         on: {
           click: () => openHistory({ accountId: account.id, scope: quota.scope, subject: quota.subject }),
+          // 悬停即开始下载图表模块：点下去时通常已就绪
+          pointerenter: () => preloadHistoryChart(),
+          focus: () => preloadHistoryChart(),
         },
       }),
       el('button', {
