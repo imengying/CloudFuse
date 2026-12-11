@@ -120,6 +120,9 @@ export interface InstanceInfo {
   status_label: string
   public_ip: string | null
   public_ipv6: string | null
+  /** 遮罩后的地址（默认展示）；完整值在同名字段里。 */
+  public_ip_masked: string | null
+  public_ipv6_masked: string | null
   private_ip: string | null
   /** 以下字段只在能力允许时出现 */
   spot?: boolean
@@ -237,8 +240,23 @@ export interface AccountOverview {
   quotas: QuotaInfo[]
 }
 
+/** 顶栏四格汇总，全部由后端算好。 */
+export interface OverviewSummary {
+  accounts_enabled: number
+  accounts_total: number
+  instances_running: number
+  instances_total: number
+  used_bytes: number
+  used_human: string
+  worst_subject: string | null
+  worst_percent: number | null
+  worst_percent_text: string | null
+  threshold_fired: number
+}
+
 export interface OverviewResponse {
   accounts: AccountOverview[]
+  summary: OverviewSummary
   timezone: string
   dns_groups: DnsGroup[]
 }
@@ -504,14 +522,9 @@ export const api = {
       dns_enabled: boolean
       dns_group_id?: number | null
       dns_label?: string
-      /**
-       * 前端只提交 GB，换算与校验在服务端完成。
-       * `*_bytes` 保留给脚本 / 外部调用（GB 优先）。
-       */
-      threshold_gb?: number
+      /** 只接受 GB，换算与校验在服务端完成。 */
+      threshold_gb: number
       quota_override_gb?: number | null
-      threshold_bytes?: number
-      quota_override_bytes?: number | null
     },
   ) =>
     request<{ updated: boolean }>(`/accounts/${accountId}/quota-rules`, {

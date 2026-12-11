@@ -229,6 +229,8 @@ function aliyunAccount(): AccountOverview {
         status_label: '运行中',
         public_ip: '47.0.0.1',
         public_ipv6: null,
+        public_ip_masked: '47.0.*.*',
+        public_ipv6_masked: null,
         private_ip: '10.0.0.1',
         spot: true,
         keep_alive: true,
@@ -306,6 +308,8 @@ function awsAccount(): AccountOverview {
         status_label: '运行中',
         public_ip: '54.0.0.1',
         public_ipv6: null,
+        public_ip_masked: '54.0.*.*',
+        public_ipv6_masked: null,
         private_ip: '172.26.0.5',
         // 后端在 AWS 下不会下发这些字段（stop_mode / schedule / keep_alive）
       },
@@ -502,7 +506,7 @@ test('光帆运行时显示固定 IPv6 且不做换 IP 提示', () => {
     },
   ]
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
-  assert.ok(text.includes('2600:1f18::9（固定）'), 'IPv6 应标注为固定')
+  assert.ok(text.includes('v6 固定'), 'IPv6 应标注为固定')
   assert.ok(!text.includes('新的 IPv4'), '运行时不该提示换 IP')
 })
 
@@ -526,6 +530,29 @@ test('开了 DDNS 但未选分组时明确提示', () => {
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
   assert.ok(text.includes('DDNS 未选分组'), '必须提示还没真正发布')
   assert.ok(!text.includes('lightsail.example.com'), '未选分组时不该显示任何域名')
+})
+
+/**
+ * 公网地址默认遮盖。
+ *
+ * 运维截图、共享屏幕时不该露出完整 IP；遮罩文本由后端下发，
+ * 前端只切换显示 —— 这里断言默认状态下页面上没有完整地址。
+ */
+test('实例地址默认遮盖，完整值不直接出现在文本里', () => {
+  const account = awsAccount()
+  account.instances[0]!.public_ip = '54.123.45.67'
+  account.instances[0]!.public_ip_masked = '54.123.*.*'
+  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(text.includes('54.123.*.*'), '应显示遮罩后的地址')
+  assert.ok(!text.includes('54.123.45.67'), '默认不应显示完整 IP')
+})
+
+test('未分配公网地址时明确说明', () => {
+  const account = awsAccount()
+  account.instances[0]!.public_ip = null
+  account.instances[0]!.public_ip_masked = null
+  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(text.includes('未分配公网地址'))
 })
 
 test('未开启 DDNS 时不渲染徽标', () => {

@@ -956,7 +956,7 @@ test('AWS：超限动作接受 stop_and_notify', async () => {
     scope: 'instance',
     subject: 'web-1',
     label: 'web-1',
-    threshold_bytes: 1_000_000_000,
+    threshold_gb: 1,
     over_limit_action: 'stop_and_notify',
     alert_enabled: true,
     dns_enabled: false,
@@ -981,7 +981,7 @@ test('配额粒度必须与厂商能力匹配', async () => {
     scope: 'account',
     subject: '',
     label: 'x',
-    threshold_bytes: 1,
+    threshold_gb: 1e-09,
     over_limit_action: 'notify_only',
     alert_enabled: true,
     dns_enabled: false,
@@ -994,7 +994,7 @@ test('配额粒度必须与厂商能力匹配', async () => {
       scope: 'instance',
       subject: 'i-fixture',
       label: 'x',
-      threshold_bytes: 1,
+      threshold_gb: 1,
       over_limit_action: 'notify_only',
       alert_enabled: true,
       dns_enabled: false,
@@ -1417,7 +1417,7 @@ test('DDNS：开启联动必须先选分组', async () => {
     scope: 'instance',
     subject: 'dns-1',
     label: 'dns-1',
-    threshold_bytes: 0,
+    threshold_gb: 0,
     over_limit_action: 'notify_only',
     alert_enabled: true,
     dns_enabled: true,
@@ -1430,7 +1430,7 @@ test('DDNS：开启联动必须先选分组', async () => {
     scope: 'instance',
     subject: 'dns-1',
     label: 'dns-1',
-    threshold_bytes: 0,
+    threshold_gb: 0,
     over_limit_action: 'notify_only',
     alert_enabled: true,
     dns_enabled: true,
@@ -1470,7 +1470,7 @@ test('DDNS：实例开启联动后发布到所选分组', async () => {
     scope: 'instance',
     subject: 'dns-2',
     label: 'dns-2',
-    threshold_bytes: 0,
+    threshold_gb: 0,
     over_limit_action: 'notify_only',
     alert_enabled: true,
     dns_enabled: true,
@@ -1525,7 +1525,7 @@ test('DDNS：自定义记录名同样生效', async () => {
     scope: 'instance',
     subject: 'dns-3',
     label: 'dns-3',
-    threshold_bytes: 0,
+    threshold_gb: 0,
     over_limit_action: 'notify_only',
     alert_enabled: true,
     dns_enabled: true,
@@ -1627,7 +1627,7 @@ test('阿里云：阈值触发后停机并通知（恰好一次）', async () =>
     scope: 'account',
     subject: 'domestic',
     label: '中国内地流量池',
-    threshold_bytes: 19_000_000_000,
+    threshold_gb: 19,
     over_limit_action: 'stop_and_notify',
     alert_enabled: true,
     dns_enabled: false,
@@ -1953,7 +1953,7 @@ test('阿里云：已触发熔断时不保活', async () => {
     scope: 'account',
     subject: 'overseas',
     label: '非中国内地流量池',
-    threshold_bytes: 19_000_000_000,
+    threshold_gb: 19,
     over_limit_action: 'notify_only',
     alert_enabled: true,
     dns_enabled: false,
@@ -2028,3 +2028,51 @@ try {
 
 console.log(`\n${tests.length - failed}/${tests.length} 通过`)
 if (failed > 0) process.exit(1)
+
+/**
+ * 顶栏四格汇总由后端算好。
+ *
+ * 「占用最高的一项」需要跨账号比较、「累计流量」要做单位换算 ——
+ * 都是业务口径，前端不应该再实现一遍。
+ */
+test('概览下发顶栏汇总', async () => {
+  const overview = await json<{
+    accounts: { enabled: boolean; instances: { status: string }[]; quotas: { used_bytes: number }[] }[]
+    summary: {
+      accounts_enabled: number
+      accounts_total: number
+      instances_running: number
+      instances_total: number
+      used_bytes: number
+      used_human: string
+      worst_percent_text: string | null
+      threshold_fired: number
+    }
+  }>(await call('/api/v1/overview'))
+
+  const s = overview.summary
+  // 汇总必须与账号明细一致（口径不能有第二套）
+  assert.equal(s.accounts_total, overview.accounts.length)
+  assert.equal(s.accounts_enabled, overview.accounts.filter((a) => a.enabled).length)
+  assert.equal(
+    s.instances_total,
+    overview.accounts.reduce((sum, a) => sum + a.instances.length, 0),
+  )
+  assert.equal(
+    s.instances_running,
+    overview.accounts.reduce(
+      (sum, a) => sum + a.instances.filter((i) => i.status === 'running').length,
+      0,
+    ),
+  )
+  assert.equal(
+    s.used_bytes,
+    overview.accounts.reduce(
+      (sum, a) => sum + a.quotas.reduce((acc, q) => acc + q.used_bytes, 0),
+      0,
+    ),
+  )
+  // 单位换算也在后端完成
+  assert.ok(s.used_human.length > 0, '应下发格式化后的用量文本')
+  assert.ok(s.threshold_fired >= 0)
+})

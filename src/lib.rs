@@ -348,6 +348,12 @@ struct InstanceOut {
     status_label: String,
     public_ip: Option<String>,
     public_ipv6: Option<String>,
+    /// 公网地址的遮罩形式（默认展示这个，点眼睛才显示完整值）。
+    ///
+    /// 遮罩规则在后端实现并单测覆盖：写错会泄露本该隐藏的地址，
+    /// 而这类错误在界面上「看起来正常」。
+    public_ip_masked: Option<String>,
+    public_ipv6_masked: Option<String>,
     private_ip: Option<String>,
     /// 电源相关字段只在能力允许时下发（前端无需再判断）。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -432,9 +438,78 @@ struct DnsOut {
 #[derive(Serialize)]
 struct OverviewOut {
     accounts: Vec<OverviewAccount>,
+    /// 顶栏汇总。后端算好，前端只负责渲染。
+    summary: SummaryOut,
     timezone: String,
     /// DDNS 分组列表（不含 Token）。实例侧的「开启 DDNS」下拉框直接用它。
     dns_groups: Vec<dns::DnsGroupDto>,
+}
+
+/// 控制台顶部的四格汇总。
+///
+/// 放在后端算的理由：「最高配额占用」需要跨账号比较并挑出最紧的那一项，
+/// 「累计流量」要做单位换算 —— 这些都是业务口径，前端不应该再实现一遍。
+#[derive(Serialize)]
+struct SummaryOut {
+    /// 已启用的账号数 / 账号总数。
+    accounts_enabled: usize,
+    accounts_total: usize,
+    /// 运行中的实例数（按各账号实例状态统计）。
+    instances_running: usize,
+    /// 实例总数。
+    instances_total: usize,
+    /// 本账期累计用量（字节）与其展示文本。
+    used_bytes: i64,
+    used_human: String,
+    /// 占用最高的配额主体；没有任何可用采样时为 `None`。
+    worst_subject: Option<String>,
+    worst_percent: Option<f64>,
+    /// 占用百分比的展示文本（一位小数）。
+    worst_percent_text: Option<String>,
+    /// 本账期已触发阈值的配额主体数量。
+    threshold_fired: usize,
+}
+
+fn build_summary(accounts: &[OverviewAccount]) -> SummaryOut {
+    let mut instances_running = 0usize;
+    let mut instances_total = 0usize;
+    let mut used_bytes = 0i64;
+    let mut threshold_fired = 0usize;
+    let mut worst: Option<(&str, f64)> = None;
+
+    for account in accounts {
+        for instance in &account.instances {
+            instances_total += 1;
+            // `status` 是后端下发的字符串键，直接比较避免前端再映射一次
+            if instance.status == "running" {
+                instances_running += 1;
+            }
+        }
+        for quota in &account.quotas {
+            used_bytes = used_bytes.saturating_add(quota.used_bytes.max(0));
+            if quota.threshold_fired {
+                threshold_fired += 1;
+            }
+            if let Some(percent) = quota.percent
+                && worst.is_none_or(|(_, best)| percent > best)
+            {
+                worst = Some((quota.label.as_str(), percent));
+            }
+        }
+    }
+
+    SummaryOut {
+        accounts_enabled: accounts.iter().filter(|account| account.enabled).count(),
+        accounts_total: accounts.len(),
+        instances_running,
+        instances_total,
+        used_bytes,
+        used_human: models::human_bytes(used_bytes),
+        worst_subject: worst.map(|(label, _)| label.to_string()),
+        worst_percent: worst.map(|(_, percent)| percent),
+        worst_percent_text: view::percent_text(worst.map(|(_, percent)| percent)),
+        threshold_fired,
+    }
 }
 
 fn provider_meta() -> Vec<ProviderMetaOut> {
@@ -624,8 +699,10 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
 
     let groups_dto: Vec<dns::DnsGroupDto> =
         dns_groups.iter().map(dns::DnsGroup::dto).collect();
+    let summary = build_summary(&out);
     Ok(OverviewOut {
         accounts: out,
+        summary,
         timezone: app.timezone.clone(),
         dns_groups: groups_dto,
     })
@@ -681,6 +758,8 @@ fn instance_out(instance: &InstanceRow, caps: &Capabilities) -> InstanceOut {
         status_label: status.label(),
         public_ip: instance.public_ip.clone(),
         public_ipv6: instance.public_ipv6.clone(),
+        public_ip_masked: instance.public_ip.as_deref().map(view::mask_address),
+        public_ipv6_masked: instance.public_ipv6.as_deref().map(view::mask_address),
         private_ip: instance.private_ip.clone(),
         spot: caps.spot_keep_alive.then(|| instance.is_spot()),
         keep_alive: caps.spot_keep_alive.then(|| instance.keep_alive_enabled()),
@@ -1210,16 +1289,12 @@ struct QuotaRuleInput {
     subject: String,
     #[serde(default)]
     label: String,
-    /// 额度覆盖：优先用 GB 版本（前端表单的直接输入），保留字节版本用于兼容脚本调用。
+    /// 额度覆盖（GB）。`null` / 0 = 不覆盖，用 Provider 推导值。
     #[serde(default)]
     quota_override_gb: Option<f64>,
+    /// 阈值（GB）。0 = 不告警、不动作。
     #[serde(default)]
-    quota_override_bytes: Option<i64>,
-    /// 阈值：同上，GB 优先。
-    #[serde(default)]
-    threshold_gb: Option<f64>,
-    #[serde(default)]
-    threshold_bytes: i64,
+    threshold_gb: f64,
     #[serde(default)]
     over_limit_action: String,
     #[serde(default = "default_true")]
@@ -1276,29 +1351,18 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
             "capability_unsupported",
         );
     }
-    // 单位换算统一在服务端做：前端只提交用户输入的 GB 数值。
-    // 这样「1 GB = 10^9 字节」这个口径全项目只有一处。
-    let threshold_bytes = match input.threshold_gb {
-        Some(gb) => match view::gb_to_bytes(gb) {
-            Some(bytes) => bytes,
-            None => return error_response(400, "阈值必须是大于等于 0 的数字"),
-        },
-        None if input.threshold_bytes < 0 => {
-            return error_response(400, "阈值不能为负数");
-        }
-        None => input.threshold_bytes,
+    // 单位换算统一在服务端做：接口只接受 GB，「1 GB = 10^9 字节」全项目一处定义。
+    let Some(threshold_bytes) = view::gb_to_bytes(input.threshold_gb) else {
+        return error_response(400, "阈值必须是大于等于 0 的数字");
     };
+    // 0 / 留空都表示「不覆盖」，用 Provider 推导值
     let quota_override_bytes = match input.quota_override_gb {
+        None => None,
         Some(gb) => match view::gb_to_bytes(gb) {
-            // 0 表示「清除覆盖」，与留空等价
             Some(0) => None,
             Some(bytes) => Some(bytes),
             None => return error_response(400, "额度覆盖必须是大于等于 0 的数字"),
         },
-        None if input.quota_override_bytes.is_some_and(|value| value < 0) => {
-            return error_response(400, "配额覆盖值不能为负数");
-        }
-        None => input.quota_override_bytes,
     };
 
     // DDNS 校验：能力闸门 + 分组存在性 + 记录名合法性。

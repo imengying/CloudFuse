@@ -13,11 +13,11 @@
  * 避免轮询时重建整棵树（会丢失滚动位置与焦点）。
  */
 
-import { api, type AccountOverview } from '@/api/client'
+import { api, type AccountOverview, type OverviewSummary } from '@/api/client'
 import type { AppState } from '@/lib/store'
 import { clearToasts, store, toast } from '@/lib/store'
 import { el, iconSvg, iconButton } from '@/lib/dom'
-import { icons } from '@/lib/icons'
+import { icons, type IconNode } from '@/lib/icons'
 import { bootstrap, loadOverview, logout, refreshAll, reportError, runJob } from '@/lib/actions'
 import { currentTheme, THEME_EVENT, toggleTheme } from '@/lib/theme'
 import { accountCard, type AccountCardHandlers } from '@/components/AccountCard'
@@ -233,7 +233,9 @@ export class App {
       return
     }
 
-    this.metricStrip.replaceChildren(...metricCells(overview.accounts))
+    this.metricStrip.replaceChildren(
+      ...metricCells(overview.summary, state.overviewLoading),
+    )
 
     if (overview.accounts.length === 0) {
       this.grid.replaceChildren(
@@ -324,28 +326,80 @@ export class App {
 }
 
 /** 顶部汇总：账号数 / 最高占用 / 超限数。 */
-function metricCells(accounts: AccountOverview[]): HTMLElement[] {
-  const enabled = accounts.filter((account) => account.enabled)
-  const quotas = accounts.flatMap((account) => account.quotas)
-  const worst = quotas
-    .filter((quota) => quota.percent !== null)
-    .sort((a, b) => (b.percent ?? 0) - (a.percent ?? 0))[0]
-  const overLimit = quotas.filter((quota) => quota.threshold_fired).length
+/**
+ * 顶栏四格汇总。
+ *
+ * 所有数值（含「占用最高的一项」与单位换算）都由后端 `summary` 给出 ——
+ * 前端不排序、不比较、不做 toFixed。
+ */
+function metricCells(summary: OverviewSummary, loading: boolean): HTMLElement[] {
+  const dash = (value: string): string => (loading ? '—' : value)
+  const disabled = summary.accounts_total - summary.accounts_enabled
 
   return [
-    cell('账号', String(enabled.length), `${accounts.length} 个共${accounts.length === enabled.length ? '，全部启用' : `，${accounts.length - enabled.length} 个停用`}`),
-    cell('最高配额占用', worst?.percent !== null && worst !== undefined ? `${worst.percent.toFixed(1)}%` : '—', worst?.label ?? '暂无采样'),
-    cell('阈值触发', String(overLimit), overLimit > 0 ? '本账期' : '一切正常'),
+    cell({
+      icon: icons.server,
+      tone: 'blue',
+      label: '账号',
+      value: dash(String(summary.accounts_enabled)),
+      suffix: loading ? '' : '个',
+      sub: loading
+        ? ''
+        : disabled > 0
+          ? `${disabled} 个已停用`
+          : `共 ${summary.accounts_total} 个，全部启用`,
+    }),
+    cell({
+      icon: icons.power,
+      tone: summary.instances_running > 0 ? 'green' : 'muted',
+      label: '运行中实例',
+      value: dash(String(summary.instances_running)),
+      suffix: loading ? '' : '台',
+      sub: loading ? '' : `共 ${summary.instances_total} 台`,
+    }),
+    cell({
+      icon: icons.chart,
+      tone: 'cyan',
+      label: '本账期用量',
+      value: dash(summary.used_human),
+      suffix: '',
+      sub: loading ? '' : summary.worst_subject ? `最高 ${summary.worst_percent_text}：${summary.worst_subject}` : '暂无采样',
+    }),
+    cell({
+      icon: icons.alert,
+      tone: summary.threshold_fired > 0 ? 'red' : 'amber',
+      label: '阈值告警',
+      value: dash(String(summary.threshold_fired)),
+      suffix: loading ? '' : '项',
+      sub: loading ? '' : summary.threshold_fired > 0 ? '本账期已触发' : '一切正常',
+    }),
   ]
 }
 
-function cell(label: string, value: string, sub: string): HTMLElement {
+function cell(options: {
+  icon: IconNode
+  tone: string
+  label: string
+  value: string
+  suffix: string
+  sub: string
+}): HTMLElement {
   return el(
-    'div',
-    { class: 'metric-cell' },
-    el('span', { class: 'metric-label', text: label }),
-    el('strong', { class: 'metric-value', text: value }),
-    el('span', { class: 'metric-sub', text: sub }),
+    'article',
+    { class: `metric metric--${options.tone}` },
+    el('span', { class: 'metric-icon' }, iconSvg(options.icon, 20)),
+    el(
+      'div',
+      { class: 'metric-body' },
+      el('label', { class: 'metric-label', text: options.label }),
+      el(
+        'strong',
+        { class: 'metric-value' },
+        options.value,
+        options.suffix ? el('small', { text: options.suffix }) : null,
+      ),
+      options.sub ? el('span', { class: 'metric-sub', text: options.sub }) : null,
+    ),
   )
 }
 

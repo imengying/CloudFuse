@@ -87,6 +87,34 @@ pub fn gb_to_bytes(gb: f64) -> Option<i64> {
     Some(bytes as i64)
 }
 
+/// 公网地址的遮罩形式。
+///
+/// 面板默认遮盖 IP：运维截图、共享屏幕时不该把完整地址露出去。
+/// 遮罩规则按协议区分，IPv4 保留前两段，IPv6 保留前两组。
+///
+/// 这段逻辑放在后端是为了让它可测试 —— 遮罩写错会泄露本该隐藏的地址，
+/// 而这类错误在界面上「看起来正常」。
+pub fn mask_address(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains(':') {
+        // IPv6：保留前两组（通常已足够定位子网）
+        let mut parts = trimmed.split(':');
+        let first = parts.next().unwrap_or("0");
+        let second = parts.next().unwrap_or("0");
+        return format!("{}:{}:*", if first.is_empty() { "0" } else { first }, if second.is_empty() { "0" } else { second });
+    }
+    // IPv4：保留前两段
+    let head: Vec<&str> = trimmed.split('.').take(2).collect();
+    if head.len() < 2 {
+        // 不是可识别的地址（例如主机名），整段遮掉
+        return "***".to_string();
+    }
+    format!("{}.*.*", head.join("."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +148,23 @@ mod tests {
 
     /// GB ↔ 字节必须严格互逆：表单里填 1000 存进库是 1e12，
     /// 再读出来还应当是 1000，不能变成 999.99 或 1000.01。
+    #[test]
+    fn mask_address_keeps_enough_to_recognize() {
+        assert_eq!(mask_address("54.0.0.1"), "54.0.*.*");
+        assert_eq!(mask_address("47.243.123.45"), "47.243.*.*");
+        assert_eq!(
+            mask_address("2600:1f18:1234:5678::1"),
+            "2600:1f18:*",
+            "IPv6 保留前两组"
+        );
+        // `::1` 的前两组都是空 → 都用 0 占位（重点是不 panic、不泄露）
+        assert_eq!(mask_address("::1"), "0:0:*", "以冒号开头时不应 panic");
+        assert_eq!(mask_address(""), "");
+        assert_eq!(mask_address("  "), "");
+        // 不是 IP（主机名 / 垃圾输入）时整段遮掉，绝不原样返回
+        assert_eq!(mask_address("not-an-ip"), "***");
+    }
+
     #[test]
     fn gb_conversion_roundtrips() {
         for gb in [0.0, 1.0, 5.0, 20.0, 200.0, 1000.0, 2000.0, 1234.56] {

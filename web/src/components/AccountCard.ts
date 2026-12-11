@@ -11,7 +11,7 @@
  * 对应的 DOM 根本不会被创建（而不是被 CSS 隐藏）。
  */
 
-import { el, iconButton } from '@/lib/dom'
+import { el, iconButton, iconSvg } from '@/lib/dom'
 
 import type { AccountOverview, QuotaInfo } from '@/api/client'
 import { formatTime, relativeTime } from '@/api/client'
@@ -19,6 +19,7 @@ import { can } from '@/lib/capabilities'
 import { icons, type IconNode } from '@/lib/icons'
 import { refreshAccount } from '@/lib/actions'
 import { openHistory } from '@/components/HistoryModal'
+import { toast } from '@/lib/store'
 
 export interface AccountCardHandlers {
   onEdit: (account: AccountOverview) => void
@@ -284,10 +285,6 @@ function instanceRow(
 
   const meta: string[] = [instance.region]
   if (instance.bundle_id) meta.push(instance.bundle_id)
-  // IPv4 会在停机再开机后变化；IPv6 是固定的，所以两者分开显示，
-  // 免得用户以为「IP 变了」意味着 IPv6 也变了。
-  if (instance.public_ip) meta.push(instance.public_ip)
-  if (instance.public_ipv6) meta.push(`${instance.public_ipv6}（固定）`)
 
   // 停机且支持电源操作：明确告诉用户开机后会拿到新 IP。
   // 光帆停机后公网 IPv4 会被释放，开机重新分配 —— 这是个反直觉的点：
@@ -317,6 +314,7 @@ function instanceRow(
       el('span', { class: 'instance-name', text: instance.name || instance.key }),
       el('span', { class: 'instance-status', text: instance.status_label }),
       el('span', { class: 'instance-meta', text: meta.join(' · ') }),
+      addressLine(instance),
       // 抢占式标记：仅 spot_keep_alive 的厂商
       can(caps, 'spot_keep_alive') && instance.spot
         ? el('span', { class: 'badge badge--muted', text: '抢占式' })
@@ -325,6 +323,94 @@ function instanceRow(
     ),
     actions.length > 0 ? el('div', { class: 'instance-actions' }, ...actions) : null,
   )
+}
+
+/**
+ * 公网地址行。
+ *
+ * 默认显示**遮罩后**的地址（运维截图、共享屏幕时不该露出完整 IP），
+ * 点眼睛才展开；点地址本身直接复制完整值。
+ *
+ * 遮罩文本由后端下发（`public_ip_masked`），前端只负责切换显示，
+ * 不做字符串截取。
+ */
+function addressLine(instance: AccountOverview['instances'][number]): HTMLElement | null {
+  const addresses = [
+    { label: 'v4', full: instance.public_ip, masked: instance.public_ip_masked, fixed: false },
+    { label: 'v6', full: instance.public_ipv6, masked: instance.public_ipv6_masked, fixed: true },
+  ].filter(
+    (item): item is { label: string; full: string; masked: string | null; fixed: boolean } =>
+      item.full !== null,
+  )
+
+  if (addresses.length === 0) {
+    return el('span', { class: 'instance-address instance-address--empty', text: '未分配公网地址' })
+  }
+
+  let visible = false
+  const buttons = addresses.map((address) =>
+    el('button', {
+      class: 'instance-address__value',
+      type: 'button',
+      'data-cap': 'address',
+      'aria-label': `复制完整 IPv${address.label.slice(1)} 地址`,
+      on: { click: () => void copyText(address.full, '已复制公网 IP') },
+    }),
+  )
+
+  const toggle = el('button', {
+    class: 'instance-address__toggle',
+    type: 'button',
+    on: {
+      click: () => {
+        visible = !visible
+        paint()
+      },
+    },
+  })
+
+  const paint = (): void => {
+    buttons.forEach((node, index) => {
+      const address = addresses[index]!
+      node.textContent = visible ? address.full : (address.masked ?? address.full)
+    })
+    const label = visible ? '隐藏完整 IP' : '查看完整 IP'
+    toggle.setAttribute('aria-label', label)
+    toggle.replaceChildren(...[]) // 图标在下面统一插入，先清空再补
+    toggle.append(iconSvg(visible ? icons.eyeOff : icons.eye, 13))
+  }
+  paint()
+
+  return el(
+    'span',
+    { class: 'instance-address' },
+    ...buttons,
+    addresses.some((address) => address.fixed)
+      ? el('span', { class: 'instance-address__tag', text: 'v6 固定' })
+      : null,
+    toggle,
+  )
+}
+
+/** 复制文本；失败时给出可执行的提示，而不是静默什么都不发生。 */
+async function copyText(text: string, successMessage: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(successMessage, 'ok')
+    return
+  } catch {
+    // 非安全上下文（http）或权限被拒时 clipboard 不可用，退回旧接口
+  }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.opacity = '0'
+  document.body.append(area)
+  area.select()
+  const ok = document.execCommand('copy')
+  area.remove()
+  toast(ok ? successMessage : '复制失败，请手动选中', ok ? 'ok' : 'warn')
 }
 
 // ---------------------------------------------------------------------------
