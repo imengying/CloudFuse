@@ -143,22 +143,6 @@ function quotaSection(account: AccountOverview, handlers: AccountCardHandlers): 
   // 光帆按 (区域, 套餐) 聚合计费：同区域同套餐的实例共享一个额度池，
   // 池用超就产生超额费，**哪怕每台单看都没超**。
   // 这不是第二条配额 UI，只是实例条下方的一行提示。
-  const pools = account.region_pools ?? []
-  if (pools.length > 0) {
-    const notes = el('div', { class: 'pool-notes' })
-    for (const pool of pools) {
-      const level = pool.over ? 'danger' : (pool.percent ?? 0) >= 80 ? 'warn' : ''
-      notes.append(
-        el('p', {
-          class: `pool-note ${level ? `pool-note--${level}` : ''}`,
-          'data-cap': 'region_pool',
-          text: pool.over ? `⚠️ ${pool.note}` : pool.note,
-        }),
-      )
-    }
-    body.append(notes)
-  }
-
   return el(
     'section',
     { class: 'quota-section' },

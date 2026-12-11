@@ -290,19 +290,7 @@ function awsAccount(): AccountOverview {
         public_ip: '54.0.0.1',
         public_ipv6: null,
         private_ip: '172.26.0.5',
-        // 后端在 AWS 下不会下发这些字段
-      },
-    ],
-    region_pools: [
-      {
-        region: 'us-east-1',
-        bundle_id: 'nano_3_0',
-        quota_bytes: 2_000_000_000_000,
-        used_bytes: 1_700_000_000_000,
-        instance_count: 2,
-        percent: 85,
-        over: false,
-        note: 'us-east-1 同套餐 2 台共享 2.00 TB 额度，已用 1.70 TB（85%）：接近超额线',
+        // 后端在 AWS 下不会下发这些字段（stop_mode / schedule / keep_alive）
       },
     ],
     quotas: [
@@ -508,22 +496,6 @@ test('未开启 DDNS 时不渲染徽标', () => {
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
   assert.ok(!text.includes('lightssail'), '未开启时不该出现域名')
   assert.ok(!text.includes('DDNS 未选分组'), '未开启也不该出现该提示')
-})
-
-test('无池数据时不渲染旁注', () => {
-  const account = awsAccount()
-  delete account.region_pools
-  const card = accountCard(account, noopHandlers) as unknown as StubNode
-  assert.equal(card.querySelectorAll('[data-cap="region_pool"]').length, 0)
-})
-
-test('阿里云不渲染区域池（账号级配额无此概念）', () => {
-  const card = accountCard(aliyunAccount(), noopHandlers) as unknown as StubNode
-  assert.equal(
-    card.querySelectorAll('[data-cap="region_pool"]').length,
-    0,
-    '账号级配额厂商不应出现区域池旁注',
-  )
 })
 
 test('超限动作候选项由能力矩阵推导', () => {

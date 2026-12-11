@@ -115,11 +115,10 @@ CloudFuse/
 - `scope` 由 `Capabilities.quota_scope` 决定（`account` / `instance`），前端据此渲染；
 - `subject` 的具体取值由 Provider 决定（阿里云池名 `domestic|overseas`，AWS 实例名）。
 
-**AWS 的计费真相需要额外说明**：Lightsail 的月度流量额度是按「区域内所有实例套餐额度之和」
-聚合计费的（见 §4.5 的官方口径）。因此实例级是**展示粒度**，区域级是**计费粒度**。
-设计上不新增表 —— 区域池由 `quota.rs` 对 `instances.monthly_quota_bytes` 与
-`usage_current` 做聚合得出，称为「区域计费池」，与实例卡片并列展示，避免用户误以为
-单台超限就一定会被收费。
+**AWS 的计费口径**：Lightsail 的月度流量额度实际按 `(区域, 套餐)` 聚合共享，
+所以「单台都没超」并不等于「不会被收超额费」。这个事实写进文档与 README 即可 ——
+**界面只呈现每个绑定实例自己的用量**（用户明确要求的视图），不额外派生「区域池」，
+以免在实例条之外再造一条口径不同的配额 UI。
 
 ### 2.2 表清单（13 张）
 
@@ -483,13 +482,6 @@ ORDER BY recorded_at DESC LIMIT 25;
 SELECT SUM(in_bytes + out_bytes) FROM usage_ledger
 WHERE account_id = ?1 AND subject = ?2 AND day LIKE ?3 || '%';
 
--- AWS 区域计费池（实例级配额的「真相」）
-SELECT i.region,
-       SUM(i.monthly_quota_bytes) AS quota_bytes,
-       SUM(c.used_bytes)          AS used_bytes
-FROM instances i
-JOIN usage_current c
-  ON c.account_id = i.account_id AND c.scope = 'instance' AND c.subject = i.instance_key
 WHERE i.account_id = ?1
 GROUP BY i.region;
 ```
@@ -798,7 +790,6 @@ Signature=<hex>
 - **未知 bundle**：`monthly_quota_bytes = NULL`，界面显示「未识别套餐，请手动填写」，
   绝不猜测、绝不按 100% 显示。
 - **用户覆盖**：`provider_config.instance_quota_overrides` 优先于内置表。
-- **区域计费池**：`SUM(monthly_quota_bytes)` vs `SUM(used_bytes)`，只读派生，不入库。
 
 ### 4.6 Workers 子请求数评估
 

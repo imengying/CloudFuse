@@ -50,13 +50,19 @@ pub const MAX_REGIONS: usize = 8;
 /// `GetInstanceMetricData` 的桶粒度（秒）。AWS 原始发布粒度为 5 分钟，
 /// 请求 1 小时桶等价于把 5 分钟的 Sum 相加，不损失总量精度。
 const METRIC_PERIOD_SECS: i64 = 3600;
-/// 每轮回溯的天数：覆盖「UTC 昨天 + 今天」两个整日。
+/// 每轮回溯的小时数（7 个整日）。
 ///
-/// 用 48 小时而不是 24 小时是有意的：日账本按 UTC 日归集，
-/// 窗口必须从**昨天 00:00** 开始，才能保证「昨天」那一行是完整的整日。
-/// 若只回溯 24 小时，昨天只会被覆盖一部分，而它会被当作整日写进账本，
-/// 导致账期累计系统性偏低。
-const WINDOW_HOURS: i64 = 48;
+/// 为什么不是 48 小时：早期只回溯「UTC 昨天 + 今天」两个整日，一旦某天
+/// 完全没采集（Worker 停机、Cron 没跑、队列积压），那天的账本就永久缺失，
+/// 当月总量偏小 → **熔断被推迟到真正超支之后才触发**，正是这个工具要防的事。
+///
+/// 7 天是覆盖面与成本的折中：一次 `GetInstanceMetricData` 就能返回这 168 个
+/// 小时点（AWS 单次上限 1440 个点），**不多花一次子请求**；而一周足够覆盖
+/// 任何一次计划外的长时间中断。
+///
+/// 注意：窗口内所有日期都会被重算并覆盖写。`upsert_ledger_day` 只写「确实
+/// 取到了点」的日期，所以历史数据不会因为一次查询没返回而被抹成 0。
+const WINDOW_HOURS: i64 = 24 * 7;
 
 // ===========================================================================
 // 凭据与配置
@@ -826,7 +832,7 @@ impl LightsailClient {
         // 终点取「最后一个完整小时」的边界：当前这一小时可能只过了几分钟，
         // 若把它的部分桶也算进来，会得到偏小的值并被当成整日写进账本。
         let end = now_secs.div_euclid(METRIC_PERIOD_SECS) * METRIC_PERIOD_SECS;
-        // 起点对齐到「昨天 00:00Z」，保证昨天是完整整日
+        // 起点对齐到 UTC 零点，往前推 WINDOW_HOURS，保证每个整日都完整。
         let day_start = now_secs.div_euclid(86_400) * 86_400;
         let start = day_start - WINDOW_HOURS * 3600;
 
@@ -841,18 +847,30 @@ impl LightsailClient {
         let in_points = in_result?;
         let out_points = out_result?;
 
-        let today = utc_day(now);
-        let yesterday = utc_day(now - 86_400_000);
-
-        let mut ledger = Vec::with_capacity(2);
-        for day in [yesterday, today] {
-            if day.starts_with(&period.key) {
-                ledger.push(LedgerEntry {
-                    day: day.clone(),
-                    in_bytes: sum_points(&in_points, &day),
-                    out_bytes: sum_points(&out_points, &day),
-                });
+        // 窗口内每个整日都重算一遍（含补采过去几天漏掉的部分）。
+        // 跨月时属于上个月的日期会被 `starts_with` 过滤掉。
+        let mut ledger = Vec::new();
+        for offset_days in (0..=WINDOW_HOURS / 24).rev() {
+            let day = utc_day(now - offset_days * 86_400_000);
+            if !day.starts_with(&period.key) {
+                continue;
             }
+            let (in_bytes, out_bytes) = (
+                sum_points(&in_points, &day),
+                sum_points(&out_points, &day),
+            );
+            // **只写「确实取到了点」的日期**。
+            // 指标查询可能只返回部分日期（实例停机、数据尚未发布），
+            // 若把没点的日期当 0 覆盖写，会把已经记好的真实用量抹掉 ——
+            // 那比漏采更糟：账期总量突然变小，熔断就会晚触发。
+            if !has_points_on(&in_points, &out_points, &day) {
+                continue;
+            }
+            ledger.push(LedgerEntry {
+                day,
+                in_bytes,
+                out_bytes,
+            });
         }
 
         // 本账期已用量 = 账本里「本月」各行之和（含今天新算出的部分）。
@@ -903,6 +921,16 @@ pub struct MetricPoint {
     /// 数据点时间戳（Unix 秒）。
     pub timestamp: i64,
     pub sum: f64,
+}
+
+/// 这一天是否有点（哪怕值就是 0）。
+///
+/// 用来区分「这天没流量」和「这天没数据」：前者应当记 0，后者必须跳过。
+fn has_points_on(series: &[MetricPoint], other: &[MetricPoint], day: &str) -> bool {
+    series
+        .iter()
+        .chain(other.iter())
+        .any(|point| utc_day(point.timestamp * 1000) == day)
 }
 
 /// 把数据点按 UTC 日累加（只统计等于 `day` 的那些点）。
@@ -1536,6 +1564,36 @@ mod tests {
             MetricPoint { timestamp: day + 120, sum: 10.0 },
         ];
         assert_eq!(sum_points(&points, "2026-12-10"), 10);
+    }
+
+    /// 「这天没流量」与「这天没数据」必须区分开。
+    ///
+    /// 两者 `sum_points` 都返回 0，但对账本的意义完全相反：
+    /// 前者应当写 0，后者**必须跳过** —— 否则会把已记好的真实用量覆盖掉，
+    /// 账期总量突然变小，熔断就会晚于真正超支才触发。
+    #[test]
+    fn has_points_distinguishes_zero_traffic_from_missing_data() {
+        let day = 1_796_860_800i64; // 2026-12-10T00:00:00Z
+        // 有点但值确实是 0：这是「没流量」
+        let zero_traffic = vec![MetricPoint { timestamp: day + 3600, sum: 0.0 }];
+        assert!(has_points_on(&zero_traffic, &[], "2026-12-10"));
+
+        // 完全没有该日的点：这是「没数据」
+        let other_day = vec![MetricPoint { timestamp: day - 86_400, sum: 5.0 }];
+        assert!(!has_points_on(&other_day, &[], "2026-12-10"));
+
+        // 入/出任一序列有点即可
+        assert!(has_points_on(&[], &zero_traffic, "2026-12-10"));
+        assert!(!has_points_on(&[], &[], "2026-12-10"));
+    }
+
+    /// 回溯窗口必须覆盖一周，且起点对齐 UTC 零点。
+    #[test]
+    fn lookback_window_covers_a_week() {
+        assert_eq!(WINDOW_HOURS, 24 * 7, "窗口应覆盖 7 个整日以补采漏掉的日期");
+        // 7 天 = 168 个小时点，远低于 AWS 单次 1440 点的上限，
+        // 所以扩大窗口不会增加子请求次数。
+        assert!(WINDOW_HOURS <= 1440);
     }
 
     // -----------------------------------------------------------------------

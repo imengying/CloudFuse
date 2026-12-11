@@ -309,25 +309,6 @@ struct OverviewAccount {
     balance: Option<BalanceOut>,
     instances: Vec<InstanceOut>,
     quotas: Vec<QuotaOut>,
-    /// 区域套餐池（仅实例级配额厂商）。用于在实例条旁提示「计费池」风险。
-    /// 按用户要求**不引入新的一级 UI**，这里只是数据来源。
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    region_pools: Vec<RegionPoolOut>,
-}
-
-#[derive(Serialize)]
-struct RegionPoolOut {
-    region: String,
-    bundle_id: String,
-    /// 池容量 = 该区域该套餐所有实例额度之和。
-    quota_bytes: i64,
-    used_bytes: i64,
-    instance_count: usize,
-    percent: Option<f64>,
-    /// 池已超出额度 —— 此时**超额费已经产生**，与单实例是否超限无关。
-    over: bool,
-    /// 旁注文案，前端直接显示，不需要再算。
-    note: String,
 }
 
 #[derive(Serialize)]
@@ -575,53 +556,6 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
             None
         };
 
-        // 账期用于把「已用」外推成「月末预估」
-        // 区域套餐池：由「库里的实例额度」+「库里的用量」重算，
-        // 保证页面刷新时也能看到（不依赖某次采集的内存结果）。
-        let region_pools = if caps.quota_scope == QuotaScope::Instance {
-            let descriptors: Vec<provider::InstanceDescriptor> = instances
-                .iter()
-                .map(|instance| provider::InstanceDescriptor {
-                    key: instance.instance_key.clone(),
-                    name: instance.name.clone(),
-                    region: instance.region.clone(),
-                    zone: instance.zone.clone(),
-                    bundle_id: instance.bundle_id.clone(),
-                    monthly_quota_bytes: instance.monthly_quota_bytes,
-                    status: instance.status_enum(),
-                    public_ip: instance.public_ip.clone(),
-                    public_ipv6: instance.public_ipv6.clone(),
-                    private_ip: instance.private_ip.clone(),
-                    spot: instance.is_spot(),
-                })
-                .collect();
-            let used: HashMap<String, i64> = usage
-                .iter()
-                .filter(|row| row.scope == QuotaScope::Instance.as_str())
-                .map(|row| (row.subject.clone(), row.used_bytes))
-                .collect();
-            provider::region_pools(&descriptors, &used)
-                .into_iter()
-                .map(|pool| {
-                    let over = pool.is_over();
-                    let percent = pool.percent();
-                    let note = pool_note(&pool, over, percent);
-                    RegionPoolOut {
-                        region: pool.region,
-                        bundle_id: pool.bundle_id,
-                        quota_bytes: pool.quota_bytes,
-                        used_bytes: pool.used_bytes,
-                        instance_count: pool.instance_count,
-                        percent,
-                        over,
-                        note,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         out.push(OverviewAccount {
             id: account.id,
             name: account.name.clone(),
@@ -644,15 +578,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
                 .iter()
                 .map(|instance| instance_out(instance, &caps))
                 .collect(),
-            quotas: build_quotas(
-                &caps,
-                &instances,
-                &rules,
-                &usage,
-                &dns_groups,
-                &dns_records,
-            ),
-            region_pools,
+            quotas: build_quotas(&caps, &instances, &rules, &usage, &dns_groups, &dns_records),
         });
     }
 
@@ -697,26 +623,6 @@ fn instance_out(instance: &InstanceRow, caps: &Capabilities) -> InstanceOut {
             stop_cron: instance.schedule_stop_cron.clone(),
             last_run_at: instance.last_schedule_at,
         }),
-    }
-}
-
-/// 生成区域套餐池旁注。
-///
-/// 这是「单实例没超、但仍在被收超额费」这种情况唯一的提示来源，
-/// 所以措辞要能自解释：说清楚「这是计费单位」而不是「另一条配额」。
-fn pool_note(pool: &provider::RegionPool, over: bool, percent: Option<f64>) -> String {
-    let capacity = models::human_bytes(pool.quota_bytes);
-    let used = models::human_bytes(pool.used_bytes);
-    let region = &pool.region;
-    let n = pool.instance_count;
-    if over {
-        return format!("{region} 同套餐 {n} 台共享 {capacity} 额度，已用 {used}：已超额");
-    }
-    match percent {
-        Some(pct) if pct >= 80.0 => format!(
-            "{region} 同套餐 {n} 台共享 {capacity} 额度，已用 {used}（{pct:.0}%）：接近超额线"
-        ),
-        _ => format!("{region} 同套餐 {n} 台共享 {capacity} 额度，已用 {used}"),
     }
 }
 

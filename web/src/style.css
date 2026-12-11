@@ -554,34 +554,6 @@ p {
   font-size: 11px;
 }
 
-/* 区域套餐池旁注：一行提示，不是第二条配额 UI */
-.pool-notes {
-  margin-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.pool-note {
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--text-muted);
-  padding: 5px 9px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-sunken);
-}
-
-.pool-note--warn {
-  color: var(--warn);
-  background: color-mix(in srgb, var(--warn) 10%, transparent);
-}
-
-.pool-note--danger {
-  color: var(--danger);
-  background: color-mix(in srgb, var(--danger) 10%, transparent);
-  font-weight: 550;
-}
-
 /* --------------------------------------------------------------------------
    徽标 / 警告
    -------------------------------------------------------------------------- */

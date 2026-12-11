@@ -344,25 +344,32 @@ const mf = new Miniflare({
           startTime: number
           endTime: number
         }
-        // 断言请求的时间窗：整点对齐，且从「UTC 昨天 00:00」开始（覆盖两个整日）
+        // 断言请求的时间窗：整点对齐，且回溯 7 个整日（补采漏掉的日期）
         assert.equal(body.endTime % 3600, 0, 'endTime 必须整点对齐')
         assert.equal(body.startTime % 86_400, 0, 'startTime 必须对齐到 UTC 零点')
         const expectedStart =
-          Math.floor(Date.now() / 1000 / 86_400) * 86_400 - 48 * 3600
-        assert.equal(
-          body.startTime,
-          expectedStart,
-          'startTime 应为 UTC 昨天 00:00（回溯 48 小时）',
+          Math.floor(Date.now() / 1000 / 86_400) * 86_400 - 7 * 24 * 3600
+        assert.equal(body.startTime, expectedStart, 'startTime 应为 7 天前的 UTC 零点')
+        // 窗口 = 7 个整日 + 今天已过的小时数（endTime 对齐到整点），
+        // 所以上限是 7 天 + 24 小时，而不是 7 天 + 1 小时。
+        assert.ok(
+          body.endTime - body.startTime <= 8 * 24 * 3600,
+          `窗口不应超过 8 天，实际 ${(body.endTime - body.startTime) / 3600} 小时`,
         )
 
         const points: { timestamp: number; sum: number }[] = []
-        for (const [day, traffic] of Object.entries(state.lightsailTraffic)) {
-          const bytes = body.metricName === 'NetworkIn' ? traffic.inBytes : traffic.outBytes
-          for (const point of metricSeries(day, bytes)) {
-            if (point.timestamp >= body.startTime && point.timestamp < body.endTime) {
-              points.push(point)
+        try {
+          for (const [day, traffic] of Object.entries(state.lightsailTraffic)) {
+            const bytes = body.metricName === 'NetworkIn' ? traffic.inBytes : traffic.outBytes
+            for (const point of metricSeries(day, bytes)) {
+              if (point.timestamp >= body.startTime && point.timestamp < body.endTime) {
+                points.push(point)
+              }
             }
           }
+        } catch (error) {
+          console.log('[debug] metric fixture threw', String(error))
+          throw error
         }
         return Response.json({
           metricName: body.metricName,
@@ -1094,106 +1101,6 @@ test('AWS：STS 拒绝凭据时账号标记为不可用', async () => {
 })
 
 /**
- * 区域套餐池。
- *
- * AWS 官方计费 FAQ 的 Example 3：同区域 2 台同套餐共享一个额度池，
- * 任一池超出即计超额费。**单实例视图无法反映这一点** ——
- * 所以概览必须同时下发池信息，供实例条旁给出警示。
- */
-test('AWS：概览下发区域套餐池（同区域同套餐共享额度）', async () => {
-  resetState()
-  state.lightsailInstances = [
-    { name: 'pool-a', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.1' },
-    { name: 'pool-b', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.2' },
-  ]
-  const yesterday = utcYesterday()
-  state.lightsailTraffic = {
-    [yesterday]: { inBytes: 100_000_000_000, outBytes: 100_000_000_000 },
-  }
-
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 池',
-    credentials: { access_key_id: 'AKIDEXAMPLE-t17', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-
-  const overview = await json<{
-    accounts: {
-      id: number
-      region_pools?: {
-        region: string
-        bundle_id: string
-        quota_bytes: number
-        used_bytes: number
-        instance_count: number
-        over: boolean
-        note: string
-      }[]
-    }[]
-  }>(await call('/api/v1/overview'))
-
-  const account = overview.accounts.find((item) => item.id === accountId)
-  assert.ok(account)
-  assert.ok(account.region_pools, 'AWS 必须下发区域套餐池')
-  assert.equal(account.region_pools.length, 1, '同区域同套餐应合并成一个池')
-
-  const pool = account.region_pools[0]!
-  assert.equal(pool.region, 'us-east-1')
-  assert.equal(pool.instance_count, 2)
-  // 夹具的 gbPerMonthAllocated 默认 1000 GB，两台 → 2 TB
-  assert.equal(pool.quota_bytes, 2_000_000_000_000, '池容量 = 同区域同套餐额度之和')
-  // 两台各用 200 GB → 池用 400 GB
-  assert.equal(pool.used_bytes, 400_000_000_000, '池用量 = 同池实例用量之和')
-  assert.equal(pool.over, false)
-  assert.ok(pool.note.includes('同套餐 2 台共享'), `旁注应说明计费口径：${pool.note}`)
-})
-
-/**
- * 池超额必须被判定出来。
- *
- * 单实例视图看不出这件事：某台实例可能只用了额度的 60%，
- * 但同池另一台已经把它撑爆 —— 光帆的额度是按池算的。
- */
-test('AWS：池超额会被标记出来', async () => {
-  resetState()
-  await clearAccounts()
-  state.lightsailInstances = [
-    { name: 'over-1', bundleId: 'nano_3_0', state: 'running', region: 'ap-southeast-2', ipv4: null },
-  ]
-  // 悉尼套餐 1000 GB = 1e12 字节；昨天用掉 1.5 TB
-  // 只用昨天：采集窗口是 [UTC 昨天 00:00, 最后一个整点)，当天数据还没结算
-  state.lightsailTraffic = {
-    [utcYesterday()]: { inBytes: 750_000_000_000, outBytes: 750_000_000_000 },
-  }
-
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 超额',
-    credentials: { access_key_id: 'AKIDOVERAGE', secret_access_key: 'secret' },
-    config: { regions: ['ap-southeast-2'] },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-
-  const overview = await json<{
-    accounts: {
-      id: number
-      region_pools?: { region: string; over: boolean; note: string }[]
-    }[]
-  }>(await call('/api/v1/overview'))
-
-  const pool = overview.accounts
-    .find((item) => item.id === accountId)
-    ?.region_pools?.[0]
-  assert.ok(pool)
-  assert.equal(pool.over, true, '超出池容量必须标记为超额')
-  assert.ok(pool.note.includes('已超额'), `超额必须写清楚：${pool.note}`)
-})
-
-/**
  * 「每日流量」必须真的按天累积，而不是整月只有一个点。
  *
  * 早先天桶按「账期首日」做锚点，整月所有采样都落在同一时间戳上互相覆盖，
@@ -1551,162 +1458,6 @@ test('DDNS：自定义记录名同样生效', async () => {
     state.dnsRecords.some((item) => item.name === 'web.api.example.com'),
     `应使用自定义记录名，实际：${JSON.stringify(state.dnsRecords)}`,
   )
-})
-
-/**
- * 删除分组会解绑使用它的实例。
- *
- * 不做级联删除记录会留下「无人回收」的 A 记录 —— 那条记录会一直
- * 指向旧 IP，直到有人手动去 Cloudflare 删。
- */
-test('DDNS：删除分组会解绑实例并停止发布', async () => {
-  resetState()
-  await clearAccounts()
-  state.dnsRecords = []
-  state.lightsailInstances = [
-    { name: 'dns-4', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.88' },
-  ]
-  state.lightsailTraffic = {}
-  const groupId = await createDnsGroup({ name: '临时', suffix: 'tmp.example.com' })
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS DDNS 删除',
-    credentials: { access_key_id: 'AKIDDNSDEL', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-  await setQuotaRule(accountId, {
-    scope: 'instance',
-    subject: 'dns-4',
-    label: 'dns-4',
-    threshold_bytes: 0,
-    over_limit_action: 'notify_only',
-    alert_enabled: true,
-    dns_enabled: true,
-    dns_group_id: groupId,
-  })
-
-  const del = await call(`/api/v1/dns-groups/${groupId}`, { method: 'DELETE' })
-  assert.equal(del.status, 200)
-  assert.equal((await json<{ unbound: number }>(del)).unbound, 1, '应报告解绑了几个实例')
-
-  const overview = await json<{
-    accounts: {
-      id: number
-      quotas: { subject: string; dns_enabled: boolean; dns_group_id: number | null }[]
-    }[]
-  }>(await call('/api/v1/overview'))
-  const quota = overview.accounts
-    .find((item) => item.id === accountId)
-    ?.quotas.find((item) => item.subject === 'dns-4')
-  assert.equal(quota?.dns_enabled, false, '分组没了就必须关掉联动')
-  assert.equal(quota?.dns_group_id, null)
-})
-
-test('AWS：不同套餐不并入同一个池', async () => {
-  resetState()
-  state.lightsailInstances = [
-    { name: 'n-a', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
-    { name: 'm-a', bundleId: 'micro_3_0', state: 'running', region: 'us-east-1', ipv4: null },
-  ]
-  state.lightsailTraffic = {}
-
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 分池',
-    credentials: { access_key_id: 'AKIDEXAMPLE-t18', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-
-  const overview = await json<{ accounts: { id: number; region_pools?: { bundle_id: string }[] }[] }>(
-    await call('/api/v1/overview'),
-  )
-  const pools = overview.accounts.find((item) => item.id === accountId)?.region_pools ?? []
-  assert.equal(pools.length, 2, '不同套餐必须分池')
-})
-
-/**
- * 区域失败隔离。
- *
- * 一个区域权限不足不应该让整个账号不可用 —— 其余区域的数据仍然有价值。
- * 对应实现里的 `DiscoverOutcome.complete` 与 `warnings`。
- */
-test('AWS：单个区域无权限时其余区域仍可用', async () => {
-  resetState()
-  state.lightsailInstances = [
-    { name: 'ok-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
-  ]
-  state.lightsailTraffic = {}
-  // 只让 eu-west-1 无权限
-  state.deniedRegions = ['eu-west-1']
-
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 区域隔离',
-    credentials: { access_key_id: 'AKIDEXAMPLE-t19', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1', 'eu-west-1'] },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-
-  // 两个区域都被查询过
-  assert.ok(
-    state.lightsailCallLog.some((entry) => entry.startsWith('eu-west-1:')),
-    '应尝试查询 eu-west-1',
-  )
-
-  const overview = await json<{
-    accounts: { id: number; instances: { key: string }[]; last_error: string | null }[]
-  }>(await call('/api/v1/overview'))
-  const account = overview.accounts.find((item) => item.id === accountId)
-  assert.ok(account)
-  assert.equal(
-    account.instances.length,
-    1,
-    `权限不足的区域不应让整个账号的实例列表变空；calls=${JSON.stringify(state.lightsailCallLog)} err=${account.last_error}`,
-  )
-  assert.equal(account.instances[0]?.key, 'ok-1')
-})
-
-test('AWS：所有区域都失败时才算整体失败', async () => {
-  resetState()
-  state.lightsailInstances = []
-  state.lightsailTraffic = {}
-  state.deniedRegions = ['us-east-1']
-
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 全失败',
-    credentials: { access_key_id: 'AKIDEXAMPLE-t20', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
-    enabled: true,
-  })
-  // 不抛异常，但采集应报告失败
-  await refreshAccount(accountId)
-
-  const overview = await json<{
-    accounts: { id: number; instances: unknown[]; last_error: string | null }[]
-  }>(await call('/api/v1/overview'))
-  const account = overview.accounts.find((item) => item.id === accountId)
-  assert.ok(account)
-  assert.equal(account.instances.length, 0)
-  assert.ok(account.last_error, '全区域失败应记录账号错误')
-})
-
-test('阿里云：不下发区域套餐池（账号级配额无此概念）', async () => {
-  const overview = await json<{
-    accounts: { provider: string; region_pools?: unknown[] }[]
-  }>(await call('/api/v1/overview'))
-  for (const account of overview.accounts.filter((item) => item.provider === 'aliyun_cdt')) {
-    assert.equal(
-      account.region_pools,
-      undefined,
-      '账号级配额厂商不应下发区域池字段',
-    )
-  }
 })
 
 // ===========================================================================

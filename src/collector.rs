@@ -12,13 +12,12 @@
 //! 3. **能力驱动**。余额只在 `balance_query` 为真时查询；电源策略只写
 //!    `scheduled_power` 为真的 Provider。整个文件不出现 provider 字符串比较。
 
-use std::collections::HashMap;
 
 use crate::db::Db;
 use crate::models::{UsageUpdate, now_ms};
 use crate::provider::{
     AccountContext, Balance, BillingPeriod, Capabilities, InstanceDescriptor, ProviderClient,
-    ProviderError, ProviderId, QuotaScope, RegionPool, Subject, UsageReading,
+    ProviderError, ProviderId, QuotaScope, Subject, UsageReading,
 };
 
 /// 余额刷新间隔：30 分钟。
@@ -38,12 +37,6 @@ pub struct CollectOutcome {
     /// 每个配额主体的采样结果。
     pub readings: Vec<SubjectUsage>,
     pub balance: Option<Balance>,
-    /// 区域套餐池（仅实例级配额厂商）。
-    ///
-    /// 光帆的额度按 `(区域, 套餐)` 聚合计费：同区域同套餐的实例共享一个池，
-    /// 池用超即产生超额费，哪怕单台都没「用满自己的份额」。
-    /// 实例条仍是主视图，这里只用于在旁边给出风险警示。
-    pub region_pools: Vec<RegionPool>,
     /// 局部失败信息（不影响其它来源）。
     pub warnings: Vec<String>,
 }
@@ -237,18 +230,6 @@ pub async fn collect_account(
     }
 
     // -------------------------------------------------------------------
-    // 3. 区域套餐池（仅实例级配额厂商，且要求额度已知）
-    // -------------------------------------------------------------------
-    if caps.quota_scope == QuotaScope::Instance {
-        let used: HashMap<String, i64> = outcome
-            .readings
-            .iter()
-            .filter(|reading| reading.scope == QuotaScope::Instance)
-            .map(|reading| (reading.subject.clone(), reading.used_bytes))
-            .collect();
-        outcome.region_pools = crate::provider::region_pools(&instances, &used);
-    }
-
     // -------------------------------------------------------------------
     // 4. 余额（仅支持余额查询的厂商）
     // -------------------------------------------------------------------
