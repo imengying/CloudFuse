@@ -86,7 +86,32 @@ pub async fn dispatch_cron(env: &Env, scheduled_at: i64) -> Result<()> {
     Ok(())
 }
 
+/// 消费失败的错误文本是否值得让队列重试。
+///
+/// 确定性失败重试多少次都一样，还会白烧免费版的队列操作额度：
+/// MASTER_KEY 未配置、凭据校验失败、云厂商不支持、参数非法。
+pub fn is_retryable(error: &str) -> bool {
+    const DETERMINISTIC: &[&str] = &[
+        "MASTER_KEY",
+        "未绑定",
+        "凭据校验失败",
+        "不支持",
+        "参数无效",
+        "账号不存在",
+        "实例不存在",
+        "已中止",
+    ];
+    !DETERMINISTIC.iter().any(|marker| error.contains(marker))
+}
+
 /// 消费一条消息。
+///
+/// 返回 `Err` 会让队列**重试**（`max_retries` 次后进死信队列），因此这里只应
+/// 对「重试可能成功」的错误返回 `Err`：网络抖动、D1 暂时不可用。
+///
+/// 确定性失败（配置缺失、凭据无效、参数非法）重试多少次都一样，只会白烧
+/// 免费版每天 10,000 次的队列操作额度，并额外写一条死信。调用方应在
+/// `consume` 外层用 [`is_retryable`] 区分。
 pub async fn consume(env: &Env, message: &TaskMessage) -> Result<()> {
     let gate = NotifyGate::new(channels_from_env(env).await?);
     let tz = timezone(env).await?;
@@ -186,4 +211,37 @@ async fn timezone(env: &Env) -> Result<String> {
         .get_setting(crate::models::setting_key::TIMEZONE)
         .await?
         .unwrap_or_else(|| crate::models::DEFAULT_TIMEZONE.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_retryable;
+
+    #[test]
+    fn deterministic_failures_are_not_retried() {
+        // 重试多少次都一样，只会白烧免费版队列额度
+        for error in [
+            "MASTER_KEY 配置错误：环境变量 MASTER_KEY 为空",
+            "未绑定 MASTER_KEY；请执行 `wrangler secret put MASTER_KEY`",
+            "凭据校验失败：InvalidClientTokenId",
+            "阿里云 CDT不支持删除实例",
+            "任务参数无效，请重新提交",
+            "账号不存在",
+            "实例不存在",
+        ] {
+            assert!(!is_retryable(error), "确定性失败不应重试：{error}");
+        }
+    }
+
+    #[test]
+    fn transient_failures_are_retried() {
+        // 网络抖动、D1 暂时不可用：重试可能成功
+        for error in [
+            "网络错误：连接超时",
+            "D1_ERROR: database is locked",
+            "云接口错误 [ServiceUnavailable] 服务繁忙（HTTP 503）",
+        ] {
+            assert!(is_retryable(error), "瞬时错误应重试：{error}");
+        }
+    }
 }

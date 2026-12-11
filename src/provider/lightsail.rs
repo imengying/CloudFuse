@@ -368,6 +368,20 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
 }
 
 /// Unix 毫秒 → UTC 日字符串 `YYYY-MM-DD`。
+/// 账本要回溯多少天。
+///
+/// 整月拉取时必须覆盖「账期首日 → 今天」，否则拉回来的月初数据会被
+/// 循环上限直接丢弃 —— 拉了却不用，账期累计照样缺月初那段。
+/// 日常巡检保持 7 天窗口。
+pub fn backfill_days(full_month: bool, now_ms: i64, period: &BillingPeriod) -> i64 {
+    if full_month {
+        // 账期首日到今天的天数（含今天）；单月最多 31 天
+        ((now_ms - period.start_ms) / 86_400_000).clamp(0, 31)
+    } else {
+        WINDOW_HOURS / 24
+    }
+}
+
 pub fn utc_day(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000);
     let (year, month, day) = civil_from_days(days);
@@ -1140,8 +1154,13 @@ impl LightsailClient {
 
         // 窗口内每个整日都重算一遍（含补采过去几天漏掉的部分）。
         // 跨月时属于上个月的日期会被 `starts_with` 过滤掉。
+        //
+        // 回溯天数必须跟着拉取起点走：整月拉取时起点是账期首日，
+        // 若这里仍按 WINDOW_HOURS（7 天）循环，月初的数据会被**直接丢弃**——
+        // 拉了却不用，白费一次子请求，而账期累计照样缺月初那段。
+        let backfill_days = backfill_days(full_month, now, period);
         let mut ledger = Vec::new();
-        for offset_days in (0..=WINDOW_HOURS / 24).rev() {
+        for offset_days in (0..=backfill_days).rev() {
             let day = utc_day(now - offset_days * 86_400_000);
             if !day.starts_with(&period.key) {
                 continue;
@@ -1994,6 +2013,41 @@ mod tests {
 
     /// 回溯窗口必须覆盖一周，且起点对齐 UTC 零点。
     #[test]
+    /// 账本回溯天数必须跟着拉取起点走。
+    ///
+    /// 回归：整月拉取时若仍按 7 天循环，月初数据会被直接丢弃 ——
+    /// 拉了却不用，账期累计照样缺月初那段。
+    fn backfill_days_follows_the_fetch_window() {
+        // 2026-12-20（账期第 20 天）整月拉取 → 应回溯 19 天到 12-01
+        let now = 1_797_724_800_000; // 2026-12-20T00:00:00Z
+        let period = billing_period(now);
+        let days = backfill_days(true, now, &period);
+        assert_eq!(days, 19, "整月拉取应覆盖账期首日至今");
+        assert_eq!(
+            utc_day(now - days * 86_400_000),
+            "2026-12-01",
+            "回溯终点必须落在账期首日"
+        );
+
+        // 日常巡检仍是 7 天 —— 整月拉取不能影响常规窗口
+        assert_eq!(backfill_days(false, now, &period), 7);
+        assert_eq!(WINDOW_HOURS / 24, 7);
+    }
+
+    /// 整月回溯不得越过账期首日（更早的数据不属于本月）。
+    #[test]
+    fn backfill_days_never_exceeds_period() {
+        let now = 1_797_724_800_000;
+        let period = billing_period(now);
+        let days = backfill_days(true, now, &period);
+        assert!(days <= 31, "单月最多 31 天");
+        let earliest = now - days * 86_400_000;
+        assert!(earliest >= period.start_ms, "不得早于账期起点");
+
+        // 账期首日当天：回溯 0 天就够，不能因为 clamp 下界算出负数
+        assert_eq!(backfill_days(true, period.start_ms, &period), 0);
+    }
+
     fn lookback_window_covers_a_week() {
         assert_eq!(WINDOW_HOURS, 24 * 7, "窗口应覆盖 7 个整日以补采漏掉的日期");
         // 7 天 = 168 个小时点，远低于 AWS 单次 1440 点的上限，

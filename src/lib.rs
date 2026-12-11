@@ -1519,6 +1519,42 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
         dns_enabled = false;
     }
 
+    // 派生名冲突校验：同一分组下两台不同区域的同名实例会派生出同一条记录，
+    // 巡检时互相覆盖（A 刚发布，B 下一轮把它改成自己的 IP）。
+    // 自定义记录名由用户负责，派生名必须由我们兜住。
+    if dns_enabled
+        && let Some(group_id) = input.dns_group_id
+        && dns_label.is_empty()
+    {
+        let my_label = dns::instance_label_to_record(provider::lightsail::split_key(subject).1);
+        let existing = app.db.list_quota_rules(account_id).await.unwrap_or_default();
+        for other in existing {
+            // 同主体是「改自己的配置」，不算冲突
+            if other.scope == scope.as_str() && other.subject == subject {
+                continue;
+            }
+            if !other.dns_on() || other.dns_group_id != Some(group_id) {
+                continue;
+            }
+            let other_label = if other.dns_label.trim().is_empty() {
+                dns::instance_label_to_record(provider::lightsail::split_key(&other.subject).1)
+            } else {
+                other.dns_label.trim().to_ascii_lowercase()
+            };
+            if other_label == my_label {
+                return error_with_code(
+                    400,
+                    format!(
+                        "该分组下已有主体使用记录名「{my_label}」（{}）。\
+                         请为本主体填写一个自定义记录名，或换一个分组。",
+                        other.subject
+                    ),
+                    "dns_label_conflict",
+                );
+            }
+        }
+    }
+
     app.db
         .save_quota_rule(
             account_id,
@@ -2483,14 +2519,24 @@ pub async fn queue(
         match tasks::consume(&env, message.body()).await {
             Ok(()) => message.ack(),
             Err(err) => {
+                let text = err.to_string();
+                // 确定性失败（配置缺失、凭据无效、参数非法）重试多少次都一样：
+                // 白烧免费版每天 10,000 次的队列操作额度，还多写一条死信。
+                // 只有瞬时错误（网络抖动、D1 暂时不可用）才值得重试。
+                let retryable = tasks::is_retryable(&text);
                 log_error!(
                     "{}",
                     serde_json::json!({
                         "event": "queue_task_failed",
-                        "error": err.to_string(),
+                        "error": text,
+                        "retry": retryable,
                     })
                 );
-                message.retry();
+                if retryable {
+                    message.retry();
+                } else {
+                    message.ack();
+                }
             }
         }
     }

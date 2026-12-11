@@ -1021,6 +1021,11 @@ impl Db {
     /// 用来判断「账本是否已经覆盖月初」：月中新加的实例、或长时间断采之后，
     /// 账本最早一行会晚于账期首日 —— 这时 7 天回溯窗口够不到月初，
     /// 必须整月拉取，否则本账期累计会漏掉月初那段。
+    ///
+    /// **注意**：判断「是否需要整月拉取」不能只看这个值。月中新建的实例
+    /// 永远不会有月初的记录，若据此每轮都拉整月，就是每 5 分钟解析
+    /// 744×2 个小时点 —— 免费版的 CPU 与 D1 写入配额都会被白白烧掉。
+    /// 调用方还要结合「最近一次同步时间」一起判断，见 `collector.rs`。
     pub async fn ledger_earliest_day(
         &self,
         account_id: i64,
@@ -1046,6 +1051,34 @@ impl Db {
             )
             .await?;
         Ok(row.and_then(|row| row.day))
+    }
+
+    /// 某主体账本最近一次同步的时间（毫秒），无记录时为 `None`。
+    ///
+    /// 与 `ledger_earliest_day` 配合判断「是否需要整月回扫」：
+    /// 账本有记录但断档超过 7 天时，7 天回溯窗口盖不住缺口。
+    pub async fn ledger_last_synced_at(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+    ) -> worker::Result<Option<i64>> {
+        #[derive(serde::Deserialize)]
+        struct SyncRow {
+            synced_at: Option<i64>,
+        }
+        let row = self
+            .query_first::<SyncRow>(
+                "SELECT MAX(synced_at) AS synced_at FROM usage_ledger
+                 WHERE account_id = ? AND scope = ? AND subject = ?",
+                &[
+                    j_i64(account_id),
+                    j_text(scope.as_str()),
+                    j_text(subject),
+                ],
+            )
+            .await?;
+        Ok(row.and_then(|row| row.synced_at))
     }
 
     // =======================================================================

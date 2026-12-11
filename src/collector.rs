@@ -128,21 +128,40 @@ pub async fn collect_account(
     // -------------------------------------------------------------------
     // 2. 用量
     // -------------------------------------------------------------------
-    // 哪些实例需要整月拉取：账本尚未覆盖月初（月中新加 / 长时间断采）。
-    // 7 天回溯窗口够不到月初时，本账期累计会漏掉月初那段流量。
+    // 哪些实例需要整月拉取。
+    //
+    // 只看「账本最早一行是否晚于账期首日」是不够的：月中新建的实例**永远**
+    // 不会有月初记录，若据此判断，每轮 5 分钟巡检都会拉整月并解析 744×2
+    // 个小时点 —— 免费版的 CPU 与 D1 写入配额会被白白烧掉。
+    //
+    // 因此只在两种真正需要补齐的情况下拉整月：
+    //   1. 本账期账本**完全没有**记录（首次同步）；
+    //   2. 断档超过 7 天（7 天回溯窗口已盖不住缺口）。
+    // 月中新建的实例属于第 1 种：拉一次整月把已有数据补齐，之后走 7 天窗口。
     let mut needs_full_month = std::collections::HashSet::new();
-    for instance in &instances {
-        if ctx.provider.capabilities().quota_scope != QuotaScope::Instance {
-            break;
-        }
-        let earliest = db
-            .ledger_earliest_day(ctx.id, QuotaScope::Instance, &instance.key, &period.key)
-            .await
-            .unwrap_or(None);
-        let period_first_day = crate::models::local_date(period.start_ms, "UTC");
-        // 无账本记录，或最早一行晚于账期首日 → 需要补齐月初
-        if earliest.as_deref().is_none_or(|day| day > period_first_day.as_str()) {
-            needs_full_month.insert(instance.key.clone());
+    if ctx.provider.capabilities().quota_scope == QuotaScope::Instance {
+        const GAP_THRESHOLD_MS: i64 = 7 * 86_400_000;
+        for instance in &instances {
+            let earliest = db
+                .ledger_earliest_day(ctx.id, QuotaScope::Instance, &instance.key, &period.key)
+                .await
+                .unwrap_or(None);
+            let needs = match earliest {
+                // 完全没有本账期记录：首次同步，拉整月补齐
+                None => true,
+                Some(_) => {
+                    // 账本有记录时看最近一次同步：断档超过 7 天才需要整月回扫。
+                    // 这样月中新建的实例只在首轮拉整月，之后回到 7 天窗口。
+                    let last = db
+                        .ledger_last_synced_at(ctx.id, QuotaScope::Instance, &instance.key)
+                        .await
+                        .unwrap_or(None);
+                    last.is_none_or(|at| started.saturating_sub(at) > GAP_THRESHOLD_MS)
+                }
+            };
+            if needs {
+                needs_full_month.insert(instance.key.clone());
+            }
         }
     }
 
