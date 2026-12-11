@@ -320,6 +320,20 @@ struct OverviewAccount {
     balance: Option<BalanceOut>,
     instances: Vec<InstanceOut>,
     quotas: Vec<QuotaOut>,
+    /// 策略标签：把这台账号「开了哪些自动化」汇总成一行。
+    ///
+    /// 分散在配额行里的徽标看不出全局（「这台机器到底有没有开保活？」），
+    /// 所以在卡片顶部集中展示。文案与色阶都由后端给出。
+    tags: Vec<TagOut>,
+}
+
+#[derive(Serialize)]
+struct TagOut {
+    text: String,
+    /// `danger` / `warn` / `info` / `neutral`，前端直接拼成 class。
+    tone: &'static str,
+    /// 悬浮说明；空串表示不需要提示。
+    tip: String,
 }
 
 #[derive(Serialize)]
@@ -398,6 +412,8 @@ struct QuotaOut {
     threshold_human: Option<String>,
     /// 进度条填充宽度（0..=100），前端直接用作 CSS 宽度。
     bar_width: f64,
+    /// 阈值在进度条上的刻度位置（%）；`None` = 不画刻度。
+    threshold_tick: Option<f64>,
     /// 语义色阶（ok / warn / danger / unknown），前端映射成 CSS 类名。
     tone: &'static str,
     /// 百分比展示文本（一位小数）；额度未知时为 `None`。
@@ -443,6 +459,127 @@ struct OverviewOut {
     timezone: String,
     /// DDNS 分组列表（不含 Token）。实例侧的「开启 DDNS」下拉框直接用它。
     dns_groups: Vec<dns::DnsGroupDto>,
+}
+
+/// 生成策略标签。
+///
+/// 目标是把「这台账号开了哪些自动化」压缩成一眼能扫完的一行。
+/// 只展示**实际生效**的项：能力不支持的不显示，光开了开关但没配完整
+/// 的也说明清楚（例如 DDNS 未选分组），避免「看起来开了其实没跑」。
+fn build_tags(
+    caps: &Capabilities,
+    instances: &[InstanceRow],
+    quotas: &[QuotaOut],
+    enabled: bool,
+) -> Vec<TagOut> {
+    let mut tags = Vec::new();
+
+    if !enabled {
+        tags.push(TagOut {
+            text: "已停用".into(),
+            tone: "neutral",
+            tip: "停用的账号不参与定时巡检".into(),
+        });
+    }
+
+    // 阈值告警：有任意主体设了阈值就算开了
+    let with_threshold = quotas.iter().filter(|quota| quota.threshold_bytes > 0).count();
+    if with_threshold > 0 {
+        tags.push(TagOut {
+            text: format!("告警 {with_threshold} 项"),
+            tone: "info",
+            tip: "达到阈值时发送通知".into(),
+        });
+    } else {
+        tags.push(TagOut {
+            text: "未设阈值".into(),
+            tone: "warn",
+            tip: "没有任何主体设置告警阈值，超量不会提醒".into(),
+        });
+    }
+
+    // 超限自动动作：按实际配置的动作统计
+    let mut stopping = 0usize;
+    let mut withdrawing = 0usize;
+    for quota in quotas {
+        if quota.threshold_bytes == 0 {
+            continue;
+        }
+        match quota.over_limit_action {
+            "stop_and_notify" => stopping += 1,
+            "withdraw_dns" => withdrawing += 1,
+            _ => {}
+        }
+    }
+    if caps.threshold_stop && stopping > 0 {
+        tags.push(TagOut {
+            text: format!("超限停机 {stopping} 项"),
+            tone: "danger",
+            tip: "达到阈值时自动停止实例".into(),
+        });
+    }
+    if withdrawing > 0 {
+        tags.push(TagOut {
+            text: format!("超限摘 DNS {withdrawing} 项"),
+            tone: "warn",
+            tip: "达到阈值时从 Cloudflare 摘除记录".into(),
+        });
+    }
+
+    // DDNS：区分「真的在发布」与「开了但没选分组」
+    let dns_on = quotas.iter().filter(|quota| quota.dns_enabled).count();
+    if dns_on > 0 {
+        let missing_group = quotas
+            .iter()
+            .filter(|quota| quota.dns_enabled && quota.dns_group_id.is_none())
+            .count();
+        if missing_group > 0 {
+            tags.push(TagOut {
+                text: format!("DDNS 未完成 {missing_group} 项"),
+                tone: "warn",
+                tip: "已开启 DDNS 但未选择分组，这些主体不会发布记录".into(),
+            });
+        } else {
+            tags.push(TagOut {
+                text: format!("DDNS {dns_on} 项"),
+                tone: "info",
+                tip: "运行中自动同步到 Cloudflare A 记录".into(),
+            });
+        }
+    }
+
+    // 手工重置密码等一次性动作之外的自动化状态
+    if caps.spot_keep_alive {
+        let keep_alive = instances.iter().filter(|instance| instance.keep_alive_enabled()).count();
+        if keep_alive > 0 {
+            tags.push(TagOut {
+                text: format!("保活 {keep_alive} 台"),
+                tone: "info",
+                tip: "抢占式实例被回收后自动拉起".into(),
+            });
+        }
+    }
+
+    if caps.scheduled_power {
+        let scheduled = instances
+            .iter()
+            .filter(|instance| {
+                instance.schedule_start_cron.is_some()
+                    || instance.schedule_stop_cron.is_some()
+                    || instance.schedule_start_time.is_some()
+                    || instance.schedule_stop_time.is_some()
+            })
+            .count();
+        if scheduled > 0 {
+            tags.push(TagOut {
+                text: format!("定时 {scheduled} 台"),
+                tone: "neutral",
+                tip: "按计划自动开关机".into(),
+            });
+        }
+    }
+
+    tags
 }
 
 /// 控制台顶部的四格汇总。
@@ -665,6 +802,8 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
             None
         };
 
+        let quotas_out =
+            build_quotas(&caps, &instances, &rules, &usage, &dns_groups, &dns_records);
         out.push(OverviewAccount {
             id: account.id,
             name: account.name.clone(),
@@ -693,7 +832,8 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
                 .iter()
                 .map(|instance| instance_out(instance, &caps))
                 .collect(),
-            quotas: build_quotas(&caps, &instances, &rules, &usage, &dns_groups, &dns_records),
+            tags: build_tags(&caps, &instances, &quotas_out, account.is_enabled()),
+            quotas: quotas_out,
         });
     }
 
@@ -852,6 +992,10 @@ fn build_quotas(
                 .filter(|bytes| *bytes > 0)
                 .map(models::human_bytes),
             bar_width: view::bar_width(percent),
+            threshold_tick: view::threshold_tick(
+                rule.map(|rule| rule.threshold_bytes).unwrap_or(0),
+                row.quota_bytes,
+            ),
             tone: view::tone_for_percent(percent).as_str(),
             percent_text: view::percent_text(percent),
             quota_gb: row.quota_bytes.map(view::bytes_to_gb),

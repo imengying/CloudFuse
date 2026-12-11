@@ -245,6 +245,12 @@ function aliyunAccount(): AccountOverview {
         },
       },
     ],
+    tags: [
+      { text: '告警 1 项', tone: 'info', tip: '达到阈值时发送通知' },
+      { text: '超限停机 1 项', tone: 'danger', tip: '达到阈值时自动停止实例' },
+      { text: '保活 1 台', tone: 'info', tip: '抢占式实例被回收后自动拉起' },
+      { text: '定时 1 台', tone: 'neutral', tip: '按计划自动开关机' },
+    ],
     quotas: [
       {
         scope: 'account',
@@ -262,6 +268,7 @@ function aliyunAccount(): AccountOverview {
         out_human: '0 B',
         threshold_human: '150.00 GB',
         bar_width: 6,
+        threshold_tick: 75,
         tone: 'ok',
         percent_text: '6.0%',
         quota_gb: 200,
@@ -314,6 +321,11 @@ function awsAccount(): AccountOverview {
         // 后端在 AWS 下不会下发这些字段（stop_mode / schedule / keep_alive）
       },
     ],
+    tags: [
+      { text: '告警 1 项', tone: 'info', tip: '达到阈值时发送通知' },
+      { text: '超限摘 DNS 1 项', tone: 'warn', tip: '达到阈值时从 Cloudflare 摘除记录' },
+      { text: 'DDNS 1 项', tone: 'info', tip: '运行中自动同步到 Cloudflare A 记录' },
+    ],
     quotas: [
       {
         scope: 'instance',
@@ -331,6 +343,7 @@ function awsAccount(): AccountOverview {
         out_human: '70.00 GB',
         threshold_human: '800.00 GB',
         bar_width: 10,
+        threshold_tick: 80,
         tone: 'ok',
         percent_text: '10.0%',
         quota_gb: 1000,
@@ -553,6 +566,26 @@ test('未分配公网地址时明确说明', () => {
   account.instances[0]!.public_ip_masked = null
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
   assert.ok(text.includes('未分配公网地址'))
+})
+
+/**
+ * 策略标签行：把「开了哪些自动化」集中展示。
+ *
+ * 文案与色阶都来自后端，前端只负责拼 class —— 这里断言两类内容
+ * 都能渲染出来，且危险状态用的是 danger 胶囊。
+ */
+test('策略标签按后端的色阶渲染', () => {
+  const account = awsAccount()
+  const card = accountCard(account, noopHandlers) as unknown as StubNode
+  const text = card.deepText
+  assert.ok(text.includes('告警 1 项'))
+  assert.ok(text.includes('超限摘 DNS 1 项'))
+  assert.ok(text.includes('DDNS 1 项'))
+  assert.equal(
+    card.querySelectorAll('[data-cap="tags"]').length,
+    1,
+    '标签行应只有一个容器',
+  )
 })
 
 test('未开启 DDNS 时不渲染徽标', () => {

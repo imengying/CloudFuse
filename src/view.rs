@@ -60,6 +60,21 @@ pub fn bar_width(percent: Option<f64>) -> f64 {
     percent.map(|p| p.clamp(0.0, 100.0)).unwrap_or(0.0)
 }
 
+/// 阈值在进度条上的刻度位置（百分比，1..=99）。
+///
+/// 只有在「阈值存在且小于额度」时才有意义 —— 阈值 ≥ 额度时那条线会贴到
+/// 右边缘，看起来像第二个进度条，反而误导。所以这种情况返回 `None`，
+/// 由调用方改成文字说明。
+pub fn threshold_tick(threshold_bytes: i64, quota_bytes: Option<i64>) -> Option<f64> {
+    let quota = quota_bytes.filter(|quota| *quota > 0)?;
+    if threshold_bytes <= 0 || threshold_bytes >= quota {
+        return None;
+    }
+    let percent = threshold_bytes as f64 / quota as f64 * 100.0;
+    // 贴边会让刻度看不见，钳到 1..=99
+    Some((percent.clamp(1.0, 99.0) * 100.0).round() / 100.0)
+}
+
 /// 百分比展示文本（一位小数）。额度未知时返回 `None`。
 pub fn percent_text(percent: Option<f64>) -> Option<String> {
     percent.map(|p| format!("{p:.1}%"))
@@ -148,6 +163,26 @@ mod tests {
 
     /// GB ↔ 字节必须严格互逆：表单里填 1000 存进库是 1e12，
     /// 再读出来还应当是 1000，不能变成 999.99 或 1000.01。
+    #[test]
+    fn threshold_tick_only_meaningful_below_quota() {
+        // 用十进制 GB 做单位，读起来直观
+        let gb = |n: i64| n * GB;
+
+        // 阈值 80 / 额度 100 → 刻度在 80%
+        assert_eq!(threshold_tick(gb(80), Some(gb(100))), Some(80.0));
+        // 阈值 ≥ 额度：不该画刻度（会像第二条进度条）
+        assert_eq!(threshold_tick(gb(100), Some(gb(100))), None);
+        assert_eq!(threshold_tick(gb(150), Some(gb(100))), None);
+        // 没设阈值 / 额度未知
+        assert_eq!(threshold_tick(0, Some(gb(100))), None);
+        assert_eq!(threshold_tick(gb(80), None), None);
+        assert_eq!(threshold_tick(gb(80), Some(0)), None);
+
+        // 极小的阈值钳到 1%，极大的钳到 99% —— 贴边就看不见了
+        assert_eq!(threshold_tick(1, Some(gb(1000))), Some(1.0));
+        assert_eq!(threshold_tick(gb(1000) - 1, Some(gb(1000))), Some(99.0));
+    }
+
     #[test]
     fn mask_address_keeps_enough_to_recognize() {
         assert_eq!(mask_address("54.0.0.1"), "54.0.*.*");

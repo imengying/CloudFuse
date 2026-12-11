@@ -40,11 +40,34 @@ export function accountCard(
     'article',
     { class: 'card account-card', 'data-provider': account.provider },
     header(account, handlers),
+    tagsRow(account),
     // 余额：仅支持余额查询的厂商
     can(caps, 'balance_query') ? balanceStrip(account) : null,
     quotaSection(account, handlers),
     warnings(account),
     footer(account, handlers),
+  )
+}
+
+/**
+ * 策略标签行。
+ *
+ * 把「开了哪些自动化」集中在一处：分散在配额行里的徽标看不出全局，
+ * 用户想知道「这台到底有没有开保活」得挨个找。文案与色阶由后端给出。
+ */
+function tagsRow(account: AccountOverview): HTMLElement | null {
+  const tags = account.tags ?? []
+  if (tags.length === 0) return null
+  return el(
+    'div',
+    { class: 'account-tags', 'data-cap': 'tags' },
+    ...tags.map((tag) =>
+      el('span', {
+        class: `strategy-pill strategy-pill--${tag.tone}`,
+        'data-tip': tag.tip || null,
+        text: tag.text,
+      }),
+    ),
   )
 }
 
@@ -167,8 +190,8 @@ function quotaRow(
 ): HTMLElement {
   const caps = account.capabilities
 
-  // 色阶、宽度、百分比文本全部由后端算好：
-  // 前端只负责把它们塞进 DOM，不再做任何数值判断或单位换算。
+  // 色阶、宽度、百分比、刻度位置全部由后端算好：
+  // 前端只负责把它们塞进 DOM，不做任何数值判断或单位换算。
   const bar = el(
     'div',
     { class: 'meter', role: 'progressbar', 'aria-label': `${quota.label} 配额占用` },
@@ -176,15 +199,32 @@ function quotaRow(
       class: `meter-fill tone-${quota.tone}`,
       style: `width:${quota.bar_width}%`,
     }),
+    // 阈值刻度：让用户一眼看到「告警线在哪」，而不是只看当前占用
+    quota.threshold_tick !== null
+      ? el('span', {
+          class: 'meter-tick',
+          'data-cap': 'threshold_tick',
+          'data-tip': `告警阈值 ${quota.threshold_human ?? ''}`,
+          style: `left:${quota.threshold_tick}%`,
+        })
+      : null,
+  )
+
+  // 大号数字：已用 / 额度，与 CDT 的流量块一致
+  const headline = el(
+    'div',
+    { class: 'quota-value' },
+    el('strong', { text: quota.used_human }),
+    quota.quota_human ? el('small', { text: ` / ${quota.quota_human}` }) : null,
   )
 
   const details = [
-    el('span', { text: `已用 ${quota.used_human}` }),
-    quota.quota_human ? el('span', { text: `套餐 ${quota.quota_human}` }) : null,
     quota.percent_text
       ? el('span', { text: quota.percent_text })
       : el('span', { class: 'text-warn', text: '配额未知（请手动填写）' }),
-    quota.threshold_human ? el('span', { text: `阈值 ${quota.threshold_human}` }) : null,
+    quota.threshold_human
+      ? el('span', { text: `阈值 ${quota.threshold_human}` })
+      : el('span', { class: 'text-muted', text: '未设阈值' }),
     // 入/出向拆分：仅 usage_split_in_out 的厂商
     can(caps, 'usage_split_in_out')
       ? el('span', { class: 'text-muted', text: `入 ${quota.in_human} / 出 ${quota.out_human}` })
@@ -196,7 +236,14 @@ function quotaRow(
     badges.push(el('span', { class: 'badge badge--warn', text: '数据可能过期' }))
   }
   if (quota.threshold_fired) {
-    badges.push(el('span', { class: 'badge badge--danger', text: '已超限' }))
+    // 「已超限」用胶囊而不是描边徽标：它是卡片上最需要被看见的状态
+    badges.push(
+      el('span', {
+        class: 'strategy-pill strategy-pill--danger',
+        'data-cap': 'threshold_fired',
+        text: '已超限',
+      }),
+    )
   }
   if (quota.dns_enabled) {
     // 开了但没选分组 = 还不会发布，别用「DNS xxx」让人以为已经生效
@@ -224,6 +271,7 @@ function quotaRow(
       el('span', { class: 'quota-label', text: quota.label }),
       el('span', { class: 'quota-period', text: quota.period }),
     ),
+    headline,
     bar,
     el('div', { class: 'quota-detail' }, ...details),
     badges.length > 0 ? el('div', { class: 'badge-row' }, ...badges) : null,

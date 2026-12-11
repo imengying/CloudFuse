@@ -2076,3 +2076,82 @@ test('概览下发顶栏汇总', async () => {
   assert.ok(s.used_human.length > 0, '应下发格式化后的用量文本')
   assert.ok(s.threshold_fired >= 0)
 })
+
+/**
+ * 策略标签：把「开了哪些自动化」汇总成一行。
+ *
+ * 分散在配额行里的徽标看不出全局 —— 用户想知道「这台到底有没有开保活」
+ * 得挨个找。标签由后端生成，前端只渲染。
+ */
+test('概览下发策略标签', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    { name: 'tag-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+  ]
+  state.lightsailTraffic = {}
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 标签',
+    credentials: { access_key_id: 'AKIDTAGS', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  // 没设阈值时应给出「未设阈值」的警示，而不是沉默
+  let overview = await json<{
+    accounts: { id: number; tags: { text: string; tone: string }[] }[]
+  }>(await call('/api/v1/overview'))
+  let tags = overview.accounts.find((item) => item.id === accountId)?.tags ?? []
+  assert.ok(
+    tags.some((tag) => tag.text === '未设阈值' && tag.tone === 'warn'),
+    `未设阈值必须提示，实际：${JSON.stringify(tags)}`,
+  )
+
+  // 配上阈值 + 超限摘 DNS 后，标签应反映出来
+  await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'tag-1',
+    label: 'tag-1',
+    threshold_gb: 800,
+    over_limit_action: 'withdraw_dns',
+    alert_enabled: true,
+    dns_enabled: false,
+  })
+  overview = await json<{
+    accounts: { id: number; tags: { text: string; tone: string }[] }[]
+  }>(await call('/api/v1/overview'))
+  tags = overview.accounts.find((item) => item.id === accountId)?.tags ?? []
+  assert.ok(tags.some((tag) => tag.text === '告警 1 项'), `应统计告警项：${JSON.stringify(tags)}`)
+  assert.ok(
+    tags.some((tag) => tag.text === '超限摘 DNS 1 项'),
+    `应统计摘 DNS 项：${JSON.stringify(tags)}`,
+  )
+  assert.ok(!tags.some((tag) => tag.text === '未设阈值'), '设了阈值后不该再提示未设')
+})
+
+test('策略标签：DDNS 开了但没选分组要单独警告', async () => {
+  resetState()
+  const accounts = await json<{ accounts: { id: number; provider: string }[] }>(
+    await call('/api/v1/overview'),
+  )
+  const aws = accounts.accounts.find((item) => item.provider === 'aws_lightsail')
+  assert.ok(aws)
+  // 直接构造「开了 DDNS 但分组为空」的规则
+  await db
+    .prepare(
+      "UPDATE quota_rules SET dns_enabled = 1, dns_group_id = NULL WHERE account_id = ?",
+    )
+    .bind(aws.id)
+    .run()
+
+  const overview = await json<{
+    accounts: { id: number; tags: { text: string; tone: string }[] }[]
+  }>(await call('/api/v1/overview'))
+  const tags = overview.accounts.find((item) => item.id === aws.id)?.tags ?? []
+  assert.ok(
+    tags.some((tag) => tag.text.includes('DDNS 未完成') && tag.tone === 'warn'),
+    `未选分组必须单独警告，实际：${JSON.stringify(tags)}`,
+  )
+})

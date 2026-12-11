@@ -159,6 +159,8 @@ export interface QuotaInfo {
   threshold_human: string | null
   /** 进度条填充宽度 0..100，直接用作 CSS 宽度。 */
   bar_width: number
+  /** 阈值在进度条上的刻度位置（%）；null = 不画刻度。 */
+  threshold_tick: number | null
   /** 语义色阶，直接拼成 CSS 类名 `tone-*`。 */
   tone: 'unknown' | 'ok' | 'warn' | 'danger'
   /** 百分比文本（一位小数）；额度未知时为 null。 */
@@ -238,6 +240,15 @@ export interface AccountOverview {
   balance: BalanceInfo | null
   instances: InstanceInfo[]
   quotas: QuotaInfo[]
+  /** 策略标签：开了哪些自动化，后端汇总好的一行。 */
+  tags: StrategyTag[]
+}
+
+export interface StrategyTag {
+  text: string
+  tone: 'danger' | 'warn' | 'info' | 'neutral'
+  /** 悬浮说明；空串表示不需要。 */
+  tip: string
 }
 
 /** 顶栏四格汇总，全部由后端算好。 */
