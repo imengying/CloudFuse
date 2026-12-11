@@ -1680,6 +1680,8 @@ mod tests {
             public_ipv6: None,
             private_ip: None,
             spot: 0,
+            static_ip: 0,
+            static_ip_name: None,
             keep_alive: 0,
             stop_mode: None,
             schedule_mode: Some("advanced".into()),

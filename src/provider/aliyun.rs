@@ -1010,6 +1010,10 @@ fn parse_instance(item: &Value, fallback_region: &str) -> InstanceDescriptor {
         public_ipv6,
         private_ip,
         spot,
+        // 阿里云 CDT 的熔断手段是摘 DNS 而非停机，IP 换不换都由 DNS 跟进，
+        // 因此这里不区分静态 / 动态。
+        static_ip: false,
+        static_ip_name: None,
     }
 }
 

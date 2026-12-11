@@ -26,6 +26,7 @@ export interface AccountCardHandlers {
   onQuotaEdit: (account: AccountOverview, quota: QuotaInfo) => void
   onPower: (account: AccountOverview, instanceKey: string, action: 'start' | 'stop') => void
   onSchedule: (account: AccountOverview, instanceKey: string) => void
+  onRotateIp: (account: AccountOverview, instanceKey: string) => void
   onDelete: (account: AccountOverview) => void
 }
 
@@ -338,6 +339,20 @@ function instanceRow(
       }),
     )
   }
+  // 换 IP：仅 ip_rotate。放在电源按钮之后 —— 它是「保持运行但换地址」，
+  // 比开关机更重的操作。
+  if (can(caps, 'ip_rotate')) {
+    actions.push(
+      el('button', {
+        class: 'button button--ghost button--small',
+        text: '换 IP',
+        'data-tip': instance.static_ip
+          ? '分配新的静态 IP 并释放旧地址'
+          : '为这台实例分配并绑定一个静态 IP',
+        on: { click: () => handlers.onRotateIp(account, instance.key) },
+      }),
+    )
+  }
   // 定时：仅 scheduled_power
   if (can(caps, 'scheduled_power')) {
     actions.push(
@@ -352,23 +367,21 @@ function instanceRow(
   const meta: string[] = [instance.region]
   if (instance.bundle_id) meta.push(instance.bundle_id)
 
-  // 停机且支持电源操作：明确告诉用户开机后会拿到新 IP。
+  // 停机且支持电源操作：告诉用户开机后 IP 会不会变。
+  //
   // 光帆停机后公网 IPv4 会被释放，开机重新分配 —— 这是个反直觉的点：
-  // 用户如果拿旧 IP 写了白名单或 DNS，开机后就失效了。
-  const ipNotice =
-    can(caps, 'instance_power') && !running && instance.public_ip
-      ? el('span', {
-          class: 'instance-hint',
-          'data-cap': 'power',
-          text: '开机后会分配新的 IPv4（IPv6 不变）',
-        })
-      : can(caps, 'instance_power') && !running
-        ? el('span', {
-            class: 'instance-hint',
-            'data-cap': 'power',
-            text: '已停机，开机后分配新的 IPv4',
-          })
-        : null
+  // 用户如果拿旧 IP 写了白名单或 DNS，开机后就失效了。**但静态 IP 例外**，
+  // 它在停机期间保留。所以这里必须按 static_ip 分开说，否则对静态 IP 用户
+  // 是错误信息（他们会以为白名单失效了）。
+  let ipNotice: HTMLElement | null = null
+  if (can(caps, 'instance_power') && !running) {
+    const text = instance.static_ip
+      ? '已停机，静态 IP 保留，开机后地址不变'
+      : instance.public_ip
+        ? '开机后会分配新的 IPv4（IPv6 不变）'
+        : '已停机，开机后分配新的 IPv4'
+    ipNotice = el('span', { class: 'instance-hint', 'data-cap': 'power', text })
+  }
 
   return el(
     'div',
@@ -384,6 +397,15 @@ function instanceRow(
       // 抢占式标记：仅 spot_keep_alive 的厂商
       can(caps, 'spot_keep_alive') && instance.spot
         ? el('span', { class: 'badge badge--muted', text: '抢占式' })
+        : null,
+      // 静态 IP 标记：只有它开机后地址不变，DDNS 也不必重新同步
+      instance.static_ip
+        ? el('span', {
+            class: 'badge badge--muted',
+            'data-cap': 'static_ip',
+            'data-tip': '静态 IP：停机期间保留，开机后地址不变',
+            text: '静态 IP',
+          })
         : null,
       ipNotice,
     ),

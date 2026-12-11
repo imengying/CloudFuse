@@ -178,6 +178,7 @@ const ALIYUN_CAPS = {
   dns_linkage: true,
   usage_split_in_out: false,
   region_selector: false,
+  ip_rotate: false,
   period_label: '北京时间账期',
 }
 
@@ -194,6 +195,7 @@ const AWS_CAPS = {
   dns_linkage: true,
   usage_split_in_out: true,
   region_selector: true,
+  ip_rotate: true,
   period_label: 'UTC 自然月',
 }
 
@@ -232,6 +234,8 @@ function aliyunAccount(): AccountOverview {
         public_ip_masked: '47.0.*.*',
         public_ipv6_masked: null,
         private_ip: '10.0.0.1',
+        static_ip: false,
+        static_ip_name: null,
         spot: true,
         keep_alive: true,
         stop_mode: 'StopCharging',
@@ -318,6 +322,8 @@ function awsAccount(): AccountOverview {
         public_ip_masked: '54.0.*.*',
         public_ipv6_masked: null,
         private_ip: '172.26.0.5',
+        static_ip: false,
+        static_ip_name: null,
         // 后端在 AWS 下不会下发这些字段（stop_mode / schedule / keep_alive）
       },
     ],
@@ -377,6 +383,7 @@ const noopHandlers = {
   onQuotaEdit: () => {},
   onPower: () => {},
   onSchedule: () => {},
+  onRotateIp: () => {},
   onDelete: () => {},
 }
 
@@ -574,6 +581,44 @@ test('未分配公网地址时明确说明', () => {
  * 文案与色阶都来自后端，前端只负责拼 class —— 这里断言两类内容
  * 都能渲染出来，且危险状态用的是 danger 胶囊。
  */
+/**
+ * 静态 IP 与换 IP 按钮。
+ *
+ * 关键点是**停机提示必须区分静态 / 动态**：对静态 IP 用户说「开机会换 IP」
+ * 是错误信息 —— 他们写进白名单的地址其实不会失效。
+ */
+test('停机提示按静态 IP 区分文案', () => {
+  const stopped = { ...awsAccount() }
+  stopped.instances = [
+    {
+      ...awsAccount().instances[0],
+      status: 'stopped',
+      status_label: '已停机',
+      public_ip: '54.0.0.1',
+      public_ip_masked: '54.0.*.*',
+      static_ip: false,
+      static_ip_name: null,
+    },
+  ]
+  let text = (accountCard(stopped, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(text.includes('开机后会分配新的 IPv4'), '动态 IP 停机要提示会换地址')
+
+  stopped.instances = [{ ...stopped.instances[0], static_ip: true, static_ip_name: 'web-sip' }]
+  const card = accountCard(stopped, noopHandlers) as unknown as StubNode
+  text = card.deepText
+  assert.ok(text.includes('静态 IP 保留'), '静态 IP 停机必须说明地址不变')
+  assert.ok(!text.includes('开机后会分配新的 IPv4'), '静态 IP 不得显示会换地址')
+  assert.equal(card.querySelectorAll('[data-cap="static_ip"]').length, 1, '应渲染静态 IP 徽标')
+})
+
+test('换 IP 按钮只出现在支持该能力的厂商', () => {
+  const aws = accountCard(awsAccount(), noopHandlers) as unknown as StubNode
+  assert.ok(aws.deepText.includes('换 IP'), '光帆应提供换 IP')
+
+  const aliyun = accountCard(aliyunAccount(), noopHandlers) as unknown as StubNode
+  assert.ok(!aliyun.deepText.includes('换 IP'), '阿里云不支持换 IP，不得渲染按钮')
+})
+
 test('策略标签按后端的色阶渲染', () => {
   const account = awsAccount()
   const card = accountCard(account, noopHandlers) as unknown as StubNode

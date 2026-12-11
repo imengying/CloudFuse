@@ -58,9 +58,21 @@ export interface FixtureState {
   lastPowerRegion: string | null
   /** 开机后依次分配的 IPv4 主机号。 */
   ipAllocCounter: number
+  /** 已分配的静态 IP（名称 → 绑定的实例名；未绑定为 null）。 */
+  staticIps: { name: string; attachedTo: string | null; ipAddress: string }[]
+  /** 让 AllocateStaticIp 失败（模拟配额用尽 / 权限不足）。 */
+  allocateStaticIpFails: boolean
+  /** 让 AttachStaticIp 失败 —— 用来验证回滚。 */
+  attachStaticIpFails: boolean
+  /** 让 ReleaseStaticIp 失败 —— 验证「释放旧 IP 失败不影响成败」。 */
+  releaseStaticIpFails: boolean
+  /** 静态 IP 相关调用的顺序日志（验证分配→解绑→绑定→释放）。 */
+  staticIpCallLog: string[]
 }
 
 export interface LightsailInstance {
+  /** 是否已绑定静态 IP（影响开机后 IP 是否变化）。 */
+  isStaticIp?: boolean
   name: string
   bundleId: string
   state: string

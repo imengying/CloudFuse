@@ -449,8 +449,9 @@ impl Db {
         self.exec(
             "INSERT INTO instances
                (account_id, instance_key, name, region, zone, bundle_id, monthly_quota_bytes,
-                status, public_ip, public_ipv6, private_ip, spot, raw_json, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, public_ip, public_ipv6, private_ip, spot, static_ip, static_ip_name,
+                raw_json, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(account_id, instance_key) DO UPDATE SET
                 name = excluded.name,
                 region = excluded.region,
@@ -462,6 +463,8 @@ impl Db {
                 public_ipv6 = excluded.public_ipv6,
                 private_ip = excluded.private_ip,
                 spot = excluded.spot,
+                static_ip = excluded.static_ip,
+                static_ip_name = excluded.static_ip_name,
                 raw_json = excluded.raw_json,
                 updated_at = excluded.updated_at",
             &[
@@ -477,6 +480,8 @@ impl Db {
                 j_opt_text(descriptor.public_ipv6.as_deref()),
                 j_opt_text(descriptor.private_ip.as_deref()),
                 j_bool(descriptor.spot),
+                j_bool(descriptor.static_ip),
+                j_opt_text(descriptor.static_ip_name.as_deref()),
                 j_text(raw_json),
                 j_i64(now),
             ],
@@ -506,6 +511,39 @@ impl Db {
     }
 
     /// 更新实例的电源状态（含过渡态到期时间）。
+    /// 换 IP 之后更新实例的地址与静态 IP 标记。
+    ///
+    /// `new_ip` 传 `None` 表示「实例还没刷新」—— 这时**不能**把库里的旧 IP
+    /// 清掉，否则界面会显示「未分配公网地址」而实际是有地址的。
+    pub async fn update_instance_ip(
+        &self,
+        account_id: i64,
+        instance_key: &str,
+        new_ip: Option<&str>,
+        static_ip: bool,
+        static_ip_name: Option<&str>,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE instances SET
+                public_ip = COALESCE(?, public_ip),
+                static_ip = ?,
+                static_ip_name = COALESCE(?, static_ip_name),
+                updated_at = ?
+             WHERE account_id = ? AND instance_key = ?",
+            &[
+                j_opt_text(new_ip),
+                j_bool(static_ip),
+                j_opt_text(static_ip_name),
+                j_i64(now),
+                j_i64(account_id),
+                j_text(instance_key),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn set_instance_status(
         &self,
         account_id: i64,

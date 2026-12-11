@@ -34,7 +34,7 @@ use worker::{Headers, Method, Request, RequestInit};
 
 use super::{
     BillingPeriod, DiscoverOutcome, InstanceDescriptor, InstanceStatus, LedgerEntry, PowerAction,
-    ProviderError, QuotaScope, UsageReading,
+    ProviderError, QuotaScope, RotatedIp, UsageReading,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -721,6 +721,9 @@ impl LightsailClient {
     /// 查询单个区域的实例（含分页）。
     async fn discover_region(&self, region: &str) -> Result<Vec<InstanceDescriptor>, ProviderError> {
         let mut out = Vec::new();
+        // 静态 IP 映射先取：它决定实例的 IP 开机后是否保持不变。
+        // 失败不致命 —— 只是该区域实例都按「动态 IP」处理，DDNS 会更积极地同步。
+        let static_ips = self.list_static_ips(region).await.unwrap_or_default();
         let mut page_token: Option<String> = None;
         // 防御性上限：单区域超过 10 页视为异常（光帆实例数远达不到）
         for _ in 0..10 {
@@ -736,7 +739,12 @@ impl LightsailClient {
                 .cloned()
                 .unwrap_or_default();
             for item in &items {
-                if let Some(instance) = parse_instance(item, region)
+                let static_name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|name| static_ips.get(name))
+                    .map(String::as_str);
+                if let Some(instance) = parse_instance(item, region, static_name)
                     && self.config.monitors(&instance.key)
                 {
                     out.push(self.apply_quota_override(instance));
@@ -751,6 +759,152 @@ impl LightsailClient {
             }
         }
         Ok(out)
+    }
+
+    /// 读取区域内「实例名 → 静态 IP 名称」映射（含分页）。
+    async fn list_static_ips(
+        &self,
+        region: &str,
+    ) -> Result<std::collections::HashMap<String, String>, ProviderError> {
+        let mut map = std::collections::HashMap::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..10 {
+            let body = match &page_token {
+                Some(token) => json!({ "pageToken": token }).to_string(),
+                None => "{}".to_string(),
+            };
+            let value = self.call(region, "GetStaticIps", &body).await?;
+            map.extend(parse_static_ips(&value));
+            match value.get("nextPageToken").and_then(Value::as_str) {
+                Some(token) if !token.is_empty() && Some(token) != page_token.as_deref() => {
+                    page_token = Some(token.to_string());
+                }
+                _ => break,
+            }
+        }
+        Ok(map)
+    }
+
+    /// 更换公网 IP：分配新静态 IP → 解绑旧 → 绑定新 → 释放旧。
+    ///
+    /// **顺序不能变**：先分配再解绑，否则中间会出现实例没有公网 IP 的窗口。
+    ///
+    /// 失败必须回滚：新分配的静态 IP 不绑定也会**继续计费**，留在那里就是
+    /// 一笔持续漏钱。所以任何一步失败都要把新 IP 释放掉。释放旧 IP 失败
+    /// 则只告警不中断 —— 旧 IP 已经解绑，实例是通的，为它让整个操作失败
+    /// 反而更糟。
+    pub async fn rotate_ip(
+        &self,
+        instance_key: &str,
+        region: &str,
+        old_static_ip_name: Option<&str>,
+    ) -> Result<RotatedIp, ProviderError> {
+        // 读当前状态：pending 的实例换 IP 会失败，提前给出明确原因
+        let current = self.call(region, "GetInstance", &json!({ "instanceName": instance_key }).to_string()).await?;
+        let instance = current.get("instance").cloned().unwrap_or(Value::Null);
+        let state = instance
+            .get("state")
+            .and_then(|s| s.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if state.eq_ignore_ascii_case("pending") {
+            return Err(ProviderError::Busy("实例正在启动中，请稍后再试".to_string()));
+        }
+        let old_ip = instance
+            .get("publicIpAddress")
+            .and_then(Value::as_str)
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string);
+
+        // 名称要唯一且合法：光帆静态 IP 名只允许字母数字、连字符、下划线。
+        // 用时间戳后缀避免与已存在的名称冲突。
+        let new_name = format!("{instance_key}-sip-{}", self.now() / 1000);
+
+        // 分配失败时还没有任何资源被创建，无需回滚
+        self.call(region, "AllocateStaticIp", &json!({ "staticIpName": new_name }).to_string())
+            .await?;
+
+        // 此后任何失败都要释放新 IP
+        let result = self
+            .rotate_after_allocate(region, instance_key, &new_name, old_static_ip_name)
+            .await;
+        if result.is_err()
+            && let Err(cleanup) = self
+                .call(
+                    region,
+                    "ReleaseStaticIp",
+                    &json!({ "staticIpName": new_name }).to_string(),
+                )
+                .await
+        {
+            // 回滚也失败：只能记日志提醒人工处理，否则用户永远不知道
+            // 有一个计费中的静态 IP 悬在那里。
+            log_error!(
+                "{}",
+                json!({
+                    "event": "static_ip_rollback_failed",
+                    "static_ip_name": new_name,
+                    "error": cleanup.to_string(),
+                })
+            );
+        }
+
+        let new_ip = result?;
+        Ok(RotatedIp {
+            old_ip,
+            new_ip,
+            static_ip_name: new_name,
+        })
+    }
+
+    /// 分配新 IP 之后的步骤。单独拆出来是为了让调用方统一做回滚。
+    async fn rotate_after_allocate(
+        &self,
+        region: &str,
+        instance_key: &str,
+        new_name: &str,
+        old_static_ip_name: Option<&str>,
+    ) -> Result<Option<String>, ProviderError> {
+        if let Some(old) = old_static_ip_name.filter(|name| !name.is_empty()) {
+            self.call(region, "DetachStaticIp", &json!({ "staticIpName": old }).to_string())
+                .await?;
+        }
+        self.call(
+            region,
+            "AttachStaticIp",
+            &json!({ "staticIpName": new_name, "instanceName": instance_key }).to_string(),
+        )
+        .await?;
+
+        // 释放旧 IP 失败不影响成败：实例已经用上新 IP，旧地址只是继续计费。
+        if let Some(old) = old_static_ip_name.filter(|name| !name.is_empty())
+            && let Err(err) = self
+                .call(region, "ReleaseStaticIp", &json!({ "staticIpName": old }).to_string())
+                .await
+        {
+            log_warn!(
+                "{}",
+                json!({
+                    "event": "static_ip_release_failed",
+                    "static_ip_name": old,
+                    "error": err.to_string(),
+                })
+            );
+        }
+
+        // 绑定后实例的 publicIpAddress 未必立即刷新，读不到就返回 None，
+        // 由采集器下一轮补上 —— 绝不能在这里编一个旧值充数。
+        let refreshed = self
+            .call(region, "GetInstance", &json!({ "instanceName": instance_key }).to_string())
+            .await
+            .ok();
+        Ok(refreshed
+            .as_ref()
+            .and_then(|value| value.get("instance"))
+            .and_then(|instance| instance.get("publicIpAddress"))
+            .and_then(Value::as_str)
+            .filter(|ip| !ip.is_empty())
+            .map(str::to_string))
     }
 
     /// 电源操作：开机 / 停机。
@@ -1017,7 +1171,11 @@ fn value_as_f64(value: &Value) -> Option<f64> {
 }
 
 /// 解析单个 `GetInstances` 条目。
-fn parse_instance(item: &Value, fallback_region: &str) -> Option<InstanceDescriptor> {
+fn parse_instance(
+    item: &Value,
+    fallback_region: &str,
+    static_ip_name: Option<&str>,
+) -> Option<InstanceDescriptor> {
     let key = item.get("name").and_then(Value::as_str)?.trim().to_string();
     if key.is_empty() {
         return None;
@@ -1092,7 +1250,41 @@ fn parse_instance(item: &Value, fallback_region: &str) -> Option<InstanceDescrip
             .map(str::to_string),
         // 光帆没有抢占式实例
         spot: false,
+        // `isStaticIp` 是实例自带的标记；`GetStaticIps` 的 attachedTo 是权威来源。
+        // 两者取或：前者个别响应会缺失，后者要额外一次请求。
+        static_ip: item
+            .get("isStaticIp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || static_ip_name.is_some(),
+        static_ip_name: static_ip_name.map(str::to_string),
     })
+}
+
+/// 解析 `GetStaticIps` 响应，返回「实例名 → 静态 IP 名称」映射。
+///
+/// 只收 `isAttached` 的条目：未绑定的静态 IP 虽然在计费，但不属于任何实例。
+fn parse_static_ips(value: &Value) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some(items) = value.get("staticIps").and_then(Value::as_array) else {
+        return map;
+    };
+    for item in items {
+        let attached = item.get("isAttached").and_then(Value::as_bool).unwrap_or(false);
+        if !attached {
+            continue;
+        }
+        let (Some(instance), Some(name)) = (
+            item.get("attachedTo").and_then(Value::as_str),
+            item.get("name").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if !instance.is_empty() && !name.is_empty() {
+            map.insert(instance.to_string(), name.to_string());
+        }
+    }
+    map
 }
 
 /// 读取 `networking.monthlyTransfer.gbPerMonthAllocated`（GB）并换算成字节。
@@ -1640,7 +1832,7 @@ mod tests {
             "location": { "regionName": "us-east-1" },
             "networking": { "monthlyTransfer": { "gbPerMonthAllocated": 2000 } }
         });
-        let instance = parse_instance(&item, "us-east-1").unwrap();
+        let instance = parse_instance(&item, "us-east-1", None).unwrap();
         assert_eq!(
             instance.monthly_quota_bytes,
             Some(2_000_000_000_000),
@@ -1656,7 +1848,7 @@ mod tests {
             "networking": { "monthlyTransfer": { "gbPerMonthAllocated": "500" } }
         });
         assert_eq!(
-            parse_instance(&with_string, "us-east-1").unwrap().monthly_quota_bytes,
+            parse_instance(&with_string, "us-east-1", None).unwrap().monthly_quota_bytes,
             Some(500_000_000_000)
         );
 
@@ -1668,7 +1860,7 @@ mod tests {
             });
             // 非法值应回退到 bundle 表，而不是产生 0 或负额度
             assert_eq!(
-                parse_instance(&item, "us-east-1").unwrap().monthly_quota_bytes,
+                parse_instance(&item, "us-east-1", None).unwrap().monthly_quota_bytes,
                 None,
                 "非法 gbPerMonthAllocated 应触发 bundle 兜底（此处 bundle 也未知）"
             );
@@ -1687,7 +1879,7 @@ mod tests {
             "ipv6Addresses": ["2600:1f18::1/128"],
             "privateIpAddress": "172.26.0.5"
         });
-        let instance = parse_instance(&item, "us-west-2").unwrap();
+        let instance = parse_instance(&item, "us-west-2", None).unwrap();
         assert_eq!(instance.key, "web-1");
         assert_eq!(instance.region, "us-east-1");
         assert_eq!(instance.zone, "us-east-1a");
@@ -1707,6 +1899,50 @@ mod tests {
     }
 
     #[test]
+    fn parse_static_ips_only_keeps_attached() {
+        let value = json!({
+            "staticIps": [
+                { "name": "web-sip", "isAttached": true, "attachedTo": "web-1", "ipAddress": "54.0.0.1" },
+                // 未绑定的静态 IP 仍在计费，但不属于任何实例
+                { "name": "idle-sip", "isAttached": false, "attachedTo": null, "ipAddress": "54.0.0.2" },
+                // 缺字段的脏数据不能让它 panic
+                { "name": "broken" },
+                { "isAttached": true, "attachedTo": "web-2" }
+            ]
+        });
+        let map = parse_static_ips(&value);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get("web-1").map(String::as_str), Some("web-sip"));
+        assert!(!map.contains_key("web-2"), "缺 name 的条目应被跳过");
+    }
+
+    #[test]
+    fn parse_static_ips_tolerates_missing_array() {
+        assert!(parse_static_ips(&json!({})).is_empty());
+        assert!(parse_static_ips(&json!({ "staticIps": null })).is_empty());
+    }
+
+    #[test]
+    fn parse_instance_marks_static_ip_from_both_sources() {
+        // 来源一：GetStaticIps 的 attachedTo（权威）
+        let item = json!({ "name": "web-1", "state": { "name": "running" } });
+        let instance = parse_instance(&item, "us-east-1", Some("web-sip")).unwrap();
+        assert!(instance.static_ip);
+        assert_eq!(instance.static_ip_name.as_deref(), Some("web-sip"));
+
+        // 来源二：实例自带的 isStaticIp（个别响应缺 attachedTo 映射时兜底）
+        let item = json!({ "name": "web-2", "state": { "name": "running" }, "isStaticIp": true });
+        let instance = parse_instance(&item, "us-east-1", None).unwrap();
+        assert!(instance.static_ip);
+        assert!(instance.static_ip_name.is_none());
+
+        // 两者都没有 → 动态 IP：停机再开机会变，DDNS 必须重新同步
+        let item = json!({ "name": "web-3", "state": { "name": "running" } });
+        let instance = parse_instance(&item, "us-east-1", None).unwrap();
+        assert!(!instance.static_ip);
+    }
+
+    #[test]
     fn parse_instance_accepts_legacy_ipv4_field() {
         // 个别 SDK 包装层仍返回 `ipv4Address`，不能因此丢掉公网 IP
         let item = json!({
@@ -1715,7 +1951,7 @@ mod tests {
             "location": { "regionName": "us-east-1" },
             "ipv4Address": "54.0.0.9"
         });
-        let instance = parse_instance(&item, "us-east-1").unwrap();
+        let instance = parse_instance(&item, "us-east-1", None).unwrap();
         assert_eq!(instance.public_ip.as_deref(), Some("54.0.0.9"));
     }
 
@@ -1723,19 +1959,19 @@ mod tests {
     fn parse_instance_handles_missing_fields() {
         // 停止的实例没有 IPv4
         let item = json!({ "name": "idle", "state": { "name": "stopped" } });
-        let instance = parse_instance(&item, "eu-west-1").unwrap();
+        let instance = parse_instance(&item, "eu-west-1", None).unwrap();
         assert_eq!(instance.status, InstanceStatus::Stopped);
         assert!(instance.public_ip.is_none());
         assert_eq!(instance.region, "eu-west-1", "缺失时回落到查询区域");
 
-        assert!(parse_instance(&json!({}), "us-east-1").is_none());
-        assert!(parse_instance(&json!({ "name": "  " }), "us-east-1").is_none());
+        assert!(parse_instance(&json!({}), "us-east-1", None).is_none());
+        assert!(parse_instance(&json!({ "name": "  " }), "us-east-1", None).is_none());
     }
 
     #[test]
     fn unknown_bundle_has_no_quota() {
         let item = json!({ "name": "x", "bundleId": "mystery_9_9", "state": { "name": "running" } });
-        let instance = parse_instance(&item, "us-east-1").unwrap();
+        let instance = parse_instance(&item, "us-east-1", None).unwrap();
         assert!(
             instance.monthly_quota_bytes.is_none(),
             "未知套餐不得猜测额度"
@@ -1749,8 +1985,8 @@ mod tests {
                              "location": { "regionName": "us-east-1" } });
         let halved = json!({ "name": "b", "bundleId": "medium_3_0", "state": { "name": "running" },
                              "location": { "regionName": "ap-south-1" } });
-        let normal = parse_instance(&normal, "us-east-1").unwrap();
-        let halved = parse_instance(&halved, "ap-south-1").unwrap();
+        let normal = parse_instance(&normal, "us-east-1", None).unwrap();
+        let halved = parse_instance(&halved, "ap-south-1", None).unwrap();
         assert_eq!(
             normal.monthly_quota_bytes,
             halved.monthly_quota_bytes.map(|v| v * 2),

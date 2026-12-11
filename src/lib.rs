@@ -369,6 +369,11 @@ struct InstanceOut {
     public_ip_masked: Option<String>,
     public_ipv6_masked: Option<String>,
     private_ip: Option<String>,
+    /// 公网 IPv4 是否为静态 IP：只有静态 IP 停机再开机后不变。
+    /// 前端据此提示「开机后 IP 会变」还是「IP 保持不变」。
+    static_ip: bool,
+    /// 静态 IP 名称（光帆），换 IP 时用于解绑旧地址。
+    static_ip_name: Option<String>,
     /// 电源相关字段只在能力允许时下发（前端无需再判断）。
     #[serde(skip_serializing_if = "Option::is_none")]
     spot: Option<bool>,
@@ -901,6 +906,8 @@ fn instance_out(instance: &InstanceRow, caps: &Capabilities) -> InstanceOut {
         public_ip_masked: instance.public_ip.as_deref().map(view::mask_address),
         public_ipv6_masked: instance.public_ipv6.as_deref().map(view::mask_address),
         private_ip: instance.private_ip.clone(),
+        static_ip: instance.static_ip != 0,
+        static_ip_name: instance.static_ip_name.clone(),
         spot: caps.spot_keep_alive.then(|| instance.is_spot()),
         keep_alive: caps.spot_keep_alive.then(|| instance.keep_alive_enabled()),
         // `stop_mode` 是阿里云专有的计费语义（节省停机 / 普通停机）。
@@ -1620,6 +1627,44 @@ async fn handle_power(
     .await
 }
 
+/// 更换实例公网 IP。
+///
+/// 走任务队列而不是同步执行：换 IP 要连续 4 次云 API 调用
+/// （分配 → 解绑 → 绑定 → 释放），同步等会占用请求预算，
+/// 而且失败时还要做回滚。
+async fn handle_rotate_ip(
+    app: &AppCtx,
+    account_id: i64,
+    instance_key: &str,
+) -> worker::Result<Response> {
+    let Some(account) = app.db.get_account(account_id).await? else {
+        return error_response(404, "账号不存在");
+    };
+    let Some(provider) = account.provider_id() else {
+        return error_response(500, "账号的云厂商无效");
+    };
+
+    // 闸门：能力不满足时一个请求都不发
+    if !provider.capabilities().ip_rotate {
+        return error_with_code(
+            403,
+            format!("{} 不支持更换公网 IP", provider.display_name()),
+            "capability_unsupported",
+        );
+    }
+
+    submit_job(
+        app,
+        jobs::JobTask::RotateIp {
+            account_id,
+            instance_key: instance_key.to_string(),
+            config_version: account.config_version,
+        },
+        Some(account_id),
+    )
+    .await
+}
+
 async fn handle_schedule(
     app: &AppCtx,
     account_id: i64,
@@ -1943,6 +1988,9 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
             match (segments.get(6).copied(), method.clone()) {
                 (Some("power"), Method::Post) => {
                     handle_power(app, account_id, instance_key, req).await
+                }
+                (Some("rotate-ip"), Method::Post) => {
+                    handle_rotate_ip(app, account_id, instance_key).await
                 }
                 (Some("schedule"), Method::Put) => {
                     handle_schedule(app, account_id, instance_key, req).await
@@ -2583,6 +2631,8 @@ mod tests {
             public_ipv6: None,
             private_ip: None,
             spot: 1,
+            static_ip: 0,
+            static_ip_name: None,
             keep_alive: 1,
             stop_mode: Some("StopCharging".into()),
             schedule_mode: Some("advanced".into()),

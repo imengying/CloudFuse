@@ -124,6 +124,10 @@ export interface InstanceInfo {
   public_ip_masked: string | null
   public_ipv6_masked: string | null
   private_ip: string | null
+  /** 公网 IPv4 是否为静态 IP：只有静态 IP 停机再开机后不变。 */
+  static_ip: boolean
+  /** 静态 IP 名称（光帆），换 IP 时用于解绑旧地址。 */
+  static_ip_name: string | null
   /** 以下字段只在能力允许时出现 */
   spot?: boolean
   keep_alive?: boolean
@@ -546,6 +550,12 @@ export const api = {
     request<AcceptedJob>(
       `/accounts/${accountId}/instances/${encodeURIComponent(instanceKey)}/power`,
       json({ action }),
+    ),
+  /** 更换实例公网 IP（异步任务，返回 AcceptedJob）。 */
+  rotateIp: (accountId: number, instanceKey: string) =>
+    request<AcceptedJob>(
+      `/accounts/${accountId}/instances/${encodeURIComponent(instanceKey)}/rotate-ip`,
+      json({}),
     ),
   schedule: (
     accountId: number,

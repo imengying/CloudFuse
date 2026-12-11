@@ -26,6 +26,8 @@ export interface Capabilities {
   dns_linkage: boolean
   usage_split_in_out: boolean
   region_selector: boolean
+  /** 是否支持「一键换公网 IP」。 */
+  ip_rotate: boolean
   period_label: string
 }
 
@@ -41,6 +43,7 @@ export const CAPABILITY_BOOLEAN_KEYS = [
   'threshold_dns_withdraw',
   'dns_linkage',
   'usage_split_in_out',
+  'ip_rotate',
   'region_selector',
 ] as const satisfies readonly (keyof Capabilities)[]
 

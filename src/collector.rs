@@ -459,6 +459,8 @@ fn instance_row_to_descriptor(row: crate::models::InstanceRow) -> InstanceDescri
         public_ipv6: row.public_ipv6,
         private_ip: row.private_ip,
         spot,
+        static_ip: row.static_ip != 0,
+        static_ip_name: row.static_ip_name,
     }
 }
 

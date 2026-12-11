@@ -52,6 +52,7 @@ export class App {
       openQuotaEditor(account, quota, settings, () => void loadOverview())
     },
     onPower: (account, instanceKey, action) => void this.power(account, instanceKey, action),
+    onRotateIp: (account, instanceKey) => void this.rotateIp(account, instanceKey),
     onSchedule: (account, instanceKey) => {
       const instance = account.instances.find((item) => item.key === instanceKey)
       const settings = store.get().settings
@@ -310,6 +311,31 @@ export class App {
       await runJob(submitted, action === 'start' ? '已提交开机' : '已提交停机')
     } catch (error) {
       reportError(error, '操作失败')
+    }
+  }
+
+  /**
+   * 更换实例公网 IP。
+   *
+   * 这是**破坏性**操作（实例地址会变，白名单 / DNS 都要跟着改），
+   * 所以必须让用户确认，而不是点一下就发出去。
+   */
+  private async rotateIp(account: AccountOverview, instanceKey: string): Promise<void> {
+    const instance = account.instances.find((item) => item.key === instanceKey)
+    const name = instance?.name || instanceKey
+    const detail = instance?.static_ip
+      ? '会分配一个新的静态 IP，并释放当前地址。'
+      : '会为这台实例分配并绑定一个静态 IP（之后停机再开机地址不变）。'
+    const confirmed = window.confirm(
+      `确定要更换「${name}」的公网 IP 吗？\n\n${detail}\n\n` +
+        '换完后当前地址立即失效，依赖它的白名单、SSH 配置与 DNS 记录都需要更新。',
+    )
+    if (!confirmed) return
+    try {
+      const submitted = await api.rotateIp(account.id, instanceKey)
+      await runJob(submitted, '已提交换 IP')
+    } catch (error) {
+      reportError(error, '换 IP 失败')
     }
   }
 

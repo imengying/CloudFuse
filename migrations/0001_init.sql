@@ -83,6 +83,11 @@ CREATE TABLE instances (
   public_ipv6         TEXT,
   private_ip          TEXT,
   spot                INTEGER NOT NULL DEFAULT 0,
+  -- 公网 IPv4 是否为静态 IP：只有静态 IP 停机再开机后不变。
+  -- DDNS 靠它区分「IP 真的变了」与「采集噪声」。
+  static_ip           INTEGER NOT NULL DEFAULT 0,
+  -- 静态 IP 名称（光帆）。换 IP 时用于解绑旧地址。
+  static_ip_name      TEXT,
   keep_alive          INTEGER NOT NULL DEFAULT 0,
   stop_mode           TEXT    CHECK (stop_mode IS NULL OR stop_mode IN ('StopCharging', 'KeepCharging')),
   -- simple = 每日 HH:MM（schedule_*_time），advanced = 五字段 Cron（schedule_*_cron）

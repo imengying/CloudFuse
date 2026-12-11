@@ -37,6 +37,13 @@ pub enum JobTask {
         #[serde(default)]
         config_version: i64,
     },
+    /// 更换实例公网 IP。
+    RotateIp {
+        account_id: i64,
+        instance_key: String,
+        #[serde(default)]
+        config_version: i64,
+    },
     DnsSync {
         account_id: i64,
     },
@@ -73,6 +80,7 @@ impl JobTask {
                 PowerActionDto::Start => JobType::StartInstance,
                 PowerActionDto::Stop => JobType::StopInstance,
             },
+            JobTask::RotateIp { .. } => JobType::RotateIp,
             JobTask::DnsSync { .. } => JobType::DnsSync,
             JobTask::NotifyTest { .. } => JobType::NotifyTest,
             JobTask::DailyReport => JobType::DailyReport,
@@ -85,6 +93,7 @@ impl JobTask {
             JobTask::RefreshAccount { account_id }
             | JobTask::VerifyAccount { account_id }
             | JobTask::Power { account_id, .. }
+            | JobTask::RotateIp { account_id, .. }
             | JobTask::DnsSync { account_id } => Some(*account_id),
         }
     }
@@ -100,7 +109,13 @@ impl JobTask {
             JobTask::RefreshAccount { account_id }
             | JobTask::VerifyAccount { account_id }
             | JobTask::DnsSync { account_id } => Some(format!("job:refresh:{account_id}")),
+            // 换 IP 与启停共用实例锁：两者都会改 IP / 状态，并发会互相踩
             JobTask::Power {
+                account_id,
+                instance_key,
+                ..
+            }
+            | JobTask::RotateIp {
                 account_id,
                 instance_key,
                 ..
@@ -284,6 +299,74 @@ pub async fn execute(
                 crate::provider::PowerAction::Start => "已下发开机指令".into(),
                 crate::provider::PowerAction::Stop => "已下发停机指令".into(),
             })
+        }
+        JobTask::RotateIp {
+            account_id,
+            instance_key,
+            config_version,
+        } => {
+            let account = db
+                .account_at_version(*account_id, *config_version)
+                .await
+                .map_err(|e| e.to_string())?;
+            let runtime = crate::scheduler::build_runtime(&crypto, &account)
+                .map_err(|e| e.short())?;
+            if !runtime.capabilities.ip_rotate {
+                return Err(format!(
+                    "{}不支持更换公网 IP",
+                    runtime.provider.display_name()
+                ));
+            }
+            let instance = db
+                .get_instance(*account_id, instance_key)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "实例不存在".to_string())?;
+
+            let rotated = runtime
+                .client
+                .rotate_ip(
+                    instance_key,
+                    &instance.region,
+                    instance.static_ip_name.as_deref(),
+                )
+                .await
+                .map_err(|e| e.short())?;
+
+            // 立即把已知信息落库：静态 IP 标记与名称必须更新，否则下一次换 IP
+            // 会拿旧名称去解绑，失败后新 IP 悬空计费。新 IP 可能还读不到，
+            // 那就交给下一轮采集 —— 不在这里编造。
+            let _ = db
+                .update_instance_ip(
+                    *account_id,
+                    instance_key,
+                    rotated.new_ip.as_deref(),
+                    true,
+                    Some(&rotated.static_ip_name),
+                    now_ms(),
+                )
+                .await;
+            let _ = db
+                .add_event(
+                    Some(*account_id),
+                    crate::provider::QuotaScope::Instance.as_str(),
+                    instance_key,
+                    "manual_rotate_ip",
+                    None,
+                    "",
+                    &format!(
+                        "手动换 IP：{} → {}",
+                        rotated.old_ip.as_deref().unwrap_or("无"),
+                        rotated.new_ip.as_deref().unwrap_or("（待采集）"),
+                    ),
+                    now_ms(),
+                )
+                .await;
+            Ok(format!(
+                "已更换公网 IP：{} → {}",
+                rotated.old_ip.as_deref().unwrap_or("无"),
+                rotated.new_ip.as_deref().unwrap_or("（实例刷新后可见）"),
+            ))
         }
         JobTask::DnsSync { account_id } => {
             let account = db

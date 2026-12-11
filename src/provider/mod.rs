@@ -84,6 +84,7 @@ impl ProviderId {
                 dns_linkage: true,
                 usage_split_in_out: false,
                 region_selector: false,
+                ip_rotate: false,
                 period_label: "北京时间账期",
             },
             // AWS 光帆：实例级套餐配额。
@@ -103,6 +104,7 @@ impl ProviderId {
                 dns_linkage: true,
                 usage_split_in_out: true,
                 region_selector: true,
+                ip_rotate: true,
                 period_label: "UTC 自然月",
             },
         }
@@ -152,6 +154,11 @@ pub struct Capabilities {
     pub dns_linkage: bool,
     pub usage_split_in_out: bool,
     pub region_selector: bool,
+    /// 是否支持「一键换公网 IP」。
+    ///
+    /// 只有光帆有完整的静态 IP 生命周期（分配 / 解绑 / 绑定 / 释放）。
+    /// 阿里云的 EIP 换绑语义与计费规则不同，不在这里硬凑。
+    pub ip_rotate: bool,
     pub period_label: &'static str,
 }
 
@@ -279,6 +286,14 @@ pub struct InstanceDescriptor {
     pub private_ip: Option<String>,
     /// 抢占式实例（仅阿里云有意义）。
     pub spot: bool,
+    /// 公网 IPv4 是否为静态 IP。
+    ///
+    /// 只有静态 IP 在停机再开机后保持不变。DDNS 需要它来判断
+    /// 「开机后 IP 变了」是真实变更还是采集噪声。
+    pub static_ip: bool,
+    /// 静态 IP 的名称（仅光帆有；阿里云为空）。
+    /// 换 IP 时要靠它解绑旧地址。
+    pub static_ip_name: Option<String>,
 }
 
 /// 实例状态。厂商原始状态字符串在 [`InstanceStatus::raw`] 里保留。
@@ -398,6 +413,9 @@ pub enum ProviderError {
     Network(String),
     Parse(String),
     Config(String),
+    /// 实例当前状态不允许该操作（例如启动中换 IP）。
+    /// 单独一个变体：套用 `Config` 会显示成「账号配置有误」，误导排查方向。
+    Busy(String),
 }
 
 impl ProviderError {
@@ -453,6 +471,7 @@ impl ProviderError {
             ProviderError::Network(msg) => format!("网络错误：{msg}"),
             ProviderError::Parse(msg) => format!("响应解析失败：{msg}"),
             ProviderError::Config(msg) => format!("账号配置有误：{msg}"),
+            ProviderError::Busy(msg) => format!("当前状态不允许：{msg}"),
         }
     }
 }
@@ -638,6 +657,24 @@ impl ProviderClient {
         }
     }
 
+    /// 更换公网 IP —— 能力为假时必须返回 `Unsupported`，不得发起请求。
+    ///
+    /// 返回 `(旧 IP, 新 IP, 静态 IP 名称)`。新 IP 可能为空：绑定后实例的
+    /// `publicIpAddress` 要过一会儿才刷新，调用方不能假设立即可读。
+    pub async fn rotate_ip(
+        &self,
+        instance_key: &str,
+        region: &str,
+        old_static_ip_name: Option<&str>,
+    ) -> Result<RotatedIp, ProviderError> {
+        match self {
+            ProviderClient::Aliyun(_) => Err(ProviderError::Unsupported("更换公网 IP")),
+            ProviderClient::Lightsail(c) => {
+                c.rotate_ip(instance_key, region, old_static_ip_name).await
+            }
+        }
+    }
+
     /// 电源操作 —— 能力为假时必须返回 `Unsupported`，不得发起请求。
     /// `stop_mode` 只在停机时有意义。
     ///
@@ -657,6 +694,15 @@ impl ProviderClient {
             ProviderClient::Lightsail(c) => c.set_power(instance_key, action, region).await,
         }
     }
+}
+
+/// 换 IP 的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RotatedIp {
+    pub old_ip: Option<String>,
+    /// 换完立即读到的 IP；为空表示实例还没刷新，采集器下一轮会拿到。
+    pub new_ip: Option<String>,
+    pub static_ip_name: String,
 }
 
 /// 账期。由 Provider 的计费口径决定，与面板时区无关。
