@@ -147,15 +147,12 @@ function quotaSection(account: AccountOverview, handlers: AccountCardHandlers): 
   if (pools.length > 0) {
     const notes = el('div', { class: 'pool-notes' })
     for (const pool of pools) {
-      // 已经花钱 / 按速度会花钱，都要比「接近阈值」更醒目 —— 这是账单问题，不是配额问题
-      const spent = pool.overage_spent_usd > 0
-      const projected = pool.overage_projected_usd > 0
-      const level = spent ? 'danger' : projected || (pool.percent ?? 0) >= 80 ? 'warn' : ''
+      const level = pool.over ? 'danger' : (pool.percent ?? 0) >= 80 ? 'warn' : ''
       notes.append(
         el('p', {
           class: `pool-note ${level ? `pool-note--${level}` : ''}`,
           'data-cap': 'region_pool',
-          text: spent || projected ? `⚠️ ${pool.note}` : pool.note,
+          text: pool.over ? `⚠️ ${pool.note}` : pool.note,
         }),
       )
     }
@@ -289,7 +286,28 @@ function instanceRow(
 
   const meta: string[] = [instance.region]
   if (instance.bundle_id) meta.push(instance.bundle_id)
+  // IPv4 会在停机再开机后变化；IPv6 是固定的，所以两者分开显示，
+  // 免得用户以为「IP 变了」意味着 IPv6 也变了。
   if (instance.public_ip) meta.push(instance.public_ip)
+  if (instance.public_ipv6) meta.push(`${instance.public_ipv6}（固定）`)
+
+  // 停机且支持电源操作：明确告诉用户开机后会拿到新 IP。
+  // 光帆停机后公网 IPv4 会被释放，开机重新分配 —— 这是个反直觉的点：
+  // 用户如果拿旧 IP 写了白名单或 DNS，开机后就失效了。
+  const ipNotice =
+    can(caps, 'instance_power') && !running && instance.public_ip
+      ? el('span', {
+          class: 'instance-hint',
+          'data-cap': 'power',
+          text: '开机后会分配新的 IPv4（IPv6 不变）',
+        })
+      : can(caps, 'instance_power') && !running
+        ? el('span', {
+            class: 'instance-hint',
+            'data-cap': 'power',
+            text: '已停机，开机后分配新的 IPv4',
+          })
+        : null
 
   return el(
     'div',
@@ -305,6 +323,7 @@ function instanceRow(
       can(caps, 'spot_keep_alive') && instance.spot
         ? el('span', { class: 'badge badge--muted', text: '抢占式' })
         : null,
+      ipNotice,
     ),
     actions.length > 0 ? el('div', { class: 'instance-actions' }, ...actions) : null,
   )

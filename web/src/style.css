@@ -540,6 +540,12 @@ p {
   flex-shrink: 0;
 }
 
+/* 停机后的 IP 提示：不抢眼，但必须看得见 —— 旧 IP 会失效 */
+.instance-hint {
+  color: var(--warning-text, #b45309);
+  font-size: 11px;
+}
+
 /* 区域套餐池旁注：一行提示，不是第二条配额 UI */
 .pool-notes {
   margin-top: 10px;

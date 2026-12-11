@@ -241,7 +241,12 @@ pub async fn execute(
             let power: crate::provider::PowerAction = (*action).into();
             runtime
                 .client
-                .set_power(instance_key, power, instance.stop_mode_enum())
+                .set_power(
+                    instance_key,
+                    power,
+                    &instance.region,
+                    instance.stop_mode_enum(),
+                )
                 .await
                 .map_err(|e| e.short())?;
 

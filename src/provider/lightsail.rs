@@ -33,8 +33,8 @@ use sha2::{Digest, Sha256};
 use worker::{Headers, Method, Request, RequestInit};
 
 use super::{
-    BillingPeriod, DiscoverOutcome, InstanceDescriptor, InstanceStatus, LedgerEntry, ProviderError,
-    QuotaScope, UsageReading,
+    BillingPeriod, DiscoverOutcome, InstanceDescriptor, InstanceStatus, LedgerEntry, PowerAction,
+    ProviderError, QuotaScope, UsageReading,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -721,6 +721,30 @@ impl LightsailClient {
         Ok(out)
     }
 
+    /// 电源操作：开机 / 停机。
+    ///
+    /// 光帆的额度用完后**不会自动停机**，而是按 GB 继续计费 ——
+    /// 所以停机是唯一能真正止损的动作，这也是它值得开启的原因。
+    ///
+    /// 关键语义：停机再开机后 **public IPv4 会变**（除非用户单独买了静态 IP），
+    /// IPv6 则保持不变。因此：
+    /// * 前端在停机状态必须提示「新 IP 将在开机后自动更新」；
+    /// * 这里**不做任何 IP 缓存**，一律以 `GetInstances` 的返回为准；
+    /// * DNS 联动若绑定的是 IPv4，开机后需要重新同步（由采集器自然完成）。
+    pub async fn set_power(
+        &self,
+        instance_key: &str,
+        action: PowerAction,
+        region: &str,
+    ) -> Result<(), ProviderError> {
+        let api = match action {
+            PowerAction::Start => "StartInstance",
+            PowerAction::Stop => "StopInstance",
+        };
+        let body = json!({ "instanceName": instance_key }).to_string();
+        self.call(region, api, &body).await.map(|_| ())
+    }
+
     /// 用户手动指定的额度优先于内置 bundle 表。
     fn apply_quota_override(&self, mut instance: InstanceDescriptor) -> InstanceDescriptor {
         if let Some(override_bytes) = self.config.instance_quota_overrides.get(&instance.key)
@@ -1381,6 +1405,35 @@ mod tests {
         );
         assert_eq!(sts.credential_scope, "20261210/us-east-1/sts/aws4_request");
         assert_ne!(sts.signature, lightsail.signature);
+    }
+
+    /// 停机 / 开机请求必须打到**实例所在区域**，且 body 用 `instanceName`。
+    ///
+    /// 光帆实例名只在区域内唯一：区域发错会得到一个「实例不存在」，
+    /// 用户看到的就是「按钮没反应」。
+    #[test]
+    fn power_requests_target_the_instance_region() {
+        let client = LightsailClient::for_test();
+        for (action, api) in [
+            (PowerAction::Stop, "Lightsail_20161128.StopInstance"),
+            (PowerAction::Start, "Lightsail_20161128.StartInstance"),
+        ] {
+            let name = match action {
+                PowerAction::Start => "StartInstance",
+                PowerAction::Stop => "StopInstance",
+            };
+            let body = json!({ "instanceName": "web-1" }).to_string();
+            let signed = client.build_request("ap-southeast-2", name, &body, 1_796_083_200_000);
+            assert_eq!(signed.url, "https://lightsail.ap-southeast-2.amazonaws.com/");
+            assert!(
+                signed
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "x-amz-target" && v == api),
+                "应调用 {api}"
+            );
+            assert_eq!(signed.body, r#"{"instanceName":"web-1"}"#);
+        }
     }
 
     #[test]

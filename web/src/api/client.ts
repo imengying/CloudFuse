@@ -176,14 +176,6 @@ export interface RegionPool {
   percent: number | null
   /** 池已超额：此时超额费已产生，与单实例是否超限无关。 */
   over: boolean
-  /** 超额单价（USD / GB）。 */
-  usd_per_gb: number
-  /** 单价是否对该区域精确匹配；`false` 表示用了兜底价。 */
-  price_exact: boolean
-  /** 已产生的超额费用（USD）。 */
-  overage_spent_usd: number
-  /** 按当前速度外推到月末的预估超额费用（USD）。 */
-  overage_projected_usd: number
   /** 后端生成的旁注文案，前端直接显示。 */
   note: string
 }

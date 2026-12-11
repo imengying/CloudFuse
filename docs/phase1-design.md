@@ -506,7 +506,7 @@ GROUP BY i.region;
 | `balance_query` | ✅ | ❌ | 光帆无账户余额概念 |
 | `instance_power`（开/关/重启） | ✅ | ❌ | **强制关闭** |
 | `scheduled_power`（定时/Cron 开关机） | ✅ | ❌ | **强制关闭**，前端不渲染 CronEditor |
-| `threshold_stop`（阈值自动停机） | ✅ | ❌ | 阈值仅告警 |
+| `threshold_stop`（阈值自动停机） | ✅ | ✅ | 光帆额度用完后继续计费，停机是唯一止损手段 |
 | `threshold_dns_withdraw`（阈值摘 DNS） | ✅ | ✅ | AWS 的「熔断」只能落在这里 |
 | `spot_keep_alive`（抢占式保活） | ✅ | ❌ | |
 | `dns_linkage` | ✅ 跟随运行状态 | ✅ 跟随阈值状态 | 语义不同，见 §5.4 |
@@ -832,8 +832,8 @@ AWS 侧无重试预算放大（仅对 `ServiceException` / 429 重试 1 次，�
 | --- | --- | --- | --- |
 | 1 | 新增账号 | 只有「添加阿里云账号」 | 先选厂商卡片（阿里云 / AWS 光帆），表单字段由 `/api/v1/providers` 的 `credential_fields` + `config_fields` 驱动 |
 | 2 | 账号表单-阿里云 | 站点、地域、AK、实例 ID、阈值、停机模式、定时、Cron | 保留全部；但「地域/实例」二列改为「绑定实例」选择器 |
-| 3 | 账号表单-AWS | — | 区域多选（chips，1~8）、AK/Secret/SessionToken、默认阈值；**不渲染**余额、停机模式、定时、Cron、保活 |
-| 4 | 账号卡片 | 单实例、账号级进度条 | `quota_scope=account`：单条进度条；`quota_scope=instance`：每个实例一条 + 顶部「区域计费池」汇总条 |
+| 3 | 账号表单-AWS | — | 区域多选（chips，1~8）、AK/Secret/SessionToken、默认阈值；**不渲染**余额、定时、Cron、保活（停机与超限停机可用） |
+| 4 | 账号卡片 | 单实例、账号级进度条 | `quota_scope=account`：单条进度条；`quota_scope=instance`：每个实例一条 + 实例条旁的池旁注（不是第二条进度条） |
 | 5 | 卡片操作栏 | 启动/停止/保活/详情 | 按 `caps.instance_power` / `scheduled_power` / `spot_keep_alive` / `balance_query` 逐个渲染，未开启的能力**不生成 DOM** |
 | 6 | 顶部指标 | 本月流量 / 余额 / 实例运行数 / 告警 | 本月流量 / 占用最高的额度 / 告警中 / 实例数；余额格仅在**至少一个账号**支持余额时出现 |
 | 7 | 历史弹窗 | 单账号曲线 | 增加 subject 选择器（账号 / 实例），配额参考线，`period_label` 注释；`usage_split_in_out` 为真时显示入/出堆叠 |
@@ -901,15 +901,15 @@ AccountCard
 | `aws_lightsail` | 阈值触发（本账期首次） | 摘除该实例的 A 记录，使流量从边缘侧断流；用户可在下个账期或手动恢复 |
 | 共同 | 连续 2 次确认实例不存在 | 摘除并记 `dns_records.desired_state='withdrawn'` |
 
-AWS 没有停机能力，「熔断」只剩 DNS 这一条真实可执行的路径，因此把
 `withdraw_dns` 做成 `over_limit_action` 的合法枚举值（而不是塞在 `dns_enabled` 里），
-让用户明确知道超限时的后果。
+让用户明确知道超限时的后果。光帆现在也支持 `stop_and_notify`，但两者是**独立**策略：
+用户可以「只断流不关机」（DNS 摘除）或「直接关机止损」。
 
 ### 5.5 前端测试（回归）
 
 - 冻结两个 fixture：`aliyunAccount`（全能力）与 `lightsailAccount`（精简能力）。
-- 断言：渲染 `lightsailAccount` 后，`document.querySelectorAll('[data-cap="power"], [data-cap="balance"], [data-cap="schedule"]')`
-  长度为 0，且不存在 `textContent` 含「停机」「Cron」「余额」的控件。
+- 断言：渲染 `lightsailAccount` 后，`[data-cap="balance"]` 与 `[data-cap="schedule"]` 长度为 0，
+  且不存在含「Cron」「余额」的控件；但电源按钮**必须**存在（光帆支持启停）。
 - 断言：`AccountForm` 对 `aws_lightsail` 提交的 payload 不含 `stop_mode` 等字段
   （用 `data-testid` 抓提交回调的参数）。
 - 断言：`REQUIRED_CAPABILITY_KEYS` 与 `GET /api/v1/providers` 返回的 key 集合一致。
@@ -998,11 +998,12 @@ AWS 没有停机能力，「熔断」只剩 DNS 这一条真实可执行的路�
   因为 ID 要等 probe 才知道，`INSERT` 时的部分唯一索引拦不住，重复接入改为
   「校验任务失败 + 自动停用新账号」，避免同一账号被两处采集、重复告警。
 - **出站请求**：`global_fetch_strictly_public` 兼容标志（沿袭 CDT），避免误命中同账号私有来源。
-- **超额费用提示**：光帆套餐额度用完后不停机，而是按 GB 计费 —— 这是本项目最想防的账单风险。
-  单价按区域差别很大（悉尼 $0.17/GB 约为美东 $0.09 的近两倍），故 `provider/pricing.rs`
-  维护区域价目表，表中未收录的区域回落到 $0.09 并标记 `price_exact = false`（文案注明「按默认价」）。
-  估算同时给出「已产生费用」与「按当前速度外推到月末」——后者才是真正能提前止损的预警；
-  账期过去不足 5% 时不做外推，避免用一小时数据放大噪声。
+- **光帆停机与换 IP**：套餐额度用完后 AWS 不停机、按 GB 继续计费，因此开启 `instance_power`
+  与 `threshold_stop`。停机释放公网 IPv4、开机重新分配，**IPv6 固定不变** ——
+  前端在停机状态提示「开机后会分配新的 IPv4」，采集始终以 `GetInstances` 的返回为准，
+  不缓存 IP，因此换 IP 会自动反映到卡片与 DNS 收敛。
+- **每日历史**：`usage_history` 的 `day` 桶锚点是**当天零点**（不是账期首日），
+  存的是账期内累计值，因此每天一个点、曲线单调不减；跨天产生新点而不是覆盖。
 - **登录**：Turnstile 可选；固定失败延迟 + 常量时间比较 + IP 桶限流（沿袭 CDT）。
 - **观测**：`invocation_logs = false`，只保留应用 error 日志；排障时在设置里临时改级别。
 
@@ -1016,8 +1017,8 @@ AWS 没有停机能力，「熔断」只剩 DNS 这一条真实可执行的路�
 2. **Lightsail 配额口径**：官方额度是**区域内套餐额度之和**，因此我设计为
    「实例条（展示）+ 区域池条（计费真相）」并列。若你只想要实例条，我可以去掉区域汇总，
    但用户可能对「单实例 100% 却没被收费」产生误解。
-3. **AWS 的阈值动作**：建议 `notify_only` / `withdraw_dns` 二选一（停机不可用）。
-   若你认为 AWS 也应有 `stop_and_notify`（那就必须放开停机能力），请明确，我不会擅自放开。
+3. **AWS 的阈值动作**：`notify_only` / `stop_and_notify` / `withdraw_dns` 三选一，
+   已放开停机能力（光帆额度用完后继续计费，不停机就会一直烧钱）。
 4. **阿里云「抢占式保活」是否保留**：CDT 的 `spot_keep_alive` 逻辑复杂度不低，
    与核心「流量监控 + 熔断」关系较弱。建议**保留能力位**但阶段二再实现。
 5. **加密算法**：需求写 AES-GCM，参考项目用 XChaCha20Poly1305。我按需求用 AES-256-GCM。

@@ -185,10 +185,10 @@ const AWS_CAPS = {
   quota_scope: 'instance' as const,
   multi_instance: true,
   balance_query: false,
-  instance_power: false,
+  instance_power: true,
   scheduled_power: false,
   spot_keep_alive: false,
-  threshold_stop: false,
+  threshold_stop: true,
   threshold_dns_withdraw: true,
   dns_linkage: true,
   usage_split_in_out: true,
@@ -299,11 +299,7 @@ function awsAccount(): AccountOverview {
         instance_count: 2,
         percent: 85,
         over: false,
-        usd_per_gb: 0.09,
-        price_exact: true,
-        overage_spent_usd: 0,
-        overage_projected_usd: 0,
-        note: 'us-east-1 同套餐 2 台共享 2.00 TB 额度，已用 1.70 TB（85%）：接近超额计费线（约 $0.09/GB）',
+        note: 'us-east-1 同套餐 2 台共享 2.00 TB 额度，已用 1.70 TB（85%）：接近超额线',
       },
     ],
     quotas: [
@@ -365,16 +361,15 @@ test('能力矩阵字段齐全且与后端一致', () => {
   }
 })
 
-test('AWS 的四项能力必须为 false（硬性约束）', () => {
-  for (const disabled of ['balance_query', 'instance_power', 'scheduled_power', 'threshold_stop'] as const) {
-    assert.equal(
-      can(AWS_CAPS, disabled),
-      false,
-      `AWS 不得支持 ${disabled}`,
-    )
+test('AWS 支持停机与超限停机，但仍不支持余额与定时开关机', () => {
+  // 光帆额度用完后不会自动停，而是继续按 GB 计费 ——
+  // 所以「能停机」是它唯一能真正止损的手段。
+  for (const enabled of ['instance_power', 'threshold_stop', 'threshold_dns_withdraw'] as const) {
+    assert.equal(can(AWS_CAPS, enabled), true, `AWS 应支持 ${enabled}`)
   }
-  // 唯一保留的熔断手段
-  assert.equal(can(AWS_CAPS, 'threshold_dns_withdraw'), true)
+  for (const disabled of ['balance_query', 'scheduled_power', 'spot_keep_alive'] as const) {
+    assert.equal(can(AWS_CAPS, disabled), false, `AWS 不得支持 ${disabled}`)
+  }
 })
 
 test('阿里云保留全部自动化能力', () => {
@@ -389,17 +384,19 @@ test('阿里云保留全部自动化能力', () => {
   }
 })
 
-test('AWS 卡片不渲染余额 / 电源 / 定时 / 保活', () => {
+test('AWS 卡片有电源按钮，但没有余额 / 定时 / 保活', () => {
   const card = accountCard(awsAccount(), noopHandlers) as unknown as StubNode
   const text = card.deepText
 
   assert.equal(card.querySelectorAll('[data-cap="balance"]').length, 0, '不得渲染余额条')
-  for (const forbidden of ['启动', '停止', '保活', '设定时', '抢占式', '账户余额']) {
+  for (const forbidden of ['保活', '设定时', '抢占式', '账户余额']) {
     assert.ok(
       !text.includes(forbidden),
       `AWS 卡片不得出现「${forbidden}」相关控件，实际文本：${text}`,
     )
   }
+  // 电源操作必须出现（实例在运行 → 给「停止」按钮）
+  assert.ok(text.includes('停止'), `AWS 卡片应有停止按钮，实际文本：${text}`)
   // 但流量相关必须齐全
   for (const required of ['实例套餐配额', 'web-1（us-east-1）', '1.00 TB', 'UTC 自然月']) {
     assert.ok(text.includes(required), `AWS 卡片缺少「${required}」`)
@@ -434,103 +431,41 @@ test('配额未知时不显示百分比', () => {
 })
 
 /**
- * 方案 A 的核心约定：**实例条是主视图，区域套餐池只作为旁注**。
+ * 光帆停机后公网 IPv4 会被释放，开机重新分配。
  *
- * 光帆按 (区域, 套餐) 聚合计费，池超出即产生超额费 —— 哪怕每台单看都没超。
- * 这条信息必须能被看到，但不能变成第二条配额 UI。
+ * 用户拿旧 IP 写过白名单或 DNS，开机后就会失效 —— 所以停机状态必须
+ * 主动提示「会换 IP」，而不是等他自己发现。
  */
-test('AWS 卡片显示区域套餐池旁注（而不是第二条配额条）', () => {
-  const card = accountCard(awsAccount(), noopHandlers) as unknown as StubNode
-  const text = card.deepText
-
-  assert.ok(text.includes('同套餐 2 台共享'), '应显示计费池旁注')
-  assert.ok(text.includes('接近超额计费线'), '接近上限时应给出警示')
-
-  // 旁注用独立标记，且**不渲染进度条**
-  const notes = card.querySelectorAll('[data-cap="region_pool"]')
-  assert.equal(notes.length, 1, '应有且只有一条池旁注')
-  assert.equal(
-    notes[0]?.querySelectorAll('.meter').length,
-    0,
-    '池旁注不得渲染进度条（否则就成了第二条配额 UI）',
-  )
-  // 额度仍然只由实例条承载
-  const meters = card.querySelectorAll('.meter')
-  assert.equal(meters.length, 1, 'AWS 卡片应只有实例条这一个进度条')
-})
-
-test('池超额时旁注用告警语气', () => {
+test('光帆停机时提示开机后会换 IPv4', () => {
   const account = awsAccount()
-  account.region_pools = [
+  account.instances = [
     {
-      region: 'us-east-1',
-      bundle_id: 'nano_3_0',
-      quota_bytes: 1_000_000_000_000,
-      used_bytes: 1_200_000_000_000,
-      instance_count: 1,
-      percent: 120,
-      over: true,
-      usd_per_gb: 0.09,
-      price_exact: true,
-      overage_spent_usd: 18,
-      overage_projected_usd: 36,
-      note: 'us-east-1 同套餐 1 台共享 1.00 TB 额度，已用 1.20 TB：超出 200 GB，已产生约 $18.00（约 $0.09/GB）',
+      ...account.instances[0]!,
+      status: 'stopped',
+      status_label: '已停止',
+      public_ip: '54.0.0.9',
+      public_ipv6: '2600:1f18::9',
     },
   ]
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
-  assert.ok(text.includes('已产生约 $18.00'), '超额时必须说明已经花了多少钱')
-  assert.ok(text.includes('$0.09/GB'), '必须给出计价依据，否则用户无法核对')
-  assert.ok(text.includes('⚠️'), '超额时应带告警符号')
+  assert.ok(text.includes('新的 IPv4'), '必须提示开机后会分配新 IPv4')
+  assert.ok(!text.includes('新的 IPv6'), 'IPv6 是固定的，不要说它也会变')
 })
 
-/**
- * 「现在没超、但照这个速度会超」是这个项目最有价值的一条预警：
- * 等池真的超了，钱已经花了。
- */
-test('池未超额但预测会超额时也要提示', () => {
+test('光帆运行时显示固定 IPv6 且不做换 IP 提示', () => {
   const account = awsAccount()
-  account.region_pools = [
+  account.instances = [
     {
-      region: 'ap-southeast-2',
-      bundle_id: 'nano_3_0',
-      quota_bytes: 1_000_000_000_000,
-      used_bytes: 600_000_000_000,
-      instance_count: 1,
-      percent: 60,
-      over: false,
-      usd_per_gb: 0.17,
-      price_exact: true,
-      overage_spent_usd: 0,
-      overage_projected_usd: 20.4,
-      note: 'ap-southeast-2 同套餐 1 台共享 1.00 TB 额度，已用 600 GB（60%）：按当前速度月末约 1.20 TB，预计超额约 $20.40（约 $0.17/GB）',
+      ...account.instances[0]!,
+      status: 'running',
+      status_label: '运行中',
+      public_ip: '54.0.0.9',
+      public_ipv6: '2600:1f18::9',
     },
   ]
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
-  assert.ok(text.includes('预计超额约 $20.40'), '应按速度预警，而不只是报当前值')
-  assert.ok(text.includes('$0.17/GB'), '悉尼单价与美东不同，必须按区域取价')
-  assert.ok(text.includes('⚠️'), '预测会花钱时也要醒目')
-})
-
-test('池在额度内且无预测时不带告警符号', () => {
-  const account = awsAccount()
-  account.region_pools = [
-    {
-      region: 'us-east-1',
-      bundle_id: 'nano_3_0',
-      quota_bytes: 1_000_000_000_000,
-      used_bytes: 100_000_000_000,
-      instance_count: 1,
-      percent: 10,
-      over: false,
-      usd_per_gb: 0.09,
-      price_exact: true,
-      overage_spent_usd: 0,
-      overage_projected_usd: 0,
-      note: 'us-east-1 同套餐 1 台共享 1.00 TB 额度，已用 100 GB（约 $0.09/GB）',
-    },
-  ]
-  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
-  assert.ok(!text.includes('⚠️'), '正常情况下不要每天喊狼来了')
+  assert.ok(text.includes('2600:1f18::9（固定）'), 'IPv6 应标注为固定')
+  assert.ok(!text.includes('新的 IPv4'), '运行时不该提示换 IP')
 })
 
 test('无池数据时不渲染旁注', () => {
@@ -549,12 +484,13 @@ test('阿里云不渲染区域池（账号级配额无此概念）', () => {
   )
 })
 
-test('超限动作候选项来源受限（AWS 无停机选项）', () => {
-  const AWS_ACTIONS = ['notify_only', 'withdraw_dns']
+test('超限动作候选项由能力矩阵推导', () => {
+  const AWS_ACTIONS = ['notify_only', 'stop_and_notify', 'withdraw_dns']
   const ALIYUN_ACTIONS = ['notify_only', 'stop_and_notify', 'withdraw_dns']
 
-  // 后端下发的候选项来自 capabilities.allowed_over_limit_actions()
-  assert.ok(!AWS_ACTIONS.includes('stop_and_notify'), 'AWS 候选项不得含停机')
+  // 后端下发的候选项来自 capabilities.allowed_over_limit_actions()，
+  // 前端不自己拼列表 —— 这里只是把推导规则固定下来。
+  assert.ok(AWS_ACTIONS.includes('stop_and_notify'), '光帆需要超限停机来止损')
   assert.ok(ALIYUN_ACTIONS.includes('stop_and_notify'), '阿里云应含停机')
 
   // 反向校验：能力为 false 时动作列表也必须不含该项

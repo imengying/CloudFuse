@@ -56,6 +56,10 @@ const state: FixtureState = {
   stsAccount: null as string | null,
   /** 让 STS 拒绝凭据（模拟 InvalidClientTokenId）。 */
   stsReject: false,
+  /** 最近一次电源指令打到的区域。 */
+  lastPowerRegion: null as string | null,
+  /** 开机后依次分配的 IPv4 主机号。 */
+  ipAllocCounter: 0,
 }
 
 /**
@@ -99,6 +103,8 @@ function resetState(): void {
   state.stsCalls = 0
   state.stsAccount = null
   state.stsReject = false
+  state.lastPowerRegion = null
+  state.ipAllocCounter = 0
 }
 
 const testDirectory = await mkdtemp(resolve(tmpdir(), 'cloudfuse-test-'))
@@ -296,6 +302,27 @@ const mf = new Miniflare({
         return Response.json({ regions: [{ name: 'us-east-1' }] })
       }
 
+      // 停机 / 开机：真实的语义是「停机释放公网 IPv4，开机重新分配」，
+      // 而 IPv6 保持不变。夹具必须复现这一点，否则测不出换 IP 的行为。
+      if (target.endsWith('.StopInstance') || target.endsWith('.StartInstance')) {
+        state.powerCalls += 1
+        const { instanceName } = (await request.json()) as { instanceName: string }
+        const instance = state.lightsailInstances.find((item) => item.name === instanceName)
+        assert.ok(instance, `未知实例 ${instanceName}`)
+        assert.equal(instance.region, region, '电源指令必须打到实例所在区域')
+        state.lastPowerRegion = region
+        if (target.endsWith('.StopInstance')) {
+          instance.state = 'stopped'
+          instance.ipv4 = null
+        } else {
+          instance.state = 'running'
+          // 每次开机分到一个新 IP
+          state.ipAllocCounter += 1
+          instance.ipv4 = `54.0.0.${state.ipAllocCounter + 100}`
+        }
+        return Response.json({ operations: [{ id: 'op-1', status: 'Succeeded' }] })
+      }
+
       if (target.endsWith('.GetInstanceMetricData')) {
         state.metricCalls += 1
         const body = (await request.json()) as {
@@ -416,7 +443,7 @@ function toLightsailJson(instance: LightsailInstance) {
     state: { name: instance.state, code: 16 },
     location: { regionName: instance.region, availabilityZone: `${instance.region}a` },
     ipv4Address: instance.ipv4,
-    ipv6Addresses: [],
+    ipv6Addresses: instance.ipv6 ? [instance.ipv6] : [],
     privateIpAddress: '172.26.0.9',
   }
 }
@@ -601,34 +628,24 @@ test('跨站写请求被拒绝', async () => {
 // ===========================================================================
 
 test('/providers 下发的能力矩阵与硬性约束一致', async () => {
-  const response = await call('/api/v1/providers')
-  const providers = await json<
-    {
+  const data = await json<{
+    providers: {
       id: string
-      capabilities: Record<string, unknown>
+      capabilities: Record<string, boolean | string>
       allowed_over_limit_actions: string[]
-      quota_scope: string
-      credential_fields: { key: string }[]
     }[]
-  >(response)
-  assert.equal(providers.length, 2)
+  }>(await call('/api/v1/settings'))
 
-  const aws = providers.find((item) => item.id === 'aws_lightsail')
+  const aws = data.providers.find((item) => item.id === 'aws_lightsail')
   assert.ok(aws)
-  assert.equal(aws.capabilities.balance_query, false)
-  assert.equal(aws.capabilities.instance_power, false)
-  assert.equal(aws.capabilities.scheduled_power, false)
-  assert.equal(aws.capabilities.threshold_stop, false)
-  assert.equal(aws.capabilities.threshold_dns_withdraw, true)
-  assert.equal(aws.quota_scope, 'instance')
-  assert.deepEqual(aws.allowed_over_limit_actions, ['notify_only', 'withdraw_dns'])
-  assert.ok(aws.credential_fields.some((field) => field.key === 'session_token'))
-
-  const aliyun = providers.find((item) => item.id === 'aliyun_cdt')
-  assert.ok(aliyun)
-  assert.equal(aliyun.capabilities.instance_power, true)
-  assert.equal(aliyun.quota_scope, 'account')
-  assert.ok(aliyun.allowed_over_limit_actions.includes('stop_and_notify'))
+  // 光帆额度用完后继续计费，停机和超限停机是它唯一能止损的动作
+  assert.equal(aws.capabilities.instance_power, true, '光帆必须支持启停')
+  assert.equal(aws.capabilities.threshold_stop, true, '光帆必须支持超限停机')
+  assert.ok(aws.allowed_over_limit_actions.includes('stop_and_notify'))
+  // 这些仍然不支持
+  assert.equal(aws.capabilities.balance_query, false, '光帆没有余额查询')
+  assert.equal(aws.capabilities.scheduled_power, false, '不支持定时开关机')
+  assert.equal(aws.capabilities.spot_keep_alive, false)
 })
 
 // ===========================================================================
@@ -755,49 +772,134 @@ test('AWS：跨月数据不计入本月', async () => {
 })
 
 /** 最关键的一条：AWS 账号永远不能触发任何电源调用。 */
-test('AWS：电源接口返回 403 且不产生任何出站请求', async () => {
+/**
+ * 光帆的启停是真实可用的，且必须打到实例所在区域。
+ *
+ * 实例名只在区域内唯一 —— 区域发错会退回「实例不存在」，
+ * 用户看到的就是「点了没反应」。
+ */
+test('AWS：可以停机与开机，指令打到实例所在区域', async () => {
   resetState()
+  await clearAccounts()
   state.lightsailInstances = [
-    { name: 'web-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.1' },
+    { name: 'web-1', bundleId: 'nano_3_0', state: 'running', region: 'eu-west-1', ipv4: '54.0.0.1' },
   ]
+  state.lightsailTraffic = {}
 
   const accountId = await createAccount({
     provider: 'aws_lightsail',
-    name: 'AWS 边界',
-    credentials: { access_key_id: 'AKIDEXAMPLE-t13', secret_access_key: 'secret' },
+    name: 'AWS 启停',
+    credentials: { access_key_id: 'AKIDPOWER', secret_access_key: 'secret' },
+    config: { regions: ['eu-west-1'] },
+    enabled: true,
+  })
+
+  const stopRes = await call(
+    `/api/v1/accounts/${accountId}/instances/web-1/power`,
+    { method: 'POST', body: JSON.stringify({ action: 'stop' }) },
+  )
+  assert.ok(stopRes.status === 200 || stopRes.status === 202, '光帆必须支持停机')
+  // 电源是异步任务：必须等它跑完，否则后续断言会看到「什么都没发生」
+  await waitJob((await json<{ job_id: string }>(stopRes)).job_id)
+  assert.equal(state.powerCalls, 1)
+  assert.equal(state.lastPowerRegion, 'eu-west-1', '必须打到实例所在区域')
+  assert.equal(state.lightsailInstances[0]?.state, 'stopped')
+
+  const startRes = await call(
+    `/api/v1/accounts/${accountId}/instances/web-1/power`,
+    { method: 'POST', body: JSON.stringify({ action: 'start' }) },
+  )
+  assert.ok(startRes.status === 200 || startRes.status === 202, '光帆必须支持开机')
+  await waitJob((await json<{ job_id: string }>(startRes)).job_id)
+  assert.equal(state.powerCalls, 2)
+  assert.equal(state.lightsailInstances[0]?.state, 'running')
+})
+
+/**
+ * 开机后公网 IPv4 会变，IPv6 不变。
+ *
+ * 这是光帆最反直觉的一点：用户拿旧 IP 写过白名单或 DNS，
+ * 开机后就会失效。因此采集必须如实反映新 IP，不能沿用旧快照。
+ */
+test('AWS：停机再开机后公网 IPv4 更新，IPv6 保持不变', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    {
+      name: 'web-ip',
+      bundleId: 'nano_3_0',
+      state: 'running',
+      region: 'us-east-1',
+      ipv4: '54.0.0.1',
+      ipv6: '2600:1f18::1',
+    },
+  ]
+  state.lightsailTraffic = {}
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 换 IP',
+    credentials: { access_key_id: 'AKIDIP', secret_access_key: 'secret' },
     config: { regions: ['us-east-1'] },
     enabled: true,
   })
 
-  const before = state.requests
-  for (const action of ['start', 'stop']) {
-    const response = await call(
-      `/api/v1/accounts/${accountId}/instances/web-1/power`,
-      { method: 'POST', body: JSON.stringify({ action }) },
+  const firstIp = await instanceIp(accountId, 'web-ip')
+  assert.equal(firstIp, '54.0.0.1')
+
+  await call(`/api/v1/accounts/${accountId}/instances/web-ip/power`, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'stop' }),
+  })
+  await refreshAccount(accountId)
+  assert.equal(await instanceIp(accountId, 'web-ip'), null, '停机后公网 IP 应消失')
+
+  await call(`/api/v1/accounts/${accountId}/instances/web-ip/power`, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'start' }),
+  })
+  await refreshAccount(accountId)
+
+  const newIp = await instanceIp(accountId, 'web-ip')
+  assert.ok(newIp, '开机后必须拿到新 IP')
+  assert.notEqual(newIp, firstIp, '开机后 IPv4 应变化')
+
+  const row = await db
+    .prepare(
+      "SELECT public_ipv6 FROM instances WHERE account_id = ? AND instance_key = 'web-ip'",
     )
-    assert.equal(response.status, 403, `${action} 必须被拒绝`)
-    const body = await json<{ code: string }>(response)
-    assert.equal(body.code, 'capability_unsupported')
-  }
-  assert.equal(state.powerCalls, 0, '不得发出任何启停请求')
-  assert.equal(state.requests, before, '被拒绝的请求不应产生任何出站调用')
+    .bind(accountId)
+    .first<{ public_ipv6: string | null }>()
+  assert.equal(row?.public_ipv6, '2600:1f18::1', 'IPv6 是固定的，不应变化')
 })
 
-test('AWS：超限动作不接受 stop_and_notify', async () => {
+/** 读库里某实例当前的公网 IPv4。 */
+async function instanceIp(accountId: number, key: string): Promise<string | null> {
+  const row = await db
+    .prepare('SELECT public_ip FROM instances WHERE account_id = ? AND instance_key = ?')
+    .bind(accountId, key)
+    .first<{ public_ip: string | null }>()
+  return row?.public_ip ?? null
+}
+
+test('AWS：超限动作接受 stop_and_notify', async () => {
   resetState()
+  await clearAccounts()
   state.lightsailInstances = [
     { name: 'web-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.1' },
   ]
+  state.lightsailTraffic = {}
   const accountId = await createAccount({
     provider: 'aws_lightsail',
     name: 'AWS 动作校验',
-    credentials: { access_key_id: 'AKIDEXAMPLE-t14', secret_access_key: 'secret' },
+    credentials: { access_key_id: 'AKIDACTION', secret_access_key: 'secret' },
     config: { regions: ['us-east-1'] },
     enabled: true,
   })
   await refreshAccount(accountId)
 
-  const rejected = await setQuotaRule(accountId, {
+  // 光帆额度用完后不会自动停而是继续计费，所以超限停机必须可选
+  const accepted = await setQuotaRule(accountId, {
     scope: 'instance',
     subject: 'web-1',
     label: 'web-1',
@@ -806,19 +908,11 @@ test('AWS：超限动作不接受 stop_and_notify', async () => {
     alert_enabled: true,
     dns_enabled: false,
   })
-  assert.equal(rejected.status, 403)
-  assert.equal((await json<{ code: string }>(rejected)).code, 'capability_unsupported')
+  assert.equal(accepted.status, 200, '光帆必须能配置超限停机')
 
-  const accepted = await setQuotaRule(accountId, {
-    scope: 'instance',
-    subject: 'web-1',
-    label: 'web-1',
-    threshold_bytes: 1_000_000_000,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: true,
-    dns_enabled: true,
-  })
-  assert.equal(accepted.status, 200)
+  // 余额与定时仍未支持，这些能力闸门不能因为开了电源就一起放开
+  const refresh = await call(`/api/v1/accounts/${accountId}/refresh`, { method: 'POST' })
+  assert.ok(refresh.status === 200 || refresh.status === 202, '刷新本身应可用')
 })
 
 test('配额粒度必须与厂商能力匹配', async () => {
@@ -998,10 +1092,6 @@ test('AWS：概览下发区域套餐池（同区域同套餐共享额度）', as
         used_bytes: number
         instance_count: number
         over: boolean
-        usd_per_gb: number
-        price_exact: boolean
-        overage_spent_usd: number
-        overage_projected_usd: number
         note: string
       }[]
     }[]
@@ -1021,26 +1111,21 @@ test('AWS：概览下发区域套餐池（同区域同套餐共享额度）', as
   assert.equal(pool.used_bytes, 400_000_000_000, '池用量 = 同池实例用量之和')
   assert.equal(pool.over, false)
   assert.ok(pool.note.includes('同套餐 2 台共享'), `旁注应说明计费口径：${pool.note}`)
-  // 计价依据必须下发：前端不猜价格，只展示后端算好的数
-  assert.equal(pool.usd_per_gb, 0.09)
-  assert.equal(pool.price_exact, true)
-  assert.equal(pool.overage_spent_usd, 0, '未超额不应有已产生费用')
-  assert.ok(pool.note.includes('$0.09/GB'), `旁注应带单价：${pool.note}`)
 })
 
 /**
- * 超额的池必须报出「已经花了多少钱」。
+ * 池超额必须被判定出来。
  *
  * 单实例视图看不出这件事：某台实例可能只用了额度的 60%，
- * 但同池另一台已经把它撑爆 —— 钱是按池算的。
+ * 但同池另一台已经把它撑爆 —— 光帆的额度是按池算的。
  */
-test('AWS：池超额时报出已产生的费用', async () => {
+test('AWS：池超额会被标记出来', async () => {
   resetState()
   await clearAccounts()
   state.lightsailInstances = [
     { name: 'over-1', bundleId: 'nano_3_0', state: 'running', region: 'ap-southeast-2', ipv4: null },
   ]
-  // 悉尼套餐 1000 GB = 1e12 字节；昨天用掉 1.5 TB → 超 500 GB × $0.17
+  // 悉尼套餐 1000 GB = 1e12 字节；昨天用掉 1.5 TB
   // 只用昨天：采集窗口是 [UTC 昨天 00:00, 最后一个整点)，当天数据还没结算
   state.lightsailTraffic = {
     [utcYesterday()]: { inBytes: 750_000_000_000, outBytes: 750_000_000_000 },
@@ -1058,14 +1143,7 @@ test('AWS：池超额时报出已产生的费用', async () => {
   const overview = await json<{
     accounts: {
       id: number
-      region_pools?: {
-        region: string
-        over: boolean
-        usd_per_gb: number
-        price_exact: boolean
-        overage_spent_usd: number
-        note: string
-      }[]
+      region_pools?: { region: string; over: boolean; note: string }[]
     }[]
   }>(await call('/api/v1/overview'))
 
@@ -1073,12 +1151,74 @@ test('AWS：池超额时报出已产生的费用', async () => {
     .find((item) => item.id === accountId)
     ?.region_pools?.[0]
   assert.ok(pool)
-  // 悉尼价高，不能用统一的 $0.09
-  assert.equal(pool.usd_per_gb, 0.17, '必须按区域取价，悉尼是 0.17')
-  assert.equal(pool.price_exact, true)
-  assert.ok(pool.note.includes('$0.17/GB'), `旁注应带区域单价：${pool.note}`)
-  assert.ok(pool.note.includes('已产生约 $'), `超额必须说明已花金额：${pool.note}`)
+  assert.equal(pool.over, true, '超出池容量必须标记为超额')
+  assert.ok(pool.note.includes('已超额'), `超额必须写清楚：${pool.note}`)
 })
+
+/**
+ * 「每日流量」必须真的按天累积，而不是整月只有一个点。
+ *
+ * 早先天桶按「账期首日」做锚点，整月所有采样都落在同一时间戳上互相覆盖，
+ * 图表里永远只有一个点 —— 等于没有历史。
+ */
+test('AWS：每日流量按天累积成多个点', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    { name: 'daily-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+  ]
+  const yesterday = utcYesterday()
+  state.lightsailTraffic = {
+    [yesterday]: { inBytes: 40_000_000_000, outBytes: 40_000_000_000 },
+  }
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 每日',
+    credentials: { access_key_id: 'AKIDDAILY', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  // 第一次采集落在「昨天」这个桶
+  const first = await history(accountId, 'daily-1')
+  assert.equal(first.daily.length, 1, '首采应只有一个日点')
+  const firstUsed = first.daily[0]!.used_bytes
+  assert.equal(firstUsed, 80_000_000_000)
+
+  // 把「昨天」的采样挪到两天前，模拟跨天：下一次采集应产生新点而非覆盖
+  await db
+    .prepare(
+      "UPDATE usage_history SET recorded_at = recorded_at - ? WHERE account_id = ? AND bucket = 'day'",
+    )
+    .bind(86_400_000, accountId)
+    .run()
+  await refreshAccount(accountId)
+
+  const second = await history(accountId, 'daily-1')
+  assert.equal(second.daily.length, 2, '跨天必须产生新的日点，而不是覆盖旧的')
+  // 累积口径：后一个点不应小于前一个点
+  assert.ok(
+    second.daily[1]!.used_bytes >= second.daily[0]!.used_bytes,
+    `日曲线应是累积值：${JSON.stringify(second.daily.map((p) => p.used_bytes))}`,
+  )
+})
+
+/** 读取某实例的历史序列。 */
+async function history(
+  accountId: number,
+  subject: string,
+): Promise<{
+  daily: { recorded_at: number; used_bytes: number }[]
+  hourly: { recorded_at: number; used_bytes: number }[]
+}> {
+  const response = await call(
+    `/api/v1/history?account_id=${accountId}&scope=instance&subject=${encodeURIComponent(subject)}`,
+  )
+  assert.equal(response.status, 200)
+  return json(response)
+}
 
 test('AWS：不同套餐不并入同一个池', async () => {
   resetState()

@@ -389,7 +389,7 @@ async fn persist_usage(
 
     // 图表：小时桶用整点，天桶用当地零点（按账期口径由 period 决定）
     let hour_bucket = now / 3_600_000 * 3_600_000;
-    let day_bucket = period_start_bucket(period, now);
+    let day_bucket = day_bucket(now);
     let used = update.used_bytes;
     let _ = db
         .upsert_history(
@@ -417,12 +417,14 @@ async fn persist_usage(
         .await;
 }
 
-/// 天桶的时间戳：账期起点与「当天零点」中较晚者，保证一个月只有一个天桶锚点。
-fn period_start_bucket(period: &BillingPeriod, now: i64) -> i64 {
-    // 用账期起点所在日的 00:00（UTC）作为锚点，同一天内多次采样覆盖同一个点
-    let day = 86_400_000;
-    let start_day = period.start_ms.div_euclid(day) * day;
-    if now >= start_day { start_day } else { now.div_euclid(day) * day }
+/// 天桶的时间戳：**当天零点**（UTC）。
+///
+/// 原先取「账期首日零点」，结果整月所有采样都落在同一个时间戳上、
+/// 互相覆盖 —— 图表里永远只有一个点，等于没有每日历史。
+/// 累计值本身就是「账期内累计」，配合每天一个锚点才能画出累积曲线。
+fn day_bucket(now: i64) -> i64 {
+    const DAY: i64 = 86_400_000;
+    now.div_euclid(DAY) * DAY
 }
 
 fn instance_label(instance: &InstanceDescriptor) -> String {
@@ -635,18 +637,21 @@ mod tests {
     }
 
     #[test]
-    fn day_bucket_is_stable_within_a_period() {
-        let period = BillingPeriod {
-            key: "2026-12".into(),
-            start_ms: 1_796_083_200_000, // 2026-12-01T00:00:00Z
-            end_ms: 1_798_761_600_000,
-            label: String::new(),
-        };
-        // 同月内两个不同时刻应落同一个天桶
-        let a = period_start_bucket(&period, 1_796_083_200_000);
-        let b = period_start_bucket(&period, 1_796_600_000_000);
-        assert_eq!(a, b);
-        assert_eq!(a, 1_796_083_200_000);
+    fn day_bucket_changes_per_day_not_per_period() {
+        // 同一天内多次采样落同一个桶（当天覆盖写，只留一个点）
+        let morning = 1_796_083_200_000; // 2026-12-01T00:00:00Z
+        let evening = morning + 20 * 3_600_000;
+        assert_eq!(day_bucket(morning), day_bucket(evening));
+
+        // **不同天必须落不同桶** —— 这是「每日流量」能画出来的前提。
+        // 早先按账期首日做锚点，整月只有一个点，图表实际上没有历史。
+        let next_day = morning + 24 * 3_600_000;
+        assert_ne!(
+            day_bucket(morning),
+            day_bucket(next_day),
+            "跨天必须产生新的天桶，否则每日曲线只有一个点"
+        );
+        assert_eq!(day_bucket(morning), morning);
     }
 
     #[test]

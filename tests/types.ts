@@ -52,6 +52,10 @@ export interface FixtureState {
   stsAccount: string | null
   /** 让 STS 拒绝凭据（模拟 InvalidClientTokenId）。 */
   stsReject: boolean
+  /** 最近一次电源指令打到的区域。 */
+  lastPowerRegion: string | null
+  /** 开机后依次分配的 IPv4 主机号。 */
+  ipAllocCounter: number
 }
 
 export interface LightsailInstance {
@@ -60,6 +64,8 @@ export interface LightsailInstance {
   state: string
   region: string
   ipv4: string | null
+  /** 公网 IPv6：光帆停机不释放，重启后仍是同一个。 */
+  ipv6?: string
   /** `networking.monthlyTransfer.gbPerMonthAllocated`，缺省 1000 GB。 */
   quotaGb?: number
 }

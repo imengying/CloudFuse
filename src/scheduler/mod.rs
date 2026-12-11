@@ -580,16 +580,15 @@ async fn stop_for_rule(
     }
     let result = async {
         // 熔断停机用实例配置的停机模式（节省停机最省钱，也是默认值）
-        let stop_mode = db
-            .get_instance(account.id, &instance_key)
-            .await
-            .ok()
-            .flatten()
+        let row = db.get_instance(account.id, &instance_key).await.ok().flatten();
+        let stop_mode = row
+            .as_ref()
             .map(|row| row.stop_mode_enum())
             .unwrap_or(crate::provider::aliyun::StopMode::StopCharging);
+        let region = row.map(|row| row.region).unwrap_or_default();
         runtime
             .client
-            .set_power(&instance_key, PowerAction::Stop, stop_mode)
+            .set_power(&instance_key, PowerAction::Stop, &region, stop_mode)
             .await
             .map_err(|err| err.short())?;
         let _ = db
@@ -758,16 +757,23 @@ pub fn dns_wants_published(
         return false;
     }
 
+    // 超限判定对所有厂商都生效：即使光帆现在支持停机，
+    // 「不关机、只把流量挡在门外」仍然是用户会选的一种策略。
+    let over_limit = usage.is_some_and(|usage| {
+        usage.threshold_fired_this_period()
+            && rule.threshold_bytes > 0
+            && usage.used_bytes >= rule.threshold_bytes
+    });
+    if over_limit {
+        return false;
+    }
+
+    // 未超限时，只有「实例确实在跑」才发布记录 ——
+    // 光帆停机后 IPv4 会失效，指向它的 A 记录只会把流量打成黑洞。
     if caps.instance_power {
         instance.status_enum().is_running()
     } else {
-        // 超限判定：本账期触发过阈值且用量仍高于阈值
-        let over_limit = usage.is_some_and(|usage| {
-            usage.threshold_fired_this_period()
-                && rule.threshold_bytes > 0
-                && usage.used_bytes >= rule.threshold_bytes
-        });
-        !over_limit
+        true
     }
 }
 
@@ -1109,7 +1115,12 @@ pub async fn run_scheduled_power(
     let outcome = async {
         runtime
             .client
-            .set_power(&instance.instance_key, action, instance.stop_mode_enum())
+            .set_power(
+                &instance.instance_key,
+                action,
+                &instance.region,
+                instance.stop_mode_enum(),
+            )
             .await
             .map_err(|err| err.short())?;
         let next = match action {
@@ -1354,6 +1365,7 @@ async fn run_keep_alive(
                 .set_power(
                     &instance.instance_key,
                     PowerAction::Start,
+                    &instance.region,
                     instance.stop_mode_enum(),
                 )
                 .await
@@ -1673,9 +1685,11 @@ mod tests {
             Some(&usage_row(500, false)),
             Some(&rule)
         ));
+        // 即使光帆现在支持停机，DNS 摘除仍然是独立的熔断手段：
+        // 用户可能只想让流量别再进来，而不想关机。
         assert!(
             !dns_wants_published(&caps, &running, Some(&usage_row(1000, true)), Some(&rule)),
-            "超限后必须摘除 DNS —— 光帆唯一的熔断手段"
+            "超限后必须摘除 DNS"
         );
     }
 

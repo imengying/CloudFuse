@@ -25,7 +25,6 @@
 
 pub mod aliyun;
 pub mod lightsail;
-pub mod pricing;
 pub mod quota;
 
 use serde::{Deserialize, Serialize};
@@ -87,17 +86,19 @@ impl ProviderId {
                 region_selector: false,
                 period_label: "北京时间账期",
             },
-            // AWS 光帆：实例级套餐配额，只读监控 + 阈值告警 + 可选 DNS 摘除。
-            // 停机 / 开机 / 重启 / 定时开关机 / 阈值自动停机 / 余额查询一律不支持。
+            // AWS 光帆：实例级套餐配额。
+            // 支持开机 / 停机与「超限自动停机」—— 光帆额度用完后不会自动停，
+            // 而是继续按 GB 计费，所以停机是唯一能真正止损的动作。
+            // 不支持：余额查询、定时开关机（光帆没有可靠的定时语义）、抢占式保活。
             ProviderId::AwsLightsail => Capabilities {
                 traffic_monitor: true,
                 quota_scope: QuotaScope::Instance,
                 multi_instance: true,
                 balance_query: false,
-                instance_power: false,
+                instance_power: true,
                 scheduled_power: false,
                 spot_keep_alive: false,
-                threshold_stop: false,
+                threshold_stop: true,
                 threshold_dns_withdraw: true,
                 dns_linkage: true,
                 usage_split_in_out: true,
@@ -618,11 +619,14 @@ impl ProviderClient {
         &self,
         instance_key: &str,
         action: PowerAction,
+        // 光帆实例名只在区域内唯一，所以区域必须由调用方（库里那条实例记录）提供；
+        // 它同时是阿里云用不到的参数 —— 但比让 provider 去猜区域要诚实。
+        region: &str,
         stop_mode: aliyun::StopMode,
     ) -> Result<(), ProviderError> {
         match self {
             ProviderClient::Aliyun(c) => c.set_power(instance_key, action, stop_mode).await,
-            ProviderClient::Lightsail(_) => Err(ProviderError::Unsupported("实例开机 / 停机")),
+            ProviderClient::Lightsail(c) => c.set_power(instance_key, action, region).await,
         }
     }
 }
@@ -720,16 +724,6 @@ impl BillingPeriod {
     pub fn contains(&self, at_ms: i64) -> bool {
         (self.start_ms..self.end_ms).contains(&at_ms)
     }
-
-    /// 账期已经过去的比例（0.0..=1.0）。
-    ///
-    /// 用于把「当前用量」外推成「月末预估」。钳在 1.0 以内：
-    /// 超出账期的话外推会算出负数或虚高的值。
-    pub fn elapsed_ratio(&self, at_ms: i64) -> f64 {
-        let total = (self.end_ms - self.start_ms).max(1) as f64;
-        let elapsed = (at_ms - self.start_ms).max(0) as f64;
-        (elapsed / total).clamp(0.0, 1.0)
-    }
 }
 
 // ===========================================================================
@@ -803,12 +797,15 @@ mod tests {
         assert!(aws.traffic_monitor);
         assert_eq!(aws.quota_scope, QuotaScope::Instance);
         assert!(aws.multi_instance);
-        // 以下四项是本项目的硬性约束，必须为 false。
+        // 光帆额度用完后不会自动停，而是继续按 GB 计费 ——
+        // 所以「能停机」和「超限自动停机」是它唯一能真正止损的手段。
+        assert!(aws.instance_power, "AWS 光帆必须支持开机 / 停机");
+        assert!(aws.threshold_stop, "AWS 光帆必须支持超限自动停机");
+
+        // 以下仍不支持。
         assert!(!aws.balance_query, "AWS 光帆不提供账户余额");
-        assert!(!aws.instance_power, "AWS 光帆不允许开机 / 停机");
-        assert!(!aws.scheduled_power, "AWS 光帆不允许定时开关机");
-        assert!(!aws.threshold_stop, "AWS 光帆不允许阈值自动停机");
-        assert!(!aws.spot_keep_alive);
+        assert!(!aws.scheduled_power, "AWS 光帆不提供定时开关机");
+        assert!(!aws.spot_keep_alive, "光帆没有抢占式实例");
         assert!(aws.threshold_dns_withdraw);
         assert!(aws.usage_split_in_out);
         assert!(aws.region_selector);
@@ -825,8 +822,8 @@ mod tests {
         assert!(aws.contains(&OverLimitAction::NotifyOnly));
         assert!(aws.contains(&OverLimitAction::WithdrawDns));
         assert!(
-            !aws.contains(&OverLimitAction::StopAndNotify),
-            "AWS 不得提供『停机并通知』"
+            aws.contains(&OverLimitAction::StopAndNotify),
+            "超限停机是光帆止损的关键动作"
         );
     }
 
@@ -843,18 +840,6 @@ mod tests {
     /// 能力闸门的第一层：不支持的调用**必须在构造请求前**返回 Unsupported。
     ///
     /// 这条测试保证即使有人绕过 HTTP 路由直接调用客户端，也发不出请求：
-    /// 单测环境没有 fetch 绑定，一旦实现退化成「先发请求再判断」，这里会直接炸。
-    #[test]
-    fn unsupported_power_action_never_reaches_network() {
-        let client = ProviderClient::Lightsail(lightsail::LightsailClient::for_test());
-        let err = block_on_ready(client.set_power(
-            "web-1",
-            PowerAction::Stop,
-            aliyun::StopMode::StopCharging,
-        ));
-        assert!(matches!(err, Err(ProviderError::Unsupported(_))));
-    }
-
     #[test]
     fn unsupported_balance_never_reaches_network() {
         let client = ProviderClient::Lightsail(lightsail::LightsailClient::for_test());
