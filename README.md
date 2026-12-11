@@ -218,6 +218,10 @@ src/
 ├─ crypto.rs         AES-256-GCM + HMAC 会话
 ├─ dns.rs            Cloudflare DNS 收敛状态机
 ├─ notifier.rs       Telegram / Bark
+├─ view.rs           ★ 展示计算（色阶 / 条宽 / 遮罩 / 阈值刻度）
+├─ models.rs         DTO 与行模型
+├─ http.rs device.rs 请求解析、同源校验与登录设备
+├─ logging.rs runtime.rs  结构化日志、并发与超时
 └─ jobs.rs tasks.rs  Job 状态机与队列消息
 
 web/src/
@@ -240,4 +244,4 @@ web/src/
 
 ## 许可
 
-MIT
+[MIT](LICENSE)

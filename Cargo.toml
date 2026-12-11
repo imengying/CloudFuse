@@ -1,6 +1,8 @@
 [package]
 name = "cloudfuse"
 version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/imengying/CloudFuse"
 edition = "2024"
 description = "CloudFuse — 多云流量监控与熔断（Cloudflare Workers + Rust/Wasm）"
 publish = false
