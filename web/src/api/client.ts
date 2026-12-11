@@ -166,6 +166,20 @@ export interface BalanceInfo {
   display: string
 }
 
+/** 区域套餐池：光帆的真实计费单位（同区域同套餐共享一个额度池）。 */
+export interface RegionPool {
+  region: string
+  bundle_id: string
+  quota_bytes: number
+  used_bytes: number
+  instance_count: number
+  percent: number | null
+  /** 池已超额：此时超额费已产生，与单实例是否超限无关。 */
+  over: boolean
+  /** 后端生成的旁注文案，前端直接显示。 */
+  note: string
+}
+
 export interface AccountOverview {
   id: number
   name: string
@@ -180,6 +194,7 @@ export interface AccountOverview {
   balance: BalanceInfo | null
   instances: InstanceInfo[]
   quotas: QuotaInfo[]
+  region_pools?: RegionPool[]
 }
 
 export interface OverviewResponse {

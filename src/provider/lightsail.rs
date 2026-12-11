@@ -33,8 +33,8 @@ use sha2::{Digest, Sha256};
 use worker::{Headers, Method, Request, RequestInit};
 
 use super::{
-    BillingPeriod, InstanceDescriptor, InstanceStatus, LedgerEntry, ProviderError, QuotaScope,
-    UsageReading,
+    BillingPeriod, DiscoverOutcome, InstanceDescriptor, InstanceStatus, LedgerEntry, ProviderError,
+    QuotaScope, UsageReading,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -573,37 +573,75 @@ impl LightsailClient {
     ///
     /// 只查用户勾选的区域：每多一个区域就多一次子请求，不能让用户无意间
     /// 扫全量区域把 Workers 的子请求额度吃光。
-    pub async fn discover(&self) -> Result<Vec<InstanceDescriptor>, ProviderError> {
-        let mut out = Vec::new();
+    pub async fn discover(&self) -> Result<DiscoverOutcome, ProviderError> {
+        let mut outcome = DiscoverOutcome {
+            complete: true,
+            ..DiscoverOutcome::default()
+        };
+        let mut first_error: Option<ProviderError> = None;
+
         for region in &self.config.regions {
-            let mut page_token: Option<String> = None;
-            // 防御性上限：单区域超过 10 页视为异常（光帆实例数远达不到）
-            for _ in 0..10 {
-                let body = match &page_token {
-                    Some(token) => json!({ "pageToken": token }).to_string(),
-                    None => "{}".to_string(),
-                };
-                let value = self.call(region, "GetInstances", &body).await?;
-
-                let items = value
-                    .get("instances")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for item in &items {
-                    if let Some(instance) = parse_instance(item, region)
-                        && self.config.monitors(&instance.key)
-                    {
-                        out.push(self.apply_quota_override(instance));
+            match self.discover_region(region).await {
+                Ok(mut instances) => outcome.instances.append(&mut instances),
+                Err(err) => {
+                    // 一个区域失败不该让整个账号不可用：
+                    // 其余区域的数据仍然有价值，把原因记进警告。
+                    outcome.complete = false;
+                    let hint = if err.is_retryable() {
+                        "（可重试）"
+                    } else {
+                        ""
+                    };
+                    outcome
+                        .warnings
+                        .push(format!("区域 {region} 查询失败{hint}：{}", err.short()));
+                    if first_error.is_none() {
+                        first_error = Some(err);
                     }
                 }
+            }
+        }
 
-                match value.get("nextPageToken").and_then(Value::as_str) {
-                    Some(token) if !token.is_empty() && Some(token) != page_token.as_deref() => {
-                        page_token = Some(token.to_string());
-                    }
-                    _ => break,
+        // 全部区域都失败才算整体失败（否则前端还有数据可展示）
+        if outcome.instances.is_empty()
+            && !outcome.warnings.is_empty()
+            && let Some(err) = first_error
+        {
+            return Err(err);
+        }
+        Ok(outcome)
+    }
+
+    /// 查询单个区域的实例（含分页）。
+    async fn discover_region(&self, region: &str) -> Result<Vec<InstanceDescriptor>, ProviderError> {
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        // 防御性上限：单区域超过 10 页视为异常（光帆实例数远达不到）
+        for _ in 0..10 {
+            let body = match &page_token {
+                Some(token) => json!({ "pageToken": token }).to_string(),
+                None => "{}".to_string(),
+            };
+            let value = self.call(region, "GetInstances", &body).await?;
+
+            let items = value
+                .get("instances")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for item in &items {
+                if let Some(instance) = parse_instance(item, region)
+                    && self.config.monitors(&instance.key)
+                {
+                    out.push(self.apply_quota_override(instance));
                 }
+            }
+
+            match value.get("nextPageToken").and_then(Value::as_str) {
+                Some(token) if !token.is_empty() && Some(token) != page_token.as_deref() => {
+                    page_token = Some(token.to_string());
+                }
+                _ => break,
             }
         }
         Ok(out)
@@ -630,12 +668,38 @@ impl LightsailClient {
         &self,
         period: &BillingPeriod,
     ) -> Result<Vec<UsageReading>, ProviderError> {
-        let instances = self.discover().await?;
-        let mut out = Vec::with_capacity(instances.len());
+        let discovered = self.discover().await?;
+        let mut out = Vec::with_capacity(discovered.instances.len());
+        let mut first_error: Option<ProviderError> = None;
+        let mut failures: Vec<String> = Vec::new();
 
-        for instance in instances {
-            let reading = self.instance_usage(&instance, period).await?;
-            out.push(reading);
+        for instance in &discovered.instances {
+            match self.instance_usage(instance, period).await {
+                Ok(reading) => out.push(reading),
+                Err(err) => {
+                    // 单个实例失败（例如 pending 状态下还没有指标）不拖垮整轮：
+                    // 其余实例照常返回，失败的由采集器标记为 stale。
+                    failures.push(format!("{}：{}", instance.key, err.short()));
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+
+        if out.is_empty()
+            && let Some(err) = first_error
+        {
+            return Err(err);
+        }
+        for failure in failures {
+            log_warn!(
+                "{}",
+                serde_json::json!({
+                    "event": "lightsail_instance_metric_failed",
+                    "error": failure,
+                })
+            );
         }
         Ok(out)
     }
@@ -808,10 +872,17 @@ fn parse_instance(item: &Value, fallback_region: &str) -> Option<InstanceDescrip
         .get("bundleId")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let monthly_quota_bytes = bundle_id
-        .as_deref()
-        .map(|bundle| super::quota::lightsail_bundle_monthly_bytes(bundle, &region))
-        .unwrap_or(None);
+
+    // 配额来源的优先级：
+    //   1. `networking.monthlyTransfer.gbPerMonthAllocated` —— API 直接给出的权威值；
+    //   2. 本地 bundle 表（按区域减半）作为兜底；
+    //   3. 都没有 → None（界面显示「未识别套餐」，绝不猜）。
+    let monthly_quota_bytes = parse_allocated_gb(item)
+        .or_else(|| {
+            bundle_id
+                .as_deref()
+                .and_then(|bundle| super::quota::lightsail_bundle_monthly_bytes(bundle, &region))
+        });
 
     let ipv6 = item
         .get("ipv6Addresses")
@@ -853,6 +924,26 @@ fn parse_instance(item: &Value, fallback_region: &str) -> Option<InstanceDescrip
         // 光帆没有抢占式实例
         spot: false,
     })
+}
+
+/// 读取 `networking.monthlyTransfer.gbPerMonthAllocated`（GB）并换算成字节。
+///
+/// 这是 Lightsail API 直接返回的套餐额度，比本地 bundle 表更权威：
+/// 套餐调整、新区域上线时无需改代码。字段缺失时返回 `None`，
+/// 由调用方回退到 bundle 表。
+fn parse_allocated_gb(item: &Value) -> Option<i64> {
+    let raw = item
+        .get("networking")
+        .and_then(|n| n.get("monthlyTransfer"))
+        .and_then(|m| m.get("gbPerMonthAllocated"))?;
+    let gb = raw
+        .as_f64()
+        .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    if !gb.is_finite() || gb <= 0.0 {
+        return None;
+    }
+    // 与全项目口径一致：十进制 GB
+    Some((gb * 1_000_000_000.0) as i64)
 }
 
 /// Lightsail 实例状态 → Provider 中立状态。
@@ -1231,6 +1322,51 @@ mod tests {
     // -----------------------------------------------------------------------
     // 实例解析
     // -----------------------------------------------------------------------
+
+    /// API 返回的 `gbPerMonthAllocated` 是权威配额，必须优先于本地 bundle 表。
+    #[test]
+    fn allocated_gb_from_api_wins_over_bundle_table() {
+        let item = json!({
+            "name": "web-1",
+            "bundleId": "nano_3_0",           // 本地表认为是 1 TB
+            "state": { "name": "running" },
+            "location": { "regionName": "us-east-1" },
+            "networking": { "monthlyTransfer": { "gbPerMonthAllocated": 2000 } }
+        });
+        let instance = parse_instance(&item, "us-east-1").unwrap();
+        assert_eq!(
+            instance.monthly_quota_bytes,
+            Some(2_000_000_000_000),
+            "应以 API 的 gbPerMonthAllocated 为准（2 TB），而不是 bundle 表的 1 TB"
+        );
+    }
+
+    #[test]
+    fn allocated_gb_accepts_string_and_rejects_garbage() {
+        let with_string = json!({
+            "name": "a", "state": { "name": "running" },
+            "location": { "regionName": "us-east-1" },
+            "networking": { "monthlyTransfer": { "gbPerMonthAllocated": "500" } }
+        });
+        assert_eq!(
+            parse_instance(&with_string, "us-east-1").unwrap().monthly_quota_bytes,
+            Some(500_000_000_000)
+        );
+
+        for bad in [json!(0), json!(-1), json!("abc"), json!(null)] {
+            let item = json!({
+                "name": "a", "state": { "name": "running" },
+                "location": { "regionName": "us-east-1" },
+                "networking": { "monthlyTransfer": { "gbPerMonthAllocated": bad } }
+            });
+            // 非法值应回退到 bundle 表，而不是产生 0 或负额度
+            assert_eq!(
+                parse_instance(&item, "us-east-1").unwrap().monthly_quota_bytes,
+                None,
+                "非法 gbPerMonthAllocated 应触发 bundle 兜底（此处 bundle 也未知）"
+            );
+        }
+    }
 
     #[test]
     fn parse_instance_real_shape() {

@@ -29,8 +29,20 @@ export interface FixtureState {
   /** 每日流量（UTC 日 → 字节），用于构造 NetworkIn / NetworkOut 序列。 */
   lightsailTraffic: Record<string, { inBytes: number; outBytes: number }>
   lightsailFailed: boolean
-  /** Turnstile。 */
+  /** Turnstile 校验服务状态码。 */
   turnstileStatus: number
+  /** 停机时收到的 StoppedMode（断言用户选择被透传）。 */
+  lastStopMode: string | null
+  /** 余额接口调用次数（断言 30 分钟复用）。 */
+  balanceCalls: number
+  /** 阿里云 ECS 实例的当前状态（保活测试需要可变）。 */
+  ecsStatus: string
+  /** 实例是否为抢占式（保活测试）。 */
+  ecsSpot: boolean
+  /** 权限不足的区域（模拟区域级失败）。 */
+  deniedRegions: string[]
+  /** 光帆调用日志（region:Action），用于断言区域轮询行为。 */
+  lightsailCallLog: string[]
 }
 
 export interface LightsailInstance {
@@ -39,6 +51,8 @@ export interface LightsailInstance {
   state: string
   region: string
   ipv4: string | null
+  /** `networking.monthlyTransfer.gbPerMonthAllocated`，缺省 1000 GB。 */
+  quotaGb?: number
 }
 
 export interface StoredQuote {

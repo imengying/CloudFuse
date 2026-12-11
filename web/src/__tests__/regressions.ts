@@ -93,8 +93,17 @@ class StubNode {
         const trimmed = part.trim()
         if (trimmed.startsWith('.')) return node.className.split(' ').includes(trimmed.slice(1))
         if (trimmed.startsWith('[')) {
-          const attr = trimmed.slice(1, -1).split('=')[0] ?? ''
-          return attr in node.attrs
+          // 支持 [attr] 与 [attr="value"]：只比属性名会让
+          // data-cap="balance" 命中所有带 data-cap 的节点。
+          const body = trimmed.slice(1, -1)
+          const eq = body.indexOf('=')
+          if (eq === -1) return body.trim() in node.attrs
+          const name = body.slice(0, eq).trim()
+          const expected = body
+            .slice(eq + 1)
+            .trim()
+            .replace(/^["']|["']$/g, '')
+          return String(node.attrs[name] ?? '') === expected
         }
         return node.tagName === trimmed.toUpperCase()
       })
@@ -281,6 +290,18 @@ function awsAccount(): AccountOverview {
         // 后端在 AWS 下不会下发这些字段
       },
     ],
+    region_pools: [
+      {
+        region: 'us-east-1',
+        bundle_id: 'nano_3_0',
+        quota_bytes: 2_000_000_000_000,
+        used_bytes: 1_700_000_000_000,
+        instance_count: 2,
+        percent: 85,
+        over: false,
+        note: 'us-east-1 同套餐 2 台共享 2.00 TB 额度，已用 1.70 TB（85%）：接近超额计费线',
+      },
+    ],
     quotas: [
       {
         scope: 'instance',
@@ -406,6 +427,67 @@ test('配额未知时不显示百分比', () => {
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
   assert.ok(text.includes('配额未知'), '配额未知时应明确提示')
   assert.ok(!text.includes('0.0%'), '不得把未知当成 0%')
+})
+
+/**
+ * 方案 A 的核心约定：**实例条是主视图，区域套餐池只作为旁注**。
+ *
+ * 光帆按 (区域, 套餐) 聚合计费，池超出即产生超额费 —— 哪怕每台单看都没超。
+ * 这条信息必须能被看到，但不能变成第二条配额 UI。
+ */
+test('AWS 卡片显示区域套餐池旁注（而不是第二条配额条）', () => {
+  const card = accountCard(awsAccount(), noopHandlers) as unknown as StubNode
+  const text = card.deepText
+
+  assert.ok(text.includes('同套餐 2 台共享'), '应显示计费池旁注')
+  assert.ok(text.includes('接近超额计费线'), '接近上限时应给出警示')
+
+  // 旁注用独立标记，且**不渲染进度条**
+  const notes = card.querySelectorAll('[data-cap="region_pool"]')
+  assert.equal(notes.length, 1, '应有且只有一条池旁注')
+  assert.equal(
+    notes[0]?.querySelectorAll('.meter').length,
+    0,
+    '池旁注不得渲染进度条（否则就成了第二条配额 UI）',
+  )
+  // 额度仍然只由实例条承载
+  const meters = card.querySelectorAll('.meter')
+  assert.equal(meters.length, 1, 'AWS 卡片应只有实例条这一个进度条')
+})
+
+test('池超额时旁注用告警语气', () => {
+  const account = awsAccount()
+  account.region_pools = [
+    {
+      region: 'us-east-1',
+      bundle_id: 'nano_3_0',
+      quota_bytes: 1_000_000_000_000,
+      used_bytes: 1_200_000_000_000,
+      instance_count: 1,
+      percent: 120,
+      over: true,
+      note: 'us-east-1 同套餐 1 台共享 1.00 TB 额度，已用 1.20 TB：超出部分正在计超额费',
+    },
+  ]
+  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(text.includes('正在计超额费'), '超额时必须明确说明正在产生费用')
+  assert.ok(text.includes('⚠️'), '超额时应带告警符号')
+})
+
+test('无池数据时不渲染旁注', () => {
+  const account = awsAccount()
+  delete account.region_pools
+  const card = accountCard(account, noopHandlers) as unknown as StubNode
+  assert.equal(card.querySelectorAll('[data-cap="region_pool"]').length, 0)
+})
+
+test('阿里云不渲染区域池（账号级配额无此概念）', () => {
+  const card = accountCard(aliyunAccount(), noopHandlers) as unknown as StubNode
+  assert.equal(
+    card.querySelectorAll('[data-cap="region_pool"]').length,
+    0,
+    '账号级配额厂商不应出现区域池旁注',
+  )
 })
 
 test('超限动作候选项来源受限（AWS 无停机选项）', () => {

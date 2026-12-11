@@ -323,7 +323,14 @@ pub async fn refresh_account(
 
     if outcome.success {
         let _ = db.set_account_verified(account.id, None, now_ms()).await;
-    } else if should_alert_collect_failure(db, account.id, now_ms()).await {
+    } else {
+        // 记录账号级错误，让卡片上能直接看到「为什么没数据」
+        let detail = outcome.warnings.join("；");
+        let _ = db
+            .set_account_verified(account.id, Some(&detail), now_ms())
+            .await;
+    }
+    if !outcome.success && should_alert_collect_failure(db, account.id, now_ms()).await {
         let detail = outcome.warnings.join("；");
         record_collect_failure(db, account.id, &detail, now_ms()).await;
         gate
@@ -1199,8 +1206,12 @@ pub async fn run_account_cron(
     } else {
         report.accounts_failed = 1;
         report.retry_needed = true;
+        let detail = outcome.warnings.join("；");
+        let _ = db
+            .set_account_verified(account.id, Some(&detail), now_ms())
+            .await;
         if should_alert_collect_failure(db, account.id, now_ms()).await {
-            record_collect_failure(db, account.id, &outcome.warnings.join("；"), now_ms()).await;
+            record_collect_failure(db, account.id, &detail, now_ms()).await;
         }
     }
     report.notes.extend(outcome.warnings.clone());

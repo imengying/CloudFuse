@@ -49,6 +49,8 @@ const state: FixtureState = {
   balanceCalls: 0,
   ecsStatus: 'Running',
   ecsSpot: false,
+  deniedRegions: [],
+  lightsailCallLog: [],
 }
 
 function resetState(): void {
@@ -69,6 +71,8 @@ function resetState(): void {
   state.balanceCalls = 0
   state.ecsStatus = 'Running'
   state.ecsSpot = false
+  state.deniedRegions = []
+  state.lightsailCallLog = []
 }
 
 const testDirectory = await mkdtemp(resolve(tmpdir(), 'cloudfuse-test-'))
@@ -192,6 +196,15 @@ const mf = new Miniflare({
     // ---- AWS Lightsail（JSON 1.1）----
     if (url.hostname.startsWith('lightsail.')) {
       const target = request.headers.get('x-amz-target') ?? ''
+      const region = url.hostname.split('.')[1] ?? ''
+      state.lightsailCallLog.push(`${region}:${target.split('.').pop()}`)
+      // 模拟「该区域无权限」：区域级失败不应让整个账号不可用
+      if (state.deniedRegions.includes(region)) {
+        return Response.json(
+          { __type: 'AccessDeniedException', message: 'not authorized for this region' },
+          { status: 403 },
+        )
+      }
       // SigV4 头必须齐全
       assert.match(request.headers.get('authorization') ?? '', /^AWS4-HMAC-SHA256 Credential=/)
       assert.match(request.headers.get('x-amz-date') ?? '', /^\d{8}T\d{6}Z$/)
@@ -206,8 +219,11 @@ const mf = new Miniflare({
       if (target.endsWith('.GetInstances')) {
         state.instancesCalls += 1
         assert.equal(request.method, 'POST')
+        // 真实 API 只返回该区域的实例
         return Response.json({
-          instances: state.lightsailInstances.map(toLightsailJson),
+          instances: state.lightsailInstances
+            .filter((instance) => instance.region === region)
+            .map(toLightsailJson),
         })
       }
 
@@ -324,6 +340,10 @@ function toLightsailJson(instance: LightsailInstance) {
   return {
     name: instance.name,
     bundleId: instance.bundleId,
+    // API 直接给出的权威额度（GB）。夹具默认给 1000 GB = 1 TB。
+    networking: {
+      monthlyTransfer: { gbPerMonthAllocated: instance.quotaGb ?? 1000 },
+    },
     blueprintId: 'amazon_linux_2023',
     state: { name: instance.state, code: 16 },
     location: { regionName: instance.region, availabilityZone: `${instance.region}a` },
@@ -422,7 +442,7 @@ async function runAccountCronOnce(accountId: number): Promise<void> {
   // 临时禁用其它账号，保证本轮只有目标账号参与
   await db.prepare("UPDATE accounts SET enabled = 0 WHERE id <> ?").bind(accountId).run()
   const startedAt = Date.now()
-  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: startedAt })
+  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: new Date(startedAt) })
   // 等到该账号的巡检产生效果（采样或事件），最多 ~12 秒。
   for (let attempt = 0; attempt < 40; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 300))
@@ -453,7 +473,7 @@ async function enableAllAccounts(): Promise<void> {
  */
 async function dispatchCron(): Promise<void> {
   const worker = await mf.getWorker()
-  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: Date.now() })
+  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: new Date() })
   // 等待队列消息被消费完（pipeline 是 producer → consumer 异步的）
   await new Promise((resolve) => setTimeout(resolve, 1200))
 }
@@ -765,6 +785,169 @@ test('配额粒度必须与厂商能力匹配', async () => {
       dns_enabled: false,
     })
     assert.equal(aliyunWrong.status, 400)
+  }
+})
+
+/**
+ * 区域套餐池。
+ *
+ * AWS 官方计费 FAQ 的 Example 3：同区域 2 台同套餐共享一个额度池，
+ * 任一池超出即计超额费。**单实例视图无法反映这一点** ——
+ * 所以概览必须同时下发池信息，供实例条旁给出警示。
+ */
+test('AWS：概览下发区域套餐池（同区域同套餐共享额度）', async () => {
+  resetState()
+  state.lightsailInstances = [
+    { name: 'pool-a', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.1' },
+    { name: 'pool-b', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.2' },
+  ]
+  const yesterday = utcYesterday()
+  state.lightsailTraffic = {
+    [yesterday]: { inBytes: 100_000_000_000, outBytes: 100_000_000_000 },
+  }
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 池',
+    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  const overview = await json<{
+    accounts: {
+      id: number
+      region_pools?: {
+        region: string
+        bundle_id: string
+        quota_bytes: number
+        used_bytes: number
+        instance_count: number
+        over: boolean
+        note: string
+      }[]
+    }[]
+  }>(await call('/api/v1/overview'))
+
+  const account = overview.accounts.find((item) => item.id === accountId)
+  assert.ok(account)
+  assert.ok(account.region_pools, 'AWS 必须下发区域套餐池')
+  assert.equal(account.region_pools.length, 1, '同区域同套餐应合并成一个池')
+
+  const pool = account.region_pools[0]!
+  assert.equal(pool.region, 'us-east-1')
+  assert.equal(pool.instance_count, 2)
+  // 夹具的 gbPerMonthAllocated 默认 1000 GB，两台 → 2 TB
+  assert.equal(pool.quota_bytes, 2_000_000_000_000, '池容量 = 同区域同套餐额度之和')
+  // 两台各用 200 GB → 池用 400 GB
+  assert.equal(pool.used_bytes, 400_000_000_000, '池用量 = 同池实例用量之和')
+  assert.equal(pool.over, false)
+  assert.ok(pool.note.includes('同套餐 2 台共享'), `旁注应说明计费口径：${pool.note}`)
+})
+
+test('AWS：不同套餐不并入同一个池', async () => {
+  resetState()
+  state.lightsailInstances = [
+    { name: 'n-a', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+    { name: 'm-a', bundleId: 'micro_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+  ]
+  state.lightsailTraffic = {}
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 分池',
+    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  const overview = await json<{ accounts: { id: number; region_pools?: { bundle_id: string }[] }[] }>(
+    await call('/api/v1/overview'),
+  )
+  const pools = overview.accounts.find((item) => item.id === accountId)?.region_pools ?? []
+  assert.equal(pools.length, 2, '不同套餐必须分池')
+})
+
+/**
+ * 区域失败隔离。
+ *
+ * 一个区域权限不足不应该让整个账号不可用 —— 其余区域的数据仍然有价值。
+ * 对应实现里的 `DiscoverOutcome.complete` 与 `warnings`。
+ */
+test('AWS：单个区域无权限时其余区域仍可用', async () => {
+  resetState()
+  state.lightsailInstances = [
+    { name: 'ok-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+  ]
+  state.lightsailTraffic = {}
+  // 只让 eu-west-1 无权限
+  state.deniedRegions = ['eu-west-1']
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 区域隔离',
+    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1', 'eu-west-1'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  // 两个区域都被查询过
+  assert.ok(
+    state.lightsailCallLog.some((entry) => entry.startsWith('eu-west-1:')),
+    '应尝试查询 eu-west-1',
+  )
+
+  const overview = await json<{
+    accounts: { id: number; instances: { key: string }[]; last_error: string | null }[]
+  }>(await call('/api/v1/overview'))
+  const account = overview.accounts.find((item) => item.id === accountId)
+  assert.ok(account)
+  assert.equal(
+    account.instances.length,
+    1,
+    `权限不足的区域不应让整个账号的实例列表变空；calls=${JSON.stringify(state.lightsailCallLog)} err=${account.last_error}`,
+  )
+  assert.equal(account.instances[0]?.key, 'ok-1')
+})
+
+test('AWS：所有区域都失败时才算整体失败', async () => {
+  resetState()
+  state.lightsailInstances = []
+  state.lightsailTraffic = {}
+  state.deniedRegions = ['us-east-1']
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 全失败',
+    credentials: { access_key_id: 'AKIDEXAMPLE', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  // 不抛异常，但采集应报告失败
+  await refreshAccount(accountId)
+
+  const overview = await json<{
+    accounts: { id: number; instances: unknown[]; last_error: string | null }[]
+  }>(await call('/api/v1/overview'))
+  const account = overview.accounts.find((item) => item.id === accountId)
+  assert.ok(account)
+  assert.equal(account.instances.length, 0)
+  assert.ok(account.last_error, '全区域失败应记录账号错误')
+})
+
+test('阿里云：不下发区域套餐池（账号级配额无此概念）', async () => {
+  const overview = await json<{
+    accounts: { provider: string; region_pools?: unknown[] }[]
+  }>(await call('/api/v1/overview'))
+  for (const account of overview.accounts.filter((item) => item.provider === 'aliyun_cdt')) {
+    assert.equal(
+      account.region_pools,
+      undefined,
+      '账号级配额厂商不应下发区域池字段',
+    )
   }
 })
 
@@ -1137,10 +1320,6 @@ test('阿里云：抢占式保活会拉起被回收的实例', async () => {
   assert.ok(
     kinds.results.some((row) => row.kind === 'spot_keep_alive'),
     `应记录保活事件；events=${JSON.stringify(kinds.results)} inst=${JSON.stringify(inst)} power=${state.powerCalls}`,
-  )
-  assert.ok(
-    kinds.results.some((row) => row.kind === 'spot_keep_alive'),
-    `应记录保活事件；events=${JSON.stringify(kinds.results)} inst=${JSON.stringify(inst.results)} power=${state.powerCalls}`,
   )
 
   // 直接从库里读：/events 的 account_id 过滤依赖 LEFT JOIN，先确认写入本身

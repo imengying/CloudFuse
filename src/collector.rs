@@ -12,11 +12,13 @@
 //! 3. **能力驱动**。余额只在 `balance_query` 为真时查询；电源策略只写
 //!    `scheduled_power` 为真的 Provider。整个文件不出现 provider 字符串比较。
 
+use std::collections::HashMap;
+
 use crate::db::Db;
 use crate::models::{UsageUpdate, now_ms};
 use crate::provider::{
     AccountContext, Balance, BillingPeriod, Capabilities, InstanceDescriptor, ProviderClient,
-    ProviderError, ProviderId, QuotaScope, Subject, UsageReading,
+    ProviderError, ProviderId, QuotaScope, RegionPool, Subject, UsageReading,
 };
 
 /// 余额刷新间隔：30 分钟。
@@ -36,6 +38,12 @@ pub struct CollectOutcome {
     /// 每个配额主体的采样结果。
     pub readings: Vec<SubjectUsage>,
     pub balance: Option<Balance>,
+    /// 区域套餐池（仅实例级配额厂商）。
+    ///
+    /// 光帆的额度按 `(区域, 套餐)` 聚合计费：同区域同套餐的实例共享一个池，
+    /// 池用超即产生超额费，哪怕单台都没「用满自己的份额」。
+    /// 实例条仍是主视图，这里只用于在旁边给出风险警示。
+    pub region_pools: Vec<RegionPool>,
     /// 局部失败信息（不影响其它来源）。
     pub warnings: Vec<String>,
 }
@@ -90,9 +98,14 @@ pub async fn collect_account(
     // 1. 实例发现
     // -------------------------------------------------------------------
     let instances: Vec<InstanceDescriptor> = match client.discover().await {
-        Ok(items) => {
-            outcome.instances_fresh = true;
-            items
+        Ok(discovered) => {
+            // 只有「拿到数据」才刷新快照。
+            // 注意不能要求 `complete`：多区域轮询时某个区域失败，
+            // 其余区域返回的实例仍然应当入库 —— 否则一个区域权限不足
+            // 就会让整个账号的实例列表变空（正是要避免的情形）。
+            outcome.instances_fresh = !discovered.instances.is_empty() || discovered.complete;
+            outcome.warnings.extend(discovered.warnings);
+            discovered.instances
         }
         Err(err) => {
             outcome
@@ -109,7 +122,11 @@ pub async fn collect_account(
     };
 
     if outcome.instances_fresh {
-        persist_instances(db, ctx, &instances, started).await;
+        // 只有**完整**发现时才清理已消失的实例。
+        // 部分区域失败时，那些区域的实例只是「这次没查到」，
+        // 直接删掉会让它们在卡片上凭空消失。
+        let prune = outcome.warnings.is_empty();
+        persist_instances(db, ctx, &instances, started, prune).await;
     }
 
     // -------------------------------------------------------------------
@@ -214,7 +231,20 @@ pub async fn collect_account(
     }
 
     // -------------------------------------------------------------------
-    // 3. 余额（仅支持余额查询的厂商）
+    // 3. 区域套餐池（仅实例级配额厂商，且要求额度已知）
+    // -------------------------------------------------------------------
+    if caps.quota_scope == QuotaScope::Instance {
+        let used: HashMap<String, i64> = outcome
+            .readings
+            .iter()
+            .filter(|reading| reading.scope == QuotaScope::Instance)
+            .map(|reading| (reading.subject.clone(), reading.used_bytes))
+            .collect();
+        outcome.region_pools = crate::provider::region_pools(&instances, &used);
+    }
+
+    // -------------------------------------------------------------------
+    // 4. 余额（仅支持余额查询的厂商）
     // -------------------------------------------------------------------
     if caps.balance_query {
         // 30 分钟内已采过就复用，不重复打云接口
@@ -274,6 +304,7 @@ async fn persist_instances(
     ctx: &AccountContext,
     instances: &[InstanceDescriptor],
     now: i64,
+    prune: bool,
 ) {
     let mut keys = Vec::with_capacity(instances.len());
     for instance in instances {
@@ -298,7 +329,9 @@ async fn persist_instances(
     }
     // 已释放的实例：清掉快照，但**保留**用量历史与配额规则
     //（用户可能只是想暂时不监控，删除记录会让图表断档）。
-    if let Err(err) = db.prune_instances(ctx.id, &keys).await {
+    if prune
+        && let Err(err) = db.prune_instances(ctx.id, &keys).await
+    {
         log_error!("实例快照清理失败：{err}");
     }
 }
