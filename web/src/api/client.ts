@@ -80,7 +80,7 @@ export interface SelectOption {
 export interface ConfigField {
   key: string
   label: string
-  kind: 'text' | 'select' | 'multi_select' | 'number'
+  kind: 'text' | 'select' | 'multi_select' | 'number' | 'list' | 'map_bytes'
   max?: number
   hint?: string
   /** `kind = 'select'` 时的候选项，由后端下发。 */

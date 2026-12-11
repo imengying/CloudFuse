@@ -761,17 +761,30 @@ impl LightsailClient {
 
     /// 读取每个实例本账期的用量。
     ///
+    /// `instances` 由调用方传入（采集流程刚刚 `discover()` 过）——
+    /// 早先这里自己又查了一次 `GetInstances`，等于每轮巡检把它调用两次，
+    /// 白白多消耗一倍 Workers 子请求配额。
+    ///
     /// 实现要点见模块文档：日账本（覆盖写）保证幂等与跨月安全。
     pub async fn read_usage(
         &self,
         period: &BillingPeriod,
+        instances: &[InstanceDescriptor],
+        discovery_error: Option<&ProviderError>,
     ) -> Result<Vec<UsageReading>, ProviderError> {
-        let discovered = self.discover().await?;
-        let mut out = Vec::with_capacity(discovered.instances.len());
+        // 实例发现整体失败时，「零个实例」不代表「零用量」。
+        // 这里必须把上游错误抛出去，否则采集器会把这一轮当作成功，
+        // 账号的 last_error 永远是空的，界面看起来一切正常。
+        if instances.is_empty()
+            && let Some(err) = discovery_error
+        {
+            return Err(err.clone());
+        }
+        let mut out = Vec::with_capacity(instances.len());
         let mut first_error: Option<ProviderError> = None;
         let mut failures: Vec<String> = Vec::new();
 
-        for instance in &discovered.instances {
+        for instance in instances {
             match self.instance_usage(instance, period).await {
                 Ok(reading) => out.push(reading),
                 Err(err) => {

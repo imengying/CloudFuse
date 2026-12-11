@@ -59,6 +59,18 @@ pub async fn dispatch_cron(env: &Env, scheduled_at: i64) -> Result<()> {
         queue.send_batch(chunk.to_vec()).await?;
     }
 
+    // 采集停滞检查：直接在这里做，**不经过队列** ——
+    // 队列积压本身就是「采集停滞」的常见原因之一，再走一遍队列等于自己堵自己。
+    {
+        let gate = NotifyGate::new(channels_from_env(env).await?);
+        if let Err(err) = crate::scheduler::check_collection_health(&db, &gate, now).await {
+            log_error!(
+                "{}",
+                serde_json::json!({ "event": "health_check_failed", "error": err })
+            );
+        }
+    }
+
     // 维护任务：日报到期 或 需要清理
     let report_due = {
         let config: crate::models::DailyReportConfig = db

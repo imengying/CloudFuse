@@ -97,6 +97,7 @@ pub async fn collect_account(
     // -------------------------------------------------------------------
     // 1. 实例发现
     // -------------------------------------------------------------------
+    let mut discovery_error: Option<ProviderError> = None;
     let instances: Vec<InstanceDescriptor> = match client.discover().await {
         Ok(discovered) => {
             // 只有「拿到数据」才刷新快照。
@@ -111,6 +112,8 @@ pub async fn collect_account(
             outcome
                 .warnings
                 .push(format!("实例查询失败：{}", err.short()));
+            // 记下来：如果连库里的快照都没有，这一轮就是彻底失败
+            discovery_error = Some(err);
             // 沿用库里的快照，避免一次抖动就让卡片变空
             db.list_instances(ctx.id)
                 .await
@@ -132,7 +135,10 @@ pub async fn collect_account(
     // -------------------------------------------------------------------
     // 2. 用量
     // -------------------------------------------------------------------
-    match client.read_usage(&period).await {
+    match client
+        .read_usage(&period, &instances, discovery_error.as_ref())
+        .await
+    {
         Ok(readings) => {
             outcome.success = true;
             for reading in readings {

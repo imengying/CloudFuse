@@ -23,6 +23,8 @@ use crate::collector::{
     CollectOutcome, SubjectUsage, alert_dedupe_key, collect_account, record_collect_failure,
     should_alert_collect_failure, threshold_dedupe_key,
 };
+use std::collections::HashMap;
+
 use crate::db::Db;
 use crate::dns::{CloudflareDns, DesiredState, DnsGroup, DnsRecordState};
 use crate::models::{
@@ -1452,6 +1454,98 @@ async fn run_keep_alive(
     }
 }
 
+/// 采集停滞告警的判定窗口。
+///
+/// 巡检间隔 5 分钟，15 分钟即连续 3 轮没有成功数据 —— 那已经不能算抖动。
+pub const STALL_THRESHOLD_MS: i64 = 15 * 60_000;
+
+/// 一次采集停滞告警的内容。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StalledAccount {
+    pub account_id: i64,
+    pub name: String,
+    /// 距上次成功采集的分钟数。
+    pub minutes: i64,
+}
+
+/// 找出「长时间没有成功采集」的账号（纯函数）。
+///
+/// 判定依据是**最后一次成功采样时间**，而不是 `last_error` 是否为空：
+/// 连续失败时 `last_error` 会被反复覆盖，看不出「已经停了多久」。
+/// 从未成功过的账号以创建时间为起点计时，避免新账号立刻告警。
+pub fn stalled_accounts(
+    accounts: &[(i64, String, i64)], // (id, name, 起点)
+    last_success: &HashMap<i64, i64>,
+    now: i64,
+) -> Vec<StalledAccount> {
+    accounts
+        .iter()
+        .filter_map(|(id, name, since)| {
+            let last = last_success.get(id).copied().unwrap_or(*since);
+            let age = now.saturating_sub(last);
+            (age >= STALL_THRESHOLD_MS).then(|| StalledAccount {
+                account_id: *id,
+                name: name.clone(),
+                minutes: age / 60_000,
+            })
+        })
+        .collect()
+}
+
+/// 检查采集是否停滞，并在需要时告警。
+///
+/// 为什么必须有这条：如果云接口一直失败，卡片上的用量会停在旧值，
+/// 而**熔断正是靠用量触发的** —— 采集停了，熔断就静默失效了。
+/// 这类失效比超限本身更危险，因为它看起来一切正常。
+///
+/// 调用点在 Cron 派发端（`tasks::dispatch_cron`）：即使队列积压，
+/// 也能独立发现停滞。
+pub async fn check_collection_health(
+    db: &Db,
+    gate: &NotifyGate,
+    now: i64,
+) -> Result<Vec<StalledAccount>, String> {
+    let accounts = db.list_enabled_accounts().await.map_err(|e| e.to_string())?;
+    let last = db.last_success_samples().await.map_err(|e| e.to_string())?;
+    let rows: Vec<(i64, String, i64)> = accounts
+        .iter()
+        .map(|account| (account.id, account.name.clone(), account.created_at))
+        .collect();
+    let stalled = stalled_accounts(&rows, &last, now);
+    if stalled.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let details: Vec<String> = stalled
+        .iter()
+        .map(|item| format!("{}：已 {} 分钟未采集到新数据", item.name, item.minutes))
+        .collect();
+    let message = Message::alert(
+        "采集停滞",
+        "用量停止更新后熔断将不再生效，请检查云接口、队列积压与 Worker 日志",
+    )
+    .with_details(details.clone())
+    .with_group("CloudFuse");
+
+    // 每小时最多提醒一次：停滞往往持续很久，但不能每分钟刷屏。
+    // 用账号级空主体做去重键，period 取「整点小时」。
+    let hour_bucket = (now / 3_600_000).to_string();
+    for account in &stalled {
+        let _ = gate
+            .send_once(
+                db,
+                account.account_id,
+                QuotaScope::Account,
+                "",
+                &hour_bucket,
+                message.clone(),
+                now,
+            )
+            .await;
+    }
+    Ok(stalled)
+}
+
 /// 读取某个主体的 DNS 绑定（分组 + 记录名）。
 ///
 /// 未开启、未选分组、或分组不完整时返回 `None` —— 调用方据此跳过联动。
@@ -1723,6 +1817,43 @@ mod tests {
             ..running
         };
         assert!(!dns_wants_published(&caps, &no_ip, None, Some(&rule)));
+    }
+
+    /// 采集停滞判定。
+    ///
+    /// 这条告警是「熔断静默失效」的唯一防线：采集停了，阈值就永远不会触发，
+    /// 而界面看起来只是「数字没变」。
+    #[test]
+    fn stalled_accounts_respect_threshold_and_creation_time() {
+        let now = 1_800_000_000_000;
+        let accounts = vec![
+            (1_i64, "刚采集过".to_string(), now - 3_600_000),
+            (2, "停了 20 分钟".to_string(), now - 3_600_000),
+            // 新账号从未成功过：以创建时间起算，刚建的不该告警
+            (3, "刚建好".to_string(), now - 60_000),
+            // 建好很久仍未成功：要告警
+            (4, "一直没成功".to_string(), now - 3_600_000),
+        ];
+        let mut last = HashMap::new();
+        last.insert(1, now - 60_000); // 1 分钟前成功
+        last.insert(2, now - 20 * 60_000); // 20 分钟前成功
+        // 3、4 没有记录
+
+        let stalled = stalled_accounts(&accounts, &last, now);
+        let ids: Vec<i64> = stalled.iter().map(|item| item.account_id).collect();
+        assert_eq!(ids, vec![2, 4], "只应报「超阈值且确实没数据」的账号");
+
+        let two = stalled.iter().find(|item| item.account_id == 2).unwrap();
+        assert_eq!(two.minutes, 20);
+    }
+
+    #[test]
+    fn stalled_accounts_is_empty_when_healthy() {
+        let now = 1_800_000_000_000;
+        let accounts = vec![(1_i64, "ok".to_string(), now - 3_600_000)];
+        let mut last = HashMap::new();
+        last.insert(1, now - 60_000);
+        assert!(stalled_accounts(&accounts, &last, now).is_empty());
     }
 
     #[test]

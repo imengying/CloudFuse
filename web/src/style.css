@@ -720,6 +720,15 @@ p {
   font-size: 13px;
 }
 
+/* 多行配置（实例清单 / 额度覆盖）：保持等宽，方便按行对齐查看 */
+.textarea {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.6;
+  resize: vertical;
+  min-height: 68px;
+}
+
 .input:focus {
   outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
   outline-offset: 1px;

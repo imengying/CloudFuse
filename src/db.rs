@@ -208,6 +208,30 @@ impl Db {
             .await
     }
 
+    /// 每个账号「最后一次成功采样的时间」。
+    ///
+    /// 取 `usage_current.sampled_at` 的最大值：采样成功才会更新它，
+    /// 失败时采集器保留旧值并标记 stale —— 所以它天然就是
+    /// 「最后一次成功」的时间，正是停滞判定需要的口径。
+    pub async fn last_success_samples(&self) -> worker::Result<std::collections::HashMap<i64, i64>> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            account_id: i64,
+            last_at: i64,
+        }
+        let rows: Vec<Row> = self
+            .query(
+                "SELECT account_id, MAX(sampled_at) AS last_at
+                 FROM usage_current GROUP BY account_id",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.account_id, row.last_at))
+            .collect())
+    }
+
     pub async fn get_account(&self, id: i64) -> worker::Result<Option<AccountRow>> {
         self.query_first("SELECT * FROM accounts WHERE id = ?", &[j_i64(id)])
             .await

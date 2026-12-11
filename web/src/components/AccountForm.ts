@@ -152,6 +152,55 @@ function renderForm(
       return field(item.label, input, item.hint)
     }
 
+    // 每行一个实例名：比逗号更易读，也允许用户直接从别处粘贴一列
+    if (item.kind === 'list') {
+      const existingList = Array.isArray(previous[item.key]) ? (previous[item.key] as string[]) : []
+      const textarea = el('textarea', {
+        class: 'input textarea',
+        rows: '3',
+        placeholder: item.hint ?? '',
+      })
+      textarea.value = existingList.join('\n')
+      configValues[item.key] = existingList
+      textarea.addEventListener('input', () => {
+        configValues[item.key] = textarea.value
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+      })
+      return field(item.label, textarea, item.hint)
+    }
+
+    // 每行「名称=GB」：额度在界面上按 GB 填，后端要的是字节
+    if (item.kind === 'map_bytes') {
+      const existingMap =
+        previous[item.key] && typeof previous[item.key] === 'object'
+          ? (previous[item.key] as Record<string, number>)
+          : {}
+      const textarea = el('textarea', {
+        class: 'input textarea',
+        rows: '3',
+        placeholder: 'web-1=1000',
+      })
+      textarea.value = Object.entries(existingMap)
+        .map(([key, bytes]) => `${key}=${(Number(bytes) / 1e9).toFixed(0)}`)
+        .join('\n')
+      configValues[item.key] = existingMap
+      textarea.addEventListener('input', () => {
+        const map: Record<string, number> = {}
+        for (const line of textarea.value.split('\n')) {
+          const [rawKey, rawGb] = line.split('=').map((part) => part.trim())
+          if (!rawKey) continue
+          const gb = Number(rawGb)
+          // 非法数值直接忽略：宁可少覆盖一个，也不要把额度算成 0
+          if (!Number.isFinite(gb) || gb <= 0) continue
+          map[rawKey] = Math.round(gb * 1e9)
+        }
+        configValues[item.key] = map
+      })
+      return field(item.label, textarea, item.hint)
+    }
+
     if (item.kind === 'select') {
       // 候选项完全由后端下发，前端不硬编码任何厂商选项
       const select = selectInput(

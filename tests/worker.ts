@@ -1258,6 +1258,71 @@ async function history(
   return json(response)
 }
 
+/**
+ * 实例过滤：`monitored_instances` 决定哪些实例进入监控。
+ *
+ * 这个开关的价值是省子请求：一个区域里只有一两台需要盯，
+ * 没必要为其余实例各花两次指标调用。
+ */
+test('AWS：只监控指定实例时其余实例不入库', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    { name: 'watch-me', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+    { name: 'skip-me', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+  ]
+  state.lightsailTraffic = {}
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 过滤',
+    credentials: { access_key_id: 'AKIDFILTER', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'], monitored_instances: ['watch-me'] },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  const overview = await json<{ accounts: { id: number; instances: { key: string }[] }[] }>(
+    await call('/api/v1/overview'),
+  )
+  const instances = overview.accounts.find((item) => item.id === accountId)?.instances ?? []
+  assert.deepEqual(
+    instances.map((item) => item.key),
+    ['watch-me'],
+    '只应监控列表里的实例',
+  )
+})
+
+test('AWS：实例额度覆盖优先于 API 值', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    { name: 'quota-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+  ]
+  state.lightsailTraffic = {}
+
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 额度覆盖',
+    credentials: { access_key_id: 'AKIDQUOTAOVR', secret_access_key: 'secret' },
+    config: {
+      regions: ['us-east-1'],
+      // 手动指定 2 TB，覆盖 API / bundle 表给出的 1 TB
+      instance_quota_overrides: { 'quota-1': 2_000_000_000_000 },
+    },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  const overview = await json<{
+    accounts: { id: number; quotas: { subject: string; quota_bytes: number | null }[] }[]
+  }>(await call('/api/v1/overview'))
+  const quota = overview.accounts
+    .find((item) => item.id === accountId)
+    ?.quotas.find((item) => item.subject === 'quota-1')
+  assert.equal(quota?.quota_bytes, 2_000_000_000_000, '用户覆盖值应生效')
+})
+
 // ===========================================================================
 // DDNS 分组
 // ===========================================================================

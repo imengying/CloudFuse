@@ -523,6 +523,22 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
                             hint: Some("0 表示不告警"),
                             options: Vec::new(),
                         },
+                        ConfigField {
+                            key: "monitored_instances",
+                            label: "只监控这些实例",
+                            kind: "list",
+                            max: None,
+                            hint: Some("留空 = 监控所选区域内的全部实例；每行一个实例名"),
+                            options: Vec::new(),
+                        },
+                        ConfigField {
+                            key: "instance_quota_overrides",
+                            label: "实例额度覆盖（GB）",
+                            kind: "map_bytes",
+                            max: None,
+                            hint: Some("每行「实例名=GB」。仅在 API 未返回权威额度时需要"),
+                            options: Vec::new(),
+                        },
                     ],
                 },
             }

@@ -405,7 +405,12 @@ impl ProviderError {
     pub fn is_retryable(&self) -> bool {
         match self {
             ProviderError::Network(message) => !message.contains("DNS 解析失败"),
-            ProviderError::Api { code, http, .. } => {
+            ProviderError::Api {
+                code,
+                message,
+                http,
+            } => {
+                // Cloudflare 1016 是目标域名解析失败，快速重试无益，等下一轮。
                 if *http == 530 {
                     return false;
                 }
@@ -413,12 +418,23 @@ impl ProviderError {
                     return true;
                 }
                 let code = code.to_ascii_lowercase();
-                code.starts_with("throttling")
+                // 时间戳过期/格式不对：重试会重新生成时间戳并重签，能自行恢复。
+                // 本机时钟漂移时这是**唯一**能靠重试救回来的错误。
+                let detail = format!("{code} {}", message.to_ascii_lowercase());
+                let timestamp_error = detail.contains("timestamp")
+                    && (detail.contains("expired")
+                        || detail.contains("notsupplied")
+                        || detail.contains("missing"));
+                // CDT 的空明细是接口异步计量导致的瞬态结果，
+                // 重试才有意义（`query_cdt_traffic` 的「连续 3 次」依赖它）。
+                code == "invalidtrafficdetails"
+                    || code.starts_with("throttling")
                     || code.contains("serviceunavailable")
                     || code.contains("internalerror")
                     || code.contains("serviceexception")
                     || code.contains("timeout")
                     || code.contains("busy")
+                    || timestamp_error
             }
             _ => false,
         }
@@ -594,11 +610,23 @@ impl ProviderClient {
         }
     }
 
-    /// 读取用量。`period` 由调用方给出，保证同一轮采样的账期一致。
-    pub async fn read_usage(&self, period: &BillingPeriod) -> Result<Vec<UsageReading>, ProviderError> {
+    /// 读取用量。
+    ///
+    /// `period` 由调用方给出，保证同一轮采样的账期一致；
+    /// `instances` 是本轮 `discover()` 的结果 —— 传进去而不是让 provider
+    /// 再查一次，避免每轮重复消耗一次子请求。
+    pub async fn read_usage(
+        &self,
+        period: &BillingPeriod,
+        instances: &[InstanceDescriptor],
+        discovery_error: Option<&ProviderError>,
+    ) -> Result<Vec<UsageReading>, ProviderError> {
         match self {
+            // 阿里云是账号级配额，用量与实例列表无关
             ProviderClient::Aliyun(c) => c.read_usage(period).await,
-            ProviderClient::Lightsail(c) => c.read_usage(period).await,
+            ProviderClient::Lightsail(c) => {
+                c.read_usage(period, instances, discovery_error).await
+            }
         }
     }
 
@@ -825,6 +853,43 @@ mod tests {
             aws.contains(&OverLimitAction::StopAndNotify),
             "超限停机是光帆止损的关键动作"
         );
+    }
+
+    /// 重试分类决定了「一次抖动能否自愈」。
+    ///
+    /// 两类容易被漏掉、但重试确实能救回来的错误：
+    /// * 时间戳过期（本机时钟漂移）—— 重试会重新签名；
+    /// * CDT 空明细（计量异步返回）—— 重试才可能拿到数据。
+    #[test]
+    fn retryable_errors_cover_timestamp_and_empty_traffic() {
+        let api = |code: &str, message: &str, http: u16| ProviderError::Api {
+            code: code.into(),
+            message: message.into(),
+            http,
+        };
+        assert!(
+            api(
+                "InvalidTimeStamp.Expired",
+                "Specified time stamp or date value is expired.",
+                400
+            )
+            .is_retryable(),
+            "时间戳过期重试会重新签名，应可重试"
+        );
+        assert!(
+            api("InvalidTrafficDetails", "空明细", 200).is_retryable(),
+            "CDT 空明细是瞬态结果，应可重试"
+        );
+        assert!(api("Throttling.User", "限流", 400).is_retryable());
+
+        // 不该重试：鉴权失败、缺参、域名解析失败
+        assert!(!api("InvalidAccessKeyId.NotFound", "AK 不存在", 400).is_retryable());
+        assert!(!api("MissingParameter", "缺参", 400).is_retryable());
+        assert!(!api("AnyCode", "x", 530).is_retryable());
+        // 普通 4xx 且不在白名单
+        assert!(!api("InvalidInstanceId.NotFound", "实例不存在", 404).is_retryable());
+        // 5xx 一律可重试
+        assert!(api("InternalError", "x", 503).is_retryable());
     }
 
     #[test]
