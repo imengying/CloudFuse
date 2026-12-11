@@ -65,6 +65,7 @@
    - Build command：`bun run build`
    - Deploy command：`bun run deploy`
 2. 首次部署会自动建 D1、任务队列与死信队列，并应用迁移。
+   自备构建 API Token 时，需授予 **D1**、**Workers Scripts** 与 **Queues** 的编辑权限。
 3. 在 Worker 的 **Settings → Variables and Secrets** 添加三个 Secret：
 
 | 变量 | 说明 |
@@ -72,6 +73,9 @@
 | `MASTER_KEY` | `openssl rand -hex 32`。加密所有凭据并签名会话，**务必备份** |
 | `ADMIN_USERNAME` | 面板管理员用户名 |
 | `ADMIN_PASSWORD` | 面板管理员密码 |
+
+请备份 `MASTER_KEY` 并在后续部署中沿用：面板用它解密已保存的云账号、DDNS、通知及
+人机校验凭据，也用它校验登录会话。**轮换会导致所有已存密文无法解密。**
 
 其余配置（云账号、Turnstile、通知、日报、时区、Cloudflare DNS）全在网页「设置」里改，
 存 D1、即时生效，不需要重新部署。

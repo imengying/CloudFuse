@@ -6,13 +6,18 @@
 # 32 字节主密钥：64 字符 Hex 或 32 字节 Base64。
 # 用于 AES-256-GCM 加密云凭据 / TG Token / Bark Key / Turnstile 私钥，
 # 同时充当会话 Token 的 HMAC 密钥。轮换会导致所有已存密文无法解密。
-# ⚠️ 下面这个是**示例值，仅供本地调试**。生产务必换成自己生成的：
-MASTER_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
+#
+# ⚠️ 这里刻意不留示例值：仓库是公开的，任何写死的密钥都不该被复制。
+#    请自己生成后填入（生成结果不要提交）：
+#
+#      openssl rand -hex 32
+#
+MASTER_KEY=
 
 # 管理员账号：两者都必需，缺任一项登录会返回 500 credentials_not_configured
-ADMIN_USERNAME=admin
+ADMIN_USERNAME=
 # 生产环境用 16 位以上强密码
-ADMIN_PASSWORD=local-dev-password
+ADMIN_PASSWORD=
 
 # Turnstile 默认不启用，这里不需要配置。
 # 需要人机校验时：登录后到 设置 → 人机校验 填两个 key（存 D1，加密保存私钥）。
