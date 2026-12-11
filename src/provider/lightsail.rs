@@ -34,12 +34,25 @@ use worker::{Headers, Method, Request, RequestInit};
 
 use super::{
     BillingPeriod, DiscoverOutcome, InstanceDescriptor, InstanceStatus, LedgerEntry, PowerAction,
-    ProviderError, QuotaScope, RotatedIp, UsageReading,
+    DeleteOutcome, ProviderError, QuotaScope, QuotaUsage, RotatedIp, StaticIp, UsageReading,
 };
 
 type HmacSha256 = Hmac<Sha256>;
 
 const SERVICE: &str = "lightsail";
+
+/// Service Quotas 的签名服务名与 JSON 1.1 target 前缀。
+///
+/// 它是**独立于 Lightsail 的服务**，host、签名服务名、target 前缀都不同，
+/// 配额查询必须走另一条签名路径。
+const QUOTAS_SERVICE: &str = "servicequotas";
+const QUOTAS_TARGET_PREFIX: &str = "ServiceQuotasV20190624";
+
+/// Lightsail 的 Service Quotas 配额代码（按区域生效）。
+///
+/// vCPU 配额就是社区常说的「5V / 8V / 32V」档位。
+const QUOTA_CODE_VCPU: &str = "L-4259AF9B";
+const QUOTA_CODE_STATIC_IPS: &str = "L-BBF0F260";
 /// JSON 1.1 协议的 `X-Amz-Target` 前缀。
 const TARGET_PREFIX: &str = "Lightsail_20161128";
 const REQUEST_TIMEOUT_MS: u64 = 8_000;
@@ -761,6 +774,50 @@ impl LightsailClient {
         Ok(out)
     }
 
+    /// 读取区域内全部静态 IP（含未绑定的）。
+    ///
+    /// 配额统计必须算上未绑定的：它们照样占配额、照样计费。
+    async fn list_all_static_ips(&self, region: &str) -> Result<Vec<StaticIp>, ProviderError> {
+        let mut out = Vec::new();
+        let mut page_token: Option<String> = None;
+        for _ in 0..10 {
+            let body = match &page_token {
+                Some(token) => json!({ "pageToken": token }).to_string(),
+                None => "{}".to_string(),
+            };
+            let value = self.call(region, "GetStaticIps", &body).await?;
+            for item in value.get("staticIps").and_then(Value::as_array).into_iter().flatten() {
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                let attached = item.get("isAttached").and_then(Value::as_bool).unwrap_or(false);
+                out.push(StaticIp {
+                    name: name.to_string(),
+                    ip_address: item
+                        .get("ipAddress")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    attached_to: attached
+                        .then(|| item.get("attachedTo").and_then(Value::as_str))
+                        .flatten()
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                });
+            }
+            match value.get("nextPageToken").and_then(Value::as_str) {
+                Some(token) if !token.is_empty() && Some(token) != page_token.as_deref() => {
+                    page_token = Some(token.to_string());
+                }
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
     /// 读取区域内「实例名 → 静态 IP 名称」映射（含分页）。
     async fn list_static_ips(
         &self,
@@ -905,6 +962,188 @@ impl LightsailClient {
             .and_then(Value::as_str)
             .filter(|ip| !ip.is_empty())
             .map(str::to_string))
+    }
+
+    /// 调用 Service Quotas（JSON 1.1，与 Lightsail 同协议但 host 与签名服务不同）。
+    ///
+    /// 单独一个方法而不是复用 `call`：后者的 host 与签名服务名写死为
+    /// lightsail，混在一起容易把两者改串。
+    async fn call_quotas(&self, region: &str, action: &str, body: &str) -> Result<Value, ProviderError> {
+        let host = format!("servicequotas.{region}.amazonaws.com");
+        let target = format!("{QUOTAS_TARGET_PREFIX}.{action}");
+        let amz_date = amz_date(self.now());
+        let mut headers: Vec<(String, String)> = vec![
+            ("content-type".into(), "application/x-amz-json-1.1".into()),
+            ("host".into(), host.clone()),
+            ("x-amz-date".into(), amz_date.clone()),
+            ("x-amz-target".into(), target),
+        ];
+        if let Some(token) = &self.session_token {
+            headers.push(("x-amz-security-token".into(), token.clone()));
+        }
+        let parts = sign_v4(
+            "POST",
+            "/",
+            "",
+            &headers,
+            body.as_bytes(),
+            &self.access_key_id,
+            &self.secret_access_key,
+            region,
+            QUOTAS_SERVICE,
+            &amz_date,
+        );
+        headers.push(("authorization".into(), parts.authorization));
+
+        let out = Headers::new();
+        for (name, value) in &headers {
+            out.set(name, value)
+                .map_err(|_| ProviderError::Network(format!("请求头 {name} 非法")))?;
+        }
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(out)
+            .with_body(Some(worker::wasm_bindgen::JsValue::from_str(body)));
+        let request = Request::new_with_init(&format!("https://{host}/"), &init)
+            .map_err(|e| ProviderError::Network(format!("构造配额请求失败：{e}")))?;
+
+        let (status, text) = crate::runtime::fetch_text(request, REQUEST_TIMEOUT_MS)
+            .await
+            .map_err(map_network_error)?;
+        parse_response(status, &text, action).map_err(|err| {
+            sanitize_error(err, &[&self.access_key_id, &self.secret_access_key])
+        })
+    }
+
+    /// 读取区域配额：vCPU 上限与静态 IP 上限。
+    ///
+    /// 单项查询失败不致命 —— 新账号或受限账号可能查不到可调整配额，
+    /// 这时返回 `None` 而不是整个失败：界面显示「未知」比报错更有用。
+    pub async fn read_quotas(&self, region: &str) -> Result<QuotaUsage, ProviderError> {
+        let fetch = |code: &'static str| async move {
+            let body = json!({ "ServiceCode": "lightsail", "QuotaCode": code }).to_string();
+            match self.call_quotas(region, "GetServiceQuota", &body).await {
+                Ok(value) => Ok(value
+                    .get("Quota")
+                    .and_then(|quota| quota.get("Value"))
+                    .and_then(value_as_f64)),
+                // 配额未开通 / 无权限 / 区域不支持：降级为未知，不报错
+                Err(err) if !err.is_retryable() => {
+                    log_warn!(
+                        "{}",
+                        json!({
+                            "event": "lightsail_quota_unavailable",
+                            "region": region,
+                            "quota_code": code,
+                            "error": err.short(),
+                        })
+                    );
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            }
+        };
+
+        let vcpu_quota = fetch(QUOTA_CODE_VCPU).await?;
+        let static_ip_quota = fetch(QUOTA_CODE_STATIC_IPS).await?;
+
+        // 实际占用从 Lightsail 自己数：配额是「上限」，占用要数真实资源。
+        // 静态 IP 无论是否绑定都占配额，未绑定的同样计费 —— 所以要单独统计。
+        let all_static_ips = self.list_all_static_ips(region).await.unwrap_or_default();
+        let attached = all_static_ips
+            .iter()
+            .filter(|item| item.attached_to.is_some())
+            .count();
+        let instances = self.discover_region(region).await.unwrap_or_default();
+
+        Ok(QuotaUsage {
+            region: region.to_string(),
+            vcpu_quota,
+            static_ip_quota,
+            static_ip_used: all_static_ips.len(),
+            static_ip_attached: attached,
+            static_ip_unattached: all_static_ips.len() - attached,
+            instance_count: instances.len(),
+            vcpu_tier: vcpu_quota.map(format_vcpu_tier),
+        })
+    }
+
+    /// 删除实例并释放它关联的静态 IP。
+    ///
+    /// **顺序至关重要**：先删实例，再释放静态 IP。反过来的话实例还挂着
+    /// 那个地址，AWS 会拒绝释放（`InvalidInputException`）。
+    ///
+    /// 关联判定不能只看 `attachedTo`：删实例后 AWS 会自动解绑，那时
+    /// `attachedTo` 已经为空，靠它就找不到要释放的地址了。所以要在**删除前**
+    /// 先记录，并且额外按命名前缀兜底 —— 换 IP 生成的名称是
+    /// `<实例名>-sip-<时间戳>`，即使绑定关系丢了也能认出来。
+    ///
+    /// 释放失败只告警不中断：实例已经删掉，为一个残留的静态 IP 让整个操作
+    /// 失败会让用户重试删除一个不存在的实例。已不存在的地址视为成功。
+    pub async fn delete_instance(
+        &self,
+        instance_key: &str,
+        region: &str,
+    ) -> Result<DeleteOutcome, ProviderError> {
+        let all_static_ips = self.list_all_static_ips(region).await.unwrap_or_default();
+
+        // 删除前记录关联的静态 IP —— 删除后就查不到绑定关系了
+        let mut related: Vec<String> = all_static_ips
+            .iter()
+            .filter(|item| item.attached_to.as_deref() == Some(instance_key))
+            .map(|item| item.name.clone())
+            .collect();
+        // 前缀兜底：换 IP 留下的命名规律
+        for item in &all_static_ips {
+            let is_ours = item.name.starts_with(&format!("{instance_key}-sip-"))
+                || item.name.starts_with(&format!("{instance_key}-ip"));
+            if is_ours && !related.contains(&item.name) {
+                related.push(item.name.clone());
+            }
+        }
+        related.sort();
+        related.dedup();
+
+        self.call(
+            region,
+            "DeleteInstance",
+            &json!({ "instanceName": instance_key, "forceDeleteAddOns": true }).to_string(),
+        )
+        .await?;
+
+        let mut released = Vec::new();
+        let mut failed = Vec::new();
+        for name in &related {
+            match self
+                .call(region, "ReleaseStaticIp", &json!({ "staticIpName": name }).to_string())
+                .await
+            {
+                Ok(_) => released.push(name.clone()),
+                Err(err) => {
+                    // 实例删除后地址可能已被 AWS 自动释放，视为成功
+                    let text = err.short();
+                    if text.contains("NotFound") || text.contains("不存在") {
+                        released.push(name.clone());
+                    } else {
+                        log_warn!(
+                            "{}",
+                            json!({
+                                "event": "static_ip_release_after_delete_failed",
+                                "instance": instance_key,
+                                "static_ip_name": name,
+                                "error": text,
+                            })
+                        );
+                        failed.push(name.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(DeleteOutcome {
+            released_static_ips: released,
+            failed_static_ips: failed,
+        })
     }
 
     /// 电源操作：开机 / 停机。
@@ -1259,6 +1498,19 @@ fn parse_instance(
             || static_ip_name.is_some(),
         static_ip_name: static_ip_name.map(str::to_string),
     })
+}
+
+/// 把 vCPU 配额格式化成社区惯用的档位标签（5V / 8V / 32V）。
+fn format_vcpu_tier(vcpu: f64) -> String {
+    if vcpu <= 0.0 {
+        return "未知".to_string();
+    }
+    if (vcpu - vcpu.round()).abs() < 1e-6 {
+        format!("{}V", vcpu.round() as i64)
+    } else {
+        // 非整数配额（极少见）去掉多余的尾随零
+        format!("{}V", vcpu)
+    }
 }
 
 /// 解析 `GetStaticIps` 响应，返回「实例名 → 静态 IP 名称」映射。

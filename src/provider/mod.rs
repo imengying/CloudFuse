@@ -85,6 +85,8 @@ impl ProviderId {
                 usage_split_in_out: false,
                 region_selector: false,
                 ip_rotate: false,
+                instance_delete: false,
+                quota_query: false,
                 period_label: "北京时间账期",
             },
             // AWS 光帆：实例级套餐配额。
@@ -105,6 +107,8 @@ impl ProviderId {
                 usage_split_in_out: true,
                 region_selector: true,
                 ip_rotate: true,
+                instance_delete: true,
+                quota_query: true,
                 period_label: "UTC 自然月",
             },
         }
@@ -159,6 +163,10 @@ pub struct Capabilities {
     /// 只有光帆有完整的静态 IP 生命周期（分配 / 解绑 / 绑定 / 释放）。
     /// 阿里云的 EIP 换绑语义与计费规则不同，不在这里硬凑。
     pub ip_rotate: bool,
+    /// 是否支持删除实例并释放关联的公网 IP。
+    pub instance_delete: bool,
+    /// 是否能查询区域配额（vCPU / 静态 IP 上限）。
+    pub quota_query: bool,
     pub period_label: &'static str,
 }
 
@@ -675,6 +683,26 @@ impl ProviderClient {
         }
     }
 
+    /// 删除实例并释放关联的公网 IP。
+    pub async fn delete_instance(
+        &self,
+        instance_key: &str,
+        region: &str,
+    ) -> Result<DeleteOutcome, ProviderError> {
+        match self {
+            ProviderClient::Aliyun(_) => Err(ProviderError::Unsupported("删除实例")),
+            ProviderClient::Lightsail(c) => c.delete_instance(instance_key, region).await,
+        }
+    }
+
+    /// 读取区域配额与实际占用。
+    pub async fn read_quotas(&self, region: &str) -> Result<QuotaUsage, ProviderError> {
+        match self {
+            ProviderClient::Aliyun(_) => Err(ProviderError::Unsupported("配额查询")),
+            ProviderClient::Lightsail(c) => c.read_quotas(region).await,
+        }
+    }
+
     /// 电源操作 —— 能力为假时必须返回 `Unsupported`，不得发起请求。
     /// `stop_mode` 只在停机时有意义。
     ///
@@ -694,6 +722,44 @@ impl ProviderClient {
             ProviderClient::Lightsail(c) => c.set_power(instance_key, action, region).await,
         }
     }
+}
+
+/// 一条静态 IP 记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticIp {
+    pub name: String,
+    pub ip_address: String,
+    /// 绑定的实例名；未绑定为 `None`。
+    pub attached_to: Option<String>,
+}
+
+/// 区域配额与实际占用。
+///
+/// 配额值可能为 `None`：新账号或受限账号查不到可调整配额，
+/// 这时界面显示「未知」比报错更有用。
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaUsage {
+    pub region: String,
+    /// vCPU 上限（社区说的 5V / 8V / 32V）。
+    pub vcpu_quota: Option<f64>,
+    /// 静态 IP 上限。
+    pub static_ip_quota: Option<f64>,
+    /// 已分配的静态 IP 数（绑定与未绑定都算，两者都占配额）。
+    pub static_ip_used: usize,
+    pub static_ip_attached: usize,
+    pub static_ip_unattached: usize,
+    pub instance_count: usize,
+    /// `vcpu_quota` 的展示标签，例如 `8V`。
+    pub vcpu_tier: Option<String>,
+}
+
+/// 删除实例的结果。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeleteOutcome {
+    /// 已释放的静态 IP（含「本来就不存在」的）。
+    pub released_static_ips: Vec<String>,
+    /// 释放失败的静态 IP —— 它们仍在计费，需要人工处理。
+    pub failed_static_ips: Vec<String>,
 }
 
 /// 换 IP 的结果。

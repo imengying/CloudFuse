@@ -510,6 +510,32 @@ impl Db {
         Ok(removed)
     }
 
+    /// 删除实例及其全部关联数据。
+    ///
+    /// 关联表用 `(account_id, scope, subject)` 引用实例，**没有外键级联**，
+    /// 所以必须显式清理 —— 否则配额配置、用量、历史、DNS 状态会变成孤儿，
+    /// 界面上还会显示一个已经不存在的主体的用量。
+    ///
+    /// 历史数据也一并删除：实例没了，它的流量曲线不再有意义。
+    pub async fn delete_instance_data(
+        &self,
+        account_id: i64,
+        instance_key: &str,
+    ) -> worker::Result<()> {
+        for sql in [
+            "DELETE FROM quota_rules WHERE account_id = ? AND scope = 'instance' AND subject = ?",
+            "DELETE FROM usage_current WHERE account_id = ? AND scope = 'instance' AND subject = ?",
+            "DELETE FROM usage_history WHERE account_id = ? AND scope = 'instance' AND subject = ?",
+            "DELETE FROM usage_ledger WHERE account_id = ? AND scope = 'instance' AND subject = ?",
+            "DELETE FROM dns_records WHERE account_id = ? AND scope = 'instance' AND subject = ?",
+            "DELETE FROM instances WHERE account_id = ? AND instance_key = ?",
+        ] {
+            self.exec(sql, &[j_i64(account_id), j_text(instance_key)])
+                .await?;
+        }
+        Ok(())
+    }
+
     /// 更新实例的电源状态（含过渡态到期时间）。
     /// 换 IP 之后更新实例的地址与静态 IP 标记。
     ///

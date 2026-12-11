@@ -27,6 +27,8 @@ export interface AccountCardHandlers {
   onPower: (account: AccountOverview, instanceKey: string, action: 'start' | 'stop') => void
   onSchedule: (account: AccountOverview, instanceKey: string) => void
   onRotateIp: (account: AccountOverview, instanceKey: string) => void
+  onDeleteInstance: (account: AccountOverview, instanceKey: string) => void
+  onQuotas: (account: AccountOverview) => void
   onDelete: (account: AccountOverview) => void
 }
 
@@ -104,6 +106,10 @@ function header(account: AccountOverview, handlers: AccountCardHandlers): HTMLEl
       'div',
       { class: 'card-actions' },
       topIcon('刷新', icons.refresh, () => void refreshAccount(account.id)),
+      // 配额查询：仅 quota_query 的厂商
+      can(caps, 'quota_query')
+        ? topIcon('配额', icons.chart, () => handlers.onQuotas(account))
+        : null,
       // 仅 scheduled_power 的厂商显示「DNS 同步」入口（DNS 是唯一熔断手段）
       can(caps, 'dns_linkage')
         ? topIcon('设置', icons.settings, () => handlers.onQuotaEdit(account, account.quotas[0]))
@@ -360,6 +366,20 @@ function instanceRow(
         class: 'button button--ghost button--small',
         text: instance.schedule?.start_cron || instance.schedule?.stop_cron ? '定时' : '设定时',
         on: { click: () => handlers.onSchedule(account, instance.key) },
+      }),
+    )
+  }
+
+  // 删除实例：放在最后且用危险样式 —— 它不可撤销。
+  // 必须确认实例当前是「已停机」才允许删除：运行中删除等于直接丢数据，
+  // 而 AWS 本身也建议先停机。
+  if (can(caps, 'instance_delete')) {
+    actions.push(
+      el('button', {
+        class: 'button button--ghost button--small button--danger',
+        text: '删除',
+        'data-tip': '删除实例并释放关联的静态 IP（不可撤销）',
+        on: { click: () => handlers.onDeleteInstance(account, instance.key) },
       }),
     )
   }

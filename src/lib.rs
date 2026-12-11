@@ -1665,6 +1665,134 @@ async fn handle_rotate_ip(
     .await
 }
 
+/// 删除实例并释放关联静态 IP。
+///
+/// 走任务队列：要先摘 DNS、再删实例、再释放静态 IP、最后清本地数据，
+/// 任意一步失败都要能中止并给出原因，同步执行既占请求预算也没法重试。
+async fn handle_delete_instance(
+    app: &AppCtx,
+    account_id: i64,
+    instance_key: &str,
+) -> worker::Result<Response> {
+    let Some(account) = app.db.get_account(account_id).await? else {
+        return error_response(404, "账号不存在");
+    };
+    let Some(provider) = account.provider_id() else {
+        return error_response(500, "账号的云厂商无效");
+    };
+    if !provider.capabilities().instance_delete {
+        return error_with_code(
+            403,
+            format!("{} 不支持删除实例", provider.display_name()),
+            "capability_unsupported",
+        );
+    }
+    submit_job(
+        app,
+        jobs::JobTask::DeleteInstance {
+            account_id,
+            instance_key: instance_key.to_string(),
+            config_version: account.config_version,
+        },
+        Some(account_id),
+    )
+    .await
+}
+
+/// 读取账号各区域的配额与实际占用。
+///
+/// 同步执行：只读查询、单区域两次调用，放在请求里比排队更符合直觉
+/// （用户点「查看配额」就是想立刻看到）。
+async fn handle_quotas(app: &AppCtx, account_id: i64, req: &Request) -> worker::Result<Response> {
+    let Some(account) = app.db.get_account(account_id).await? else {
+        return error_response(404, "账号不存在");
+    };
+    let Some(provider) = account.provider_id() else {
+        return error_response(500, "账号的云厂商无效");
+    };
+    if !provider.capabilities().quota_query {
+        return error_with_code(
+            403,
+            format!("{} 不支持配额查询", provider.display_name()),
+            "capability_unsupported",
+        );
+    }
+    let runtime = match scheduler::build_runtime(&app.crypto, &account) {
+        Ok(runtime) => runtime,
+        Err(err) => return error_response(400, err.short()),
+    };
+
+    // 区域过滤：?region=xxx 只查一个区域
+    let params = query_map(req);
+    let only = query_str(&params, "region").map(str::to_string);
+
+    // 区域列表来自账号配置（只有光帆有多区域概念）
+    let regions: Vec<String> = match &runtime.ctx.config {
+        provider::ProviderConfig::Lightsail(config) => config.regions.clone(),
+        provider::ProviderConfig::Aliyun(_) => Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for region in &regions {
+        if let Some(filter) = &only
+            && filter != region
+        {
+            continue;
+        }
+        match runtime.client.read_quotas(region).await {
+            Ok(usage) => out.push(RegionQuotaOut {
+                region: usage.region,
+                vcpu_quota: usage.vcpu_quota,
+                vcpu_tier: usage.vcpu_tier,
+                static_ip_quota: usage.static_ip_quota,
+                static_ip_used: usage.static_ip_used,
+                static_ip_attached: usage.static_ip_attached,
+                static_ip_unattached: usage.static_ip_unattached,
+                instance_count: usage.instance_count,
+                error: None,
+            }),
+            // 单区域失败不影响其余区域：配额查询是「尽力而为」的
+            Err(err) => {
+                log_warn!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "quota_query_failed",
+                        "account_id": account_id,
+                        "region": region,
+                        "error": err.short(),
+                    })
+                );
+                out.push(RegionQuotaOut {
+                    region: region.clone(),
+                    vcpu_quota: None,
+                    vcpu_tier: None,
+                    static_ip_quota: None,
+                    static_ip_used: 0,
+                    static_ip_attached: 0,
+                    static_ip_unattached: 0,
+                    instance_count: 0,
+                    error: Some(err.short()),
+                });
+            }
+        }
+    }
+    ok(&out)
+}
+
+#[derive(serde::Serialize)]
+struct RegionQuotaOut {
+    region: String,
+    vcpu_quota: Option<f64>,
+    vcpu_tier: Option<String>,
+    static_ip_quota: Option<f64>,
+    static_ip_used: usize,
+    static_ip_attached: usize,
+    static_ip_unattached: usize,
+    instance_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 async fn handle_schedule(
     app: &AppCtx,
     account_id: i64,
@@ -1981,6 +2109,7 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
         (Some("quota-rules"), Method::Put) => {
             handle_save_quota_rule(app, account_id, req).await
         }
+        (Some("quotas"), Method::Get) => handle_quotas(app, account_id, &req).await,
         (Some("instances"), _) => {
             let Some(instance_key) = segments.get(5) else {
                 return error_response(400, "缺少实例 ID");
@@ -1991,6 +2120,9 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
                 }
                 (Some("rotate-ip"), Method::Post) => {
                     handle_rotate_ip(app, account_id, instance_key).await
+                }
+                (Some("delete"), Method::Post) => {
+                    handle_delete_instance(app, account_id, instance_key).await
                 }
                 (Some("schedule"), Method::Put) => {
                     handle_schedule(app, account_id, instance_key, req).await

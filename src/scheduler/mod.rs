@@ -655,6 +655,44 @@ async fn withdraw_dns(
     })
 }
 
+/// 删除实例**之前**把它的 DNS 记录从 Cloudflare 摘掉。
+///
+/// 实例删掉之后再摘就晚了：那条 A 记录会一直指向一个不存在的 IP，
+/// 而库里已经没有主体去认领它 —— 没有任何后续巡检会清理它。
+///
+/// 与 `withdraw_dns` 的区别：未绑定分组不是错误（绝大多数实例本来就没开
+/// DDNS），返回 `Ok(None)` 让删除流程继续。
+pub async fn withdraw_dns_before_delete(
+    db: &Db,
+    crypto: &crate::crypto::Crypto,
+    account_id: i64,
+    subject: &str,
+) -> Result<Option<String>, String> {
+    let Some((group, label)) =
+        load_dns_binding(db, account_id, QuotaScope::Instance, subject).await
+    else {
+        return Ok(None);
+    };
+    let token = decrypt_dns_token(crypto, &group)?;
+    let client = CloudflareDns {
+        zone_id: &group.zone_id,
+        token: &token,
+    };
+    let Some(state) = db
+        .get_dns_record(account_id, QuotaScope::Instance, subject)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let Some(record_id) = state.record_id.clone() else {
+        return Ok(None);
+    };
+    let name = group.record_name(&label);
+    client.delete(&record_id).await?;
+    Ok(Some(name))
+}
+
 /// 发送阈值告警（每渠道每账期一次；失败渠道下一轮补发）。
 async fn send_threshold_alert(
     db: &Db,

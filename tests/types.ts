@@ -68,6 +68,13 @@ export interface FixtureState {
   releaseStaticIpFails: boolean
   /** 静态 IP 相关调用的顺序日志（验证分配→解绑→绑定→释放）。 */
   staticIpCallLog: string[]
+  /** Service Quotas 配额值（null = 模拟「查不到可调整配额」）。 */
+  quotaVcpu: number | null
+  quotaStaticIps: number | null
+  /** 让 Service Quotas 返回权限错误。 */
+  quotaDenied: boolean
+  /** 实例删除日志（验证 DeleteInstance / ReleaseStaticIp 的顺序）。 */
+  deleteCallLog: string[]
 }
 
 export interface LightsailInstance {

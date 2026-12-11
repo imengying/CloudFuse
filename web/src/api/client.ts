@@ -110,6 +110,21 @@ export interface InstanceSchedule {
   last_run_at: number | null
 }
 
+/** 区域配额与实际占用。配额值可能为 null：查不到可调整配额时显示「未知」。 */
+export interface RegionQuota {
+  region: string
+  vcpu_quota: number | null
+  /** vCPU 档位标签，例如 `8V`。 */
+  vcpu_tier: string | null
+  static_ip_quota: number | null
+  static_ip_used: number
+  static_ip_attached: number
+  static_ip_unattached: number
+  instance_count: number
+  /** 单区域查询失败时的原因。 */
+  error?: string
+}
+
 export interface InstanceInfo {
   key: string
   name: string
@@ -550,6 +565,17 @@ export const api = {
     request<AcceptedJob>(
       `/accounts/${accountId}/instances/${encodeURIComponent(instanceKey)}/power`,
       json({ action }),
+    ),
+  /** 删除实例并释放关联静态 IP（异步任务，返回 AcceptedJob）。 */
+  deleteInstance: (accountId: number, instanceKey: string) =>
+    request<AcceptedJob>(
+      `/accounts/${accountId}/instances/${encodeURIComponent(instanceKey)}/delete`,
+      json({}),
+    ),
+  /** 读取账号各区域的配额与实际占用。 */
+  quotas: (accountId: number, region?: string) =>
+    request<RegionQuota[]>(
+      `/accounts/${accountId}/quotas${region ? `?region=${encodeURIComponent(region)}` : ''}`,
     ),
   /** 更换实例公网 IP（异步任务，返回 AcceptedJob）。 */
   rotateIp: (accountId: number, instanceKey: string) =>
