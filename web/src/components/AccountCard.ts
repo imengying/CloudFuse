@@ -25,7 +25,6 @@ export interface AccountCardHandlers {
   onPower: (account: AccountOverview, instanceKey: string, action: 'start' | 'stop') => void
   onSchedule: (account: AccountOverview, instanceKey: string) => void
   onRotateIp: (account: AccountOverview, instanceKey: string) => void
-  onDeleteInstance: (account: AccountOverview, instanceKey: string) => void
   onDelete: (account: AccountOverview) => void
 }
 
@@ -457,19 +456,6 @@ function instanceRow(
         on: { click: () => handlers.onSchedule(account, instance.key) },
       }),
     )
-  }
-
-  // 删除实例：仅 instance_delete，危险样式 + 弹窗内二次输入实例名确认
-  if (can(caps, 'instance_delete')) {
-    const delBtn = el('button', {
-      class: 'button button--ghost button--small button--danger',
-      type: 'button',
-      text: '删除',
-      'data-tip': '删除实例并释放关联的静态 IP（不可撤销）',
-      on: { click: () => handlers.onDeleteInstance(account, instance.key) },
-    }) as HTMLButtonElement
-    delBtn.disabled = transitional
-    actions.push(delBtn)
   }
 
   const meta: string[] = [instance.region]

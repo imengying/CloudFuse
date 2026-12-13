@@ -737,58 +737,6 @@ async fn withdraw_dns(
     })
 }
 
-/// 删除实例**之前**把它的 DNS 记录从 Cloudflare 摘掉（即使 DDNS 开关已关也要清干净）。
-pub async fn withdraw_dns_before_delete(
-    db: &Db,
-    crypto: &crate::crypto::Crypto,
-    account_id: i64,
-    subject: &str,
-) -> Result<Option<String>, String> {
-    let Some(mut state) = db
-        .get_dns_record(account_id, QuotaScope::Instance, subject)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
-    let Some(record_id) = state.record_id.clone() else {
-        return Ok(None);
-    };
-    let Some(group_id) = state.group_id else {
-        return Ok(None);
-    };
-    let Some(group) = db
-        .get_dns_group(group_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
-    let token = decrypt_dns_token(crypto, &group)?;
-    let zone = if state.zone_id.is_empty() {
-        group.zone_id.as_str()
-    } else {
-        state.zone_id.as_str()
-    };
-    let client = CloudflareDns {
-        zone_id: zone,
-        token: &token,
-    };
-    let name = state.name.clone();
-    client.delete(&record_id).await?;
-    // 立刻落库清除 record_id：即使后续 DeleteInstance 失败，本地也不再保留失效 ID
-    state.record_id = None;
-    state.published_ip = None;
-    state.pending_ip = None;
-    state.desired_state = DesiredState::Withdrawn;
-    state.last_error = None;
-    state.updated_at = now_ms();
-    let _ = db
-        .save_dns_record(account_id, QuotaScope::Instance, subject, &state)
-        .await;
-    Ok(Some(name))
-}
-
 /// 删除账号前清理该账号下所有已发布的 Cloudflare A 记录。
 pub async fn withdraw_all_account_dns_before_delete(
     db: &Db,
@@ -1271,6 +1219,36 @@ pub async fn reconcile_account_dns(
                 report
                     .notes
                     .push(format!("{}：DNS {err}", instance.instance_key));
+            }
+        }
+    }
+
+    // 若实例在云控制台被删除（或被移出监控范围）并已被 prune_instances 清理，
+    // 自动摘除它在 Cloudflare 残留的 A 记录，避免孤儿解析指向失效 IP。
+    if runtime.capabilities.quota_scope == QuotaScope::Instance
+        && let Ok(existing_records) = db.list_dns_records_full(account.id).await
+    {
+        let active_keys: std::collections::HashSet<&str> =
+            instances.iter().map(|i| i.instance_key.as_str()).collect();
+        for (scope, subject, state) in existing_records {
+            if scope != QuotaScope::Instance
+                || state.record_id.is_none()
+                || active_keys.contains(subject.as_str())
+            {
+                continue;
+            }
+            match withdraw_disabled_dns_if_any(db, crypto, account.id, scope, &subject).await {
+                Ok(Some(msg)) => {
+                    changed += 1;
+                    report.notes.push(format!("{subject}：实例已不存在，{msg}"));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    report.retry_needed = true;
+                    report
+                        .notes
+                        .push(format!("{subject}：失效实例 DNS 清理失败 {err}"));
+                }
             }
         }
     }

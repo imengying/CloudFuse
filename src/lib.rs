@@ -911,6 +911,13 @@ fn build_quotas(
         if scope != caps.quota_scope {
             continue;
         }
+        // 实例级配额：若实例已在云控制台被删除并被 prune_instances 清理，卡片上不再残留旧进度条
+        // （部分区域查询失败时 prune=false，实例快照仍保留，因此 stale 告警不会丢失）
+        if scope == QuotaScope::Instance
+            && !instances.iter().any(|instance| instance.instance_key == row.subject)
+        {
+            continue;
+        }
         let rule = rules
             .iter()
             .find(|rule| rule.scope == row.scope && rule.subject == row.subject);
@@ -1801,40 +1808,6 @@ async fn handle_rotate_ip(
     .await
 }
 
-/// 删除实例并释放关联静态 IP。
-///
-/// 走任务队列：要先摘 DNS、再删实例、再释放静态 IP、最后清本地数据，
-/// 任意一步失败都要能中止并给出原因，同步执行既占请求预算也没法重试。
-async fn handle_delete_instance(
-    app: &AppCtx,
-    account_id: i64,
-    instance_key: &str,
-) -> worker::Result<Response> {
-    let Some(account) = app.db.get_account(account_id).await? else {
-        return error_response(404, "账号不存在");
-    };
-    let Some(provider) = account.provider_id() else {
-        return error_response(500, "账号的云厂商无效");
-    };
-    if !provider.capabilities().instance_delete {
-        return error_with_code(
-            403,
-            format!("{} 不支持删除实例", provider.display_name()),
-            "capability_unsupported",
-        );
-    }
-    submit_job(
-        app,
-        jobs::JobTask::DeleteInstance {
-            account_id,
-            instance_key: instance_key.to_string(),
-            config_version: account.config_version,
-        },
-        Some(account_id),
-    )
-    .await
-}
-
 async fn handle_schedule(
     app: &AppCtx,
     account_id: i64,
@@ -2175,9 +2148,6 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
                 }
                 (Some("rotate-ip"), Method::Post) => {
                     handle_rotate_ip(app, account_id, &instance_key).await
-                }
-                (Some("delete"), Method::Post) => {
-                    handle_delete_instance(app, account_id, &instance_key).await
                 }
                 (Some("schedule"), Method::Put) => {
                     handle_schedule(app, account_id, &instance_key, req).await
@@ -2948,32 +2918,78 @@ mod tests {
     #[test]
     fn quota_dto_percent_is_none_when_quota_unknown() {
         let caps = ProviderId::AwsLightsail.capabilities();
-        let usage = vec![UsageCurrentRow {
+        let instances = vec![InstanceRow {
             account_id: 1,
-            scope: "instance".into(),
-            subject: "web-1".into(),
-            period: "2026-12".into(),
-            used_bytes: 500,
-            in_bytes: 100,
-            out_bytes: 400,
-            quota_bytes: None,
-            sampled_at: Some(1),
-            sample_status: "ok".into(),
-            sample_error: None,
-            threshold_fired_period: None,
-            threshold_action_done: 0,
+            instance_key: "web-1".into(),
+            name: "web-1".into(),
+            region: "us-east-1".into(),
+            zone: "us-east-1a".into(),
+            bundle_id: None,
+            monthly_quota_bytes: None,
+            status: "running".into(),
+            public_ip: None,
+            public_ipv6: None,
+            private_ip: None,
+            static_ip: 0,
+            spot: 0,
+            keep_alive: 0,
+            stop_mode: None,
+            schedule_mode: None,
+            schedule_start_time: None,
+            schedule_stop_time: None,
+            schedule_start_cron: None,
+            schedule_stop_cron: None,
+            last_schedule_at: None,
+            last_schedule_stop_at: None,
+            transition_until: None,
+            raw_json: "{}".into(),
             updated_at: 1,
         }];
+        let usage = vec![
+            UsageCurrentRow {
+                account_id: 1,
+                scope: "instance".into(),
+                subject: "web-1".into(),
+                period: "2026-12".into(),
+                used_bytes: 500,
+                in_bytes: 100,
+                out_bytes: 400,
+                quota_bytes: None,
+                sampled_at: Some(1),
+                sample_status: "ok".into(),
+                sample_error: None,
+                threshold_fired_period: None,
+                threshold_action_done: 0,
+                updated_at: 1,
+            },
+            UsageCurrentRow {
+                account_id: 1,
+                scope: "instance".into(),
+                subject: "deleted-in-console".into(),
+                period: "2026-12".into(),
+                used_bytes: 999,
+                in_bytes: 0,
+                out_bytes: 999,
+                quota_bytes: None,
+                sampled_at: Some(1),
+                sample_status: "ok".into(),
+                sample_error: None,
+                threshold_fired_period: None,
+                threshold_action_done: 0,
+                updated_at: 1,
+            },
+        ];
         let quotas = build_quotas(
             ProviderId::AwsLightsail,
             &caps,
-            &[],
+            &instances,
             &[],
             &usage,
             &[],
             &[],
         );
-        assert_eq!(quotas.len(), 1);
+        assert_eq!(quotas.len(), 1, "已消失实例的旧用量不应出现在概览配额列表中");
+        assert_eq!(quotas[0].subject, "web-1");
         assert_eq!(quotas[0].percent, None, "配额未知时不能算百分比");
         assert_eq!(quotas[0].used_human, "500 B");
         assert!(quotas[0].dns.is_none(), "未配置 DNS 时不下发 dns 字段");

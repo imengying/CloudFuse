@@ -28,8 +28,6 @@ export interface Capabilities {
   region_selector: boolean
   /** 是否支持「一键换公网 IP」。 */
   ip_rotate: boolean
-  /** 是否支持删除实例并释放关联的公网 IP。 */
-  instance_delete: boolean
   period_label: string
 }
 
@@ -46,7 +44,6 @@ export const CAPABILITY_BOOLEAN_KEYS = [
   'dns_linkage',
   'usage_split_in_out',
   'ip_rotate',
-  'instance_delete',
   'region_selector',
 ] as const satisfies readonly (keyof Capabilities)[]
 

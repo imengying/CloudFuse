@@ -114,7 +114,6 @@ impl ProviderId {
                 usage_split_in_out: false,
                 region_selector: false,
                 ip_rotate: false,
-                instance_delete: false,
                 period_label: "北京时间账期",
             },
             // AWS 光帆：实例级套餐配额。
@@ -135,7 +134,6 @@ impl ProviderId {
                 usage_split_in_out: true,
                 region_selector: true,
                 ip_rotate: true,
-                instance_delete: true,
                 period_label: "UTC 自然月",
             },
         }
@@ -190,8 +188,6 @@ pub struct Capabilities {
     /// 只有光帆有完整的静态 IP 生命周期（分配 / 解绑 / 绑定 / 释放）。
     /// 阿里云的 EIP 换绑语义与计费规则不同，不在这里硬凑。
     pub ip_rotate: bool,
-    /// 是否支持删除实例并释放关联的公网 IP。
-    pub instance_delete: bool,
     pub period_label: &'static str,
 }
 
@@ -706,18 +702,6 @@ impl ProviderClient {
         }
     }
 
-    /// 删除实例并释放关联的公网 IP。
-    pub async fn delete_instance(
-        &self,
-        instance_key: &str,
-        region: &str,
-    ) -> Result<DeleteOutcome, ProviderError> {
-        match self {
-            ProviderClient::Aliyun(_) => Err(ProviderError::Unsupported("删除实例")),
-            ProviderClient::Lightsail(c) => c.delete_instance(instance_key, region).await,
-        }
-    }
-
     /// 电源操作 —— 能力为假时必须返回 `Unsupported`，不得发起请求。
     /// `stop_mode` 只在停机时有意义。
     ///
@@ -746,15 +730,6 @@ pub struct StaticIp {
     pub ip_address: String,
     /// 绑定的实例名；未绑定为 `None`。
     pub attached_to: Option<String>,
-}
-
-/// 删除实例的结果。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DeleteOutcome {
-    /// 已释放的静态 IP（含「本来就不存在」的）。
-    pub released_static_ips: Vec<String>,
-    /// 释放失败的静态 IP —— 它们仍在计费，需要人工处理。
-    pub failed_static_ips: Vec<String>,
 }
 
 /// 换 IP 的结果。

@@ -293,7 +293,6 @@ export type JobType =
   | 'start_instance'
   | 'stop_instance'
   | 'rotate_ip'
-  | 'delete_instance'
   | 'dns_sync'
   | 'notify_test'
   | 'daily_report'
@@ -558,12 +557,6 @@ export const api = {
     request<AcceptedJob>(
       `/accounts/${accountId}/instances/${encodeURIComponent(instanceKey)}/power`,
       json({ action }),
-    ),
-  /** 删除实例并释放关联静态 IP（异步任务，返回 AcceptedJob）。 */
-  deleteInstance: (accountId: number, instanceKey: string) =>
-    request<AcceptedJob>(
-      `/accounts/${accountId}/instances/${encodeURIComponent(instanceKey)}/delete`,
-      json({}),
     ),
   /** 更换实例公网 IP（异步任务，返回 AcceptedJob）。 */
   rotateIp: (accountId: number, instanceKey: string) =>

@@ -67,7 +67,6 @@ const state: FixtureState = {
   attachStaticIpFails: false,
   releaseStaticIpFails: false,
   staticIpCallLog: [],
-  deleteCallLog: [],
 }
 
 /**
@@ -131,7 +130,6 @@ function resetState(): void {
   state.attachStaticIpFails = false
   state.releaseStaticIpFails = false
   state.staticIpCallLog = []
-  state.deleteCallLog = []
 }
 
 const testDirectory = await mkdtemp(resolve(tmpdir(), 'cloudfuse-test-'))
@@ -343,24 +341,8 @@ const mf = new Miniflare({
         return Response.json({ regions: [{ name: 'us-east-1' }] })
       }
 
-      if (target.endsWith('.DeleteInstance')) {
-        state.staticIpCallLog.push('delete')
-        state.deleteCallLog.push('delete')
-        const { instanceName } = (await request.json()) as { instanceName: string }
-        // AWS 删除实例后会自动解绑静态 IP —— 夹具必须复现，
-        // 否则「删除后再释放」的真实约束测不出来
-        for (const sip of state.staticIps) {
-          if (sip.attachedTo === instanceName) sip.attachedTo = null
-        }
-        state.lightsailInstances = state.lightsailInstances.filter(
-          (item) => item.name !== instanceName,
-        )
-        return Response.json({ operations: [{ id: 'op', status: 'Succeeded' }] })
-      }
-
       if (target.endsWith('.ReleaseStaticIp')) {
         state.staticIpCallLog.push('release')
-        state.deleteCallLog.push('release')
         if (state.releaseStaticIpFails) {
           return Response.json({ message: 'release failed' }, { status: 400 })
         }
@@ -2423,190 +2405,6 @@ test('阿里云账号调用换 IP 被能力闸门拒绝', async () => {
 })
 
 /**
- * 删除实例并释放关联静态 IP。
- *
- * 顺序至关重要：先删实例再释放静态 IP —— 反过来的话实例还挂着那个地址，
- * AWS 会拒绝释放。夹具复现了「删除后自动解绑」，因此这里能验证真实约束。
- */
-test('删除实例会释放关联的静态 IP 并清理本地数据', async () => {
-  resetState()
-  await clearAccounts()
-  state.lightsailInstances = [
-    { name: 'del-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.1' },
-  ]
-  state.staticIps = [{ name: 'del-1-sip-1', attachedTo: 'del-1', ipAddress: '54.0.0.1' }]
-  state.lightsailInstances[0].isStaticIp = true
-  state.lightsailTraffic = {}
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 删除',
-    credentials: { access_key_id: 'AKIDDEL1', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-  await setQuotaRule(accountId, {
-    scope: 'instance',
-    subject: 'us-east-1:del-1',
-    label: 'del-1',
-    threshold_gb: 500,
-    over_limit_action: 'notify_only',
-    alert_enabled: true,
-    dns_enabled: false,
-  })
-
-  const response = await call(`/api/v1/accounts/${accountId}/instances/us-east-1:del-1/delete`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  })
-  assert.equal(response.status, 202)
-  const { job_id: jobId } = await json<{ job_id: string }>(response)
-  const job = await waitJob(jobId)
-  assert.equal(job.status, 'success', `删除应成功：${job.error_msg}`)
-
-  assert.deepEqual(
-    state.deleteCallLog,
-    ['delete', 'release'],
-    '必须先删实例再释放静态 IP',
-  )
-  assert.equal(state.staticIps.length, 0, '静态 IP 必须被释放，不能残留计费')
-  assert.equal(state.lightsailInstances.length, 0, '实例应从夹具中消失')
-
-  // 本地数据必须清理干净：否则界面上会显示一个已不存在主体的用量与配额
-  const row = await db
-    .prepare('SELECT COUNT(*) AS n FROM instances WHERE instance_key = ?')
-    .bind('us-east-1:del-1')
-    .first<{ n: number }>()
-  assert.equal(row?.n, 0, 'instances 表应无残留')
-  for (const table of ['quota_rules', 'usage_current', 'usage_history', 'dns_records']) {
-    const count = await db
-      .prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE scope = 'instance' AND subject = ?`)
-      .bind('us-east-1:del-1')
-      .first<{ n: number }>()
-    assert.equal(count?.n, 0, `${table} 应无残留`)
-  }
-})
-
-test('删除实例时按命名前缀兜底释放换 IP 留下的静态 IP', async () => {
-  resetState()
-  await clearAccounts()
-  state.lightsailInstances = [
-    { name: 'del-2', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.2' },
-  ]
-  // attachedTo 已经为空（绑定关系丢了），只能靠命名前缀认出来
-  state.staticIps = [{ name: 'del-2-sip-1796000000', attachedTo: null, ipAddress: '54.0.0.2' }]
-  state.lightsailTraffic = {}
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 删除前缀',
-    credentials: { access_key_id: 'AKIDDEL2', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-
-  const response = await call(`/api/v1/accounts/${accountId}/instances/us-east-1:del-2/delete`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  })
-  const { job_id: jobId } = await json<{ job_id: string }>(response)
-  const job = await waitJob(jobId)
-  assert.equal(job.status, 'success', `删除应成功：${job.error_msg}`)
-  assert.equal(
-    state.staticIps.length,
-    0,
-    `前缀兜底必须释放残留的静态 IP：${JSON.stringify(state.staticIps)}`,
-  )
-})
-
-test('删除实例时不会释放其它实例的静态 IP', async () => {
-  resetState()
-  await clearAccounts()
-  state.lightsailInstances = [
-    { name: 'del-3', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.3' },
-    { name: 'keep-3', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.4' },
-  ]
-  state.staticIps = [
-    { name: 'del-3-sip-1', attachedTo: 'del-3', ipAddress: '54.0.0.3' },
-    { name: 'keep-3-sip-1', attachedTo: 'keep-3', ipAddress: '54.0.0.4' },
-  ]
-  state.lightsailTraffic = {}
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 删除隔离',
-    credentials: { access_key_id: 'AKIDDEL3', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-
-  const response = await call(`/api/v1/accounts/${accountId}/instances/us-east-1:del-3/delete`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  })
-  const { job_id: jobId } = await json<{ job_id: string }>(response)
-  assert.equal((await waitJob(jobId)).status, 'success')
-
-  assert.equal(state.staticIps.length, 1, '只应释放被删实例的静态 IP')
-  assert.equal(state.staticIps[0].name, 'keep-3-sip-1', '另一台实例的静态 IP 必须保留')
-})
-
-test('释放静态 IP 失败不阻止实例删除完成', async () => {
-  resetState()
-  await clearAccounts()
-  state.lightsailInstances = [
-    { name: 'del-4', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.5' },
-  ]
-  state.staticIps = [{ name: 'del-4-sip-1', attachedTo: 'del-4', ipAddress: '54.0.0.5' }]
-  state.lightsailTraffic = {}
-  state.releaseStaticIpFails = true
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 删除释放失败',
-    credentials: { access_key_id: 'AKIDDEL4', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-
-  const response = await call(`/api/v1/accounts/${accountId}/instances/us-east-1:del-4/delete`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  })
-  const { job_id: jobId } = await json<{ job_id: string }>(response)
-  const job = await waitJob(jobId)
-  assert.equal(
-    job.status,
-    'success',
-    '实例已删除，释放失败只该告警 —— 否则用户会重试删除一个不存在的实例',
-  )
-  // 结果里必须点名哪个静态 IP 还在计费，否则用户无从得知要手工处理
-  const detail = await db
-    .prepare("SELECT detail FROM event_logs WHERE kind = 'manual_delete_instance' LIMIT 1")
-    .first<{ detail: string }>()
-  assert.ok(detail?.detail.includes('del-4-sip-1'), `应点名未释放的静态 IP：${detail?.detail}`)
-})
-
-test('阿里云账号调用删除实例被能力闸门拒绝', async () => {
-  resetState()
-  const accountId = await createAccount({
-    provider: 'aliyun_cdt',
-    name: '阿里云 删除闸门',
-    credentials: { access_key_id: 'LTAIDEL', access_key_secret: 'secret' },
-    config: {},
-    enabled: true,
-  })
-  const before = state.requests
-  const response = await call(`/api/v1/accounts/${accountId}/instances/i-fixture/delete`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  })
-  assert.equal(response.status, 403)
-  assert.equal((await json<{ code: string }>(response)).code, 'capability_unsupported')
-  assert.equal(state.requests, before, '能力不支持时不得发出任何云请求')
-})
-
-/**
  * DNS 派生名冲突：同一分组下两台不同区域的同名实例会派生出同一条记录，
  * 巡检时互相覆盖（A 刚发布，B 下一轮把它改成自己的 IP）。
  */
@@ -2786,7 +2584,7 @@ test('策略标签：DDNS 开了但没选分组要单独警告', async () => {
   )
 })
 
-test('AWS：URL 编码的 instance_key（%3A）在电源、换 IP、删除路由均正常工作', async () => {
+test('AWS：URL 编码的 instance_key（%3A）在电源与换 IP 路由均正常工作', async () => {
   resetState()
   await clearAccounts()
   state.lightsailInstances = [
@@ -2821,15 +2619,49 @@ test('AWS：URL 编码的 instance_key（%3A）在电源、换 IP、删除路由
   assert.equal(stopRes.status, 202)
   assert.equal((await waitJob((await json<{ job_id: string }>(stopRes)).job_id)).status, 'success')
   assert.equal(state.lightsailInstances[0]?.state, 'stopped')
+})
 
-  // 3. 删除
-  const delRes = await call(`/api/v1/accounts/${accountId}/instances/${encoded}/delete`, {
-    method: 'POST',
-    body: JSON.stringify({}),
+test('AWS：在控制台删除实例后，巡检自动清理卡片配额并摘除残留 Cloudflare DNS', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    { name: 'gone-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.7.0.1' },
+  ]
+  state.lightsailTraffic = {}
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 控制台删机同步',
+    credentials: { access_key_id: 'AKIDGONE1', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
   })
-  assert.equal(delRes.status, 202)
-  assert.equal((await waitJob((await json<{ job_id: string }>(delRes)).job_id)).status, 'success')
-  assert.equal(state.lightsailInstances.length, 0)
+  const groupId = await createDnsGroup({ suffix: 'gone.example.com' })
+  await refreshAccount(accountId)
+  await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'us-east-1:gone-1',
+    label: 'gone-1',
+    threshold_gb: 0,
+    over_limit_action: 'notify_only',
+    alert_enabled: false,
+    dns_enabled: true,
+    dns_group_id: groupId,
+    dns_label: 'gone-1',
+  })
+  await dnsSync(accountId)
+  assert.equal(state.dnsRecords.length, 1, '前置：应已发布 A 记录')
+
+  // 模拟用户在 AWS 控制台删除了该实例
+  state.lightsailInstances = []
+  await refreshAccount(accountId)
+
+  const overview = await json<{
+    accounts: { id: number; instances: unknown[]; quotas: unknown[] }[]
+  }>(await call('/api/v1/overview'))
+  const acct = overview.accounts.find((a) => a.id === accountId)
+  assert.equal(acct?.instances.length, 0, '已删实例应从列表移除')
+  assert.equal(acct?.quotas.length, 0, '已删实例的旧配额条不应残留在卡片上')
+  assert.equal(state.dnsRecords.length, 0, '已删实例残留的 Cloudflare A 记录应自动摘除')
 })
 
 test('AWS：阈值超限自动停机、锁定手动开机，清空日志不破坏去重，调高阈值后解锁', async () => {

@@ -4,10 +4,10 @@
 
 首批支持两家云：
 
-| 厂商 | 配额粒度 | 流量监控 | 余额 | 开机/停机 | 定时开关机 | 阈值自动停机 | DNS 熔断 | 换 IP | 删除实例 | 告警 |
-| --- | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| 阿里云 CDT | 账号级共享 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ |
-| AWS 光帆 | 实例级套餐 | ✅ | ❌ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 厂商 | 配额粒度 | 流量监控 | 余额 | 开机/停机 | 定时开关机 | 阈值自动停机 | DNS 熔断 | 换 IP | 告警 |
+| --- | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| 阿里云 CDT | 账号级共享 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
+| AWS 光帆 | 实例级套餐 | ✅ | ❌ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
 
 「❌」不是没做完 —— 是这些厂商**本来就没有**对应能力（光帆不提供账户余额，
 也没有定时开关机的语义）。能力矩阵是唯一事实来源：后端按它校验，
@@ -139,14 +139,14 @@
 2. 左侧菜单点击 **Policies（策略）** → 右上角点击 **Create policy（创建策略）**。
 3. 切换到 **JSON** 选项卡，粘贴下方对应档位的策略：
 
-**完整功能策略（监控 + 启停/超限停机 + 换 IP + 删除实例）**：
+**完整功能策略（监控 + 启停/超限停机 + 一键换 IP）**：
 
 ```json
 {
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "CloudFuseLightsailFull",
+      "Sid": "CloudFuseLightsail",
       "Effect": "Allow",
       "Action": [
         "lightsail:GetInstances",
@@ -158,8 +158,7 @@
         "lightsail:AllocateStaticIp",
         "lightsail:DetachStaticIp",
         "lightsail:AttachStaticIp",
-        "lightsail:ReleaseStaticIp",
-        "lightsail:DeleteInstance"
+        "lightsail:ReleaseStaticIp"
       ],
       "Resource": "*"
     }
@@ -167,14 +166,15 @@
 }
 ```
 
-按需裁剪（如果你不需要某项高危操作，可直接从 `Action` 数组中删掉对应条目）：
+> **关于 `"Version": "2012-10-17"`**：这是 AWS IAM 策略语言**目前最新且唯一的正式版本号**（并非过时写法；修改为其他年份会被 AWS IAM 拒收）。
+
+按需裁剪（如果你不需要某项操作，可直接从 `Action` 数组中删掉对应条目）：
 
 | 功能档位 | 必需的 `Action` |
 | --- | --- |
 | 仅流量监控 + 告警 + DDNS 摘除（只读） | `lightsail:GetInstances`、`lightsail:GetInstanceMetricData` |
 | + 手动启停 / 超限自动停机 | 再加 `lightsail:StartInstance`、`lightsail:StopInstance` |
 | + 一键换 IP（静态 IP 轮换） | 再加 `lightsail:GetInstance`、`lightsail:GetStaticIps`、`lightsail:AllocateStaticIp`、`lightsail:DetachStaticIp`、`lightsail:AttachStaticIp`、`lightsail:ReleaseStaticIp` |
-| + 控制台删除实例并释放静态 IP | 再加 `lightsail:DeleteInstance`、`lightsail:GetStaticIps`、`lightsail:ReleaseStaticIp` |
 
 > 无需在策略里写 STS 权限：`sts:GetCallerIdentity` 是 AWS 明确**不需要任何 IAM 授权**即可调用的接口，CloudFuse 用它获取 12 位 AWS 账号 ID 以防止同一账号重复接入。
 
@@ -235,7 +235,7 @@ bun run test          # 完整链路（下文全部）
 
 | 命令 | 覆盖 |
 | --- | --- |
-| `cargo test` | 189 个单测：AES-GCM 与 AAD、阿里云 RPC V1 签名与 BSS 解析、**AWS SigV4 官方测试向量**、能力矩阵、套餐额度与区域半额度、日账本归集、Cron、日报、部分凭据合并与路径解码 |
+| `cargo test` | 187 个单测：AES-GCM 与 AAD、阿里云 RPC V1 签名与 BSS 解析、**AWS SigV4 官方测试向量**、能力矩阵、套餐额度与区域半额度、日账本归集、Cron、日报、部分凭据合并与路径解码 |
 | `bun run test:worker` | Miniflare 集成：真实 D1 + 全量拦截出站。含阿里云/AWS 全链路、熔断停机与锁定、账本幂等、部分区域失败保护、DDNS 发布/摘除/换 IP 联动、去重表隔离、会话管理 |
 | `bun run test:web` | 前端能力矩阵与组件回归：能力驱动 DOM 渲染、熔断/保活按钮保护、时间轴槽位增量计算、禁止组件出现厂商字符串分支 |
 | `bun run check:bundle` | 体积闸门：Wasm ≤ 1540 KiB（gzip ≤ 540 KiB）、首屏 JS ≤ 24 KiB gzip、Worker 包 ≤ 64 MiB |
@@ -251,7 +251,7 @@ src/
 ├─ provider/         ★ 厂商差异只允许出现在这里
 │  ├─ mod.rs         ProviderId / Capabilities / ProviderClient
 │  ├─ aliyun.rs      RPC V1 签名 + CDT / ECS / BSS
-│  ├─ lightsail.rs   SigV4 + 实例/指标/启停/换 IP/删除与 STS 校验
+│  ├─ lightsail.rs   SigV4 + 实例/指标/启停/换 IP 与 STS 校验
 │  └─ quota.rs       套餐额度推导（含区域半额度）
 ├─ collector.rs      统一采集：发现 → 读取 → 幂等落库
 ├─ view.rs           ★ 展示计算（色阶 / 条宽 / 遮罩 / 阈值刻度）

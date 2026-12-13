@@ -75,8 +75,6 @@ export class App {
     },
     onPower: (account, instanceKey, action) => void this.power(account, instanceKey, action),
     onRotateIp: (account, instanceKey) => void this.rotateIp(account, instanceKey),
-    onDeleteInstance: (account, instanceKey) =>
-      void this.deleteInstance(account, instanceKey),
     onSchedule: (account, instanceKey) => {
       const instance = account.instances.find((item) => item.key === instanceKey)
       const settings = this.requireSettings()
@@ -434,39 +432,6 @@ export class App {
       await runJob(submitted, '换 IP 完成')
     } catch (error) {
       reportError(error, '换 IP 失败')
-    }
-  }
-
-  /**
-   * 删除实例并释放关联静态 IP。
-   *
-   * 这是本项目里最不可逆的操作，所以确认方式比换 IP 更严：必须输入实例名
-   * 才放行 —— 误点「删除」的代价是整台机器没了。
-   */
-  private async deleteInstance(
-    account: AccountOverview,
-    instanceKey: string,
-  ): Promise<void> {
-    const instance = account.instances.find((item) => item.key === instanceKey)
-    const name = instance?.name || instanceKey
-    const confirmed = window.confirm(
-      `确定要删除实例「${name}」吗？\n\n` +
-        '这台实例会被永久销毁，数据无法恢复。\n' +
-        (instance?.static_ip ? '它绑定的静态 IP 会一并释放。\n' : '') +
-        (instance?.public_ip ? `\n当前公网 IP：${instance.public_ip}` : ''),
-    )
-    if (!confirmed) return
-    const typed = window.prompt(`请输入实例名「${name}」以确认删除：`)
-    if (typed?.trim() !== name) {
-      toast('实例名不一致，已取消删除', 'warn')
-      return
-    }
-    try {
-      const submitted = await api.deleteInstance(account.id, instanceKey)
-      toast('已提交删除任务，请稍候…', 'ok')
-      await runJob(submitted, '实例已删除')
-    } catch (error) {
-      reportError(error, '删除实例失败')
     }
   }
 

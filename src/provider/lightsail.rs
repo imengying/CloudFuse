@@ -34,7 +34,7 @@ use worker::{Headers, Method, Request, RequestInit};
 
 use super::{
     BillingPeriod, DiscoverOutcome, InstanceDescriptor, InstanceStatus, LedgerEntry, PowerAction,
-    DeleteOutcome, ProviderError, QuotaScope, RotatedIp, StaticIp, UsageReading,
+    ProviderError, QuotaScope, RotatedIp, StaticIp, UsageReading,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -1024,75 +1024,6 @@ impl LightsailClient {
         Ok((new_ip, release_warning))
     }
 
-    /// 删除实例并释放它关联的静态 IP。
-    ///
-    /// **顺序至关重要**：先查询静态 IP（失败则中止，避免静默留下孤儿计费）→
-    /// 删除实例 → 释放静态 IP。
-    pub async fn delete_instance(
-        &self,
-        instance_key: &str,
-        region: &str,
-    ) -> Result<DeleteOutcome, ProviderError> {
-        let (_, instance_name) = split_key(instance_key);
-        let all_static_ips = self.list_all_static_ips(region).await?;
-        let related = related_static_ips(&all_static_ips, instance_name);
-
-        self.call(
-            region,
-            "DeleteInstance",
-            &json!({ "instanceName": instance_name, "forceDeleteAddOns": true }).to_string(),
-        )
-        .await?;
-
-        let mut released = Vec::new();
-        let mut failed = Vec::new();
-        for name in &related {
-            let mut release_res = self
-                .call(region, "ReleaseStaticIp", &json!({ "staticIpName": name }).to_string())
-                .await;
-            // 真实 AWS 在 DeleteInstance 后解绑静态 IP 可能有短暂异步延迟，遇到占用/操作中重试一次
-            if let Err(ref err) = release_res {
-                let low = err.short().to_ascii_lowercase();
-                if low.contains("attached") || low.contains("in use") || low.contains("operation") {
-                    worker::Delay::from(std::time::Duration::from_millis(600)).await;
-                    release_res = self
-                        .call(
-                            region,
-                            "ReleaseStaticIp",
-                            &json!({ "staticIpName": name }).to_string(),
-                        )
-                        .await;
-                }
-            }
-            match release_res {
-                Ok(_) => released.push(name.clone()),
-                Err(err) => {
-                    // 实例删除后地址可能已被 AWS 自动释放，视为成功
-                    let text = err.short();
-                    if text.contains("NotFound") || text.contains("不存在") {
-                        released.push(name.clone());
-                    } else {
-                        log_warn!(
-                            "{}",
-                            json!({
-                                "event": "static_ip_release_after_delete_failed",
-                                "instance": instance_name,
-                                "static_ip_name": name,
-                                "error": text,
-                            })
-                        );
-                        failed.push(name.clone());
-                    }
-                }
-            }
-        }
-
-        Ok(DeleteOutcome {
-            released_static_ips: released,
-            failed_static_ips: failed,
-        })
-    }
-
     /// 电源操作：开机 / 停机。
     ///
     /// 光帆的额度用完后**不会自动停机**，而是按 GB 继续计费 ——
@@ -1473,37 +1404,6 @@ pub fn split_key(key: &str) -> (Option<&str>, &str) {
         // 形如 `:name` 或 `region:` 的畸形 key 一律当裸名字处理
         _ => (None, key),
     }
-}
-
-/// 找出删除实例时应当一并释放的静态 IP。
-///
-/// 两个来源：
-/// 1. **直接绑定**在该实例上的 —— 无论叫什么名字；
-/// 2. **未绑定**且名字符合换 IP 的命名规律（`<实例名>-sip-*` / `<实例名>-ip`）的。
-///
-/// 第 2 条必须限定「未绑定」：命名规律只是启发式，一台真实在用的实例如果
-/// 恰好叫 `web-1`，它的 `web-1-ip` 会被 `web` 的前缀撞上 —— 释放它会让那台
-/// 实例直接失去公网地址。
-pub fn related_static_ips(items: &[StaticIp], instance_name: &str) -> Vec<String> {
-    let mut related: Vec<String> = items
-        .iter()
-        .filter(|item| item.attached_to.as_deref() == Some(instance_name))
-        .map(|item| item.name.clone())
-        .collect();
-    for item in items {
-        if item.attached_to.is_some() {
-            continue;
-        }
-        let is_ours = item.name.starts_with(&format!("{instance_name}-sip-"))
-            || item.name == format!("{instance_name}-ip")
-            || item.name.starts_with(&format!("{instance_name}-ip-"));
-        if is_ours && !related.contains(&item.name) {
-            related.push(item.name.clone());
-        }
-    }
-    related.sort();
-    related.dedup();
-    related
 }
 
 /// 读取 `networking.monthlyTransfer.gbPerMonthAllocated`（GB）并换算成字节。
@@ -2316,50 +2216,6 @@ mod tests {
     }
 
     /// 前缀兜底的边界：已绑定在别的实例上、或仅字母前缀重叠（如 `web-ipsec`）的静态 IP 绝不能被释放。
-    #[test]
-    fn delete_prefix_fallback_skips_ips_attached_elsewhere() {
-        let items = vec![
-            StaticIp {
-                name: "web-sip-1796000000".into(),
-                ip_address: "52.1.0.1".into(),
-                attached_to: None, // 换 IP 留下的残留：可释放
-            },
-            StaticIp {
-                name: "web-ip".into(),
-                ip_address: "52.1.0.2".into(),
-                attached_to: Some("web-1".into()), // 别人的，不能动
-            },
-            StaticIp {
-                name: "web-ipsec".into(),
-                ip_address: "52.1.0.4".into(),
-                attached_to: None, // 不是 -ip 或 -ip- 结尾，不能误删
-            },
-            StaticIp {
-                name: "web-other-sip-1".into(),
-                ip_address: "52.1.0.3".into(),
-                attached_to: None, // 前缀是 web- 而不是 web：不匹配
-            },
-        ];
-        let instance_name = "web";
-        let related = related_static_ips(&items, instance_name);
-        assert_eq!(
-            related,
-            vec!["web-sip-1796000000".to_string()],
-            "只应释放未绑定且前缀精确匹配的静态 IP"
-        );
-    }
-
-    #[test]
-    fn delete_prefix_fallback_includes_directly_attached() {
-        let items = vec![StaticIp {
-            name: "custom-name".into(),
-            ip_address: "52.1.0.9".into(),
-            attached_to: Some("web".into()),
-        }];
-        // 直接绑定的无论叫什么名字都要释放
-        assert_eq!(related_static_ips(&items, "web"), vec!["custom-name"]);
-    }
-
     #[test]
     fn key_round_trips_region_and_name() {
         assert_eq!(compose_key("us-east-1", "web-1"), "us-east-1:web-1");

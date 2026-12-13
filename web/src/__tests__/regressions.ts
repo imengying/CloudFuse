@@ -182,7 +182,6 @@ const ALIYUN_CAPS = {
   usage_split_in_out: false,
   region_selector: false,
   ip_rotate: false,
-  instance_delete: false,
   period_label: '北京时间账期',
 }
 
@@ -200,7 +199,6 @@ const AWS_CAPS = {
   usage_split_in_out: true,
   region_selector: true,
   ip_rotate: true,
-  instance_delete: true,
   period_label: 'UTC 自然月',
 }
 
@@ -391,7 +389,6 @@ const noopHandlers = {
   onPower: () => {},
   onSchedule: () => {},
   onRotateIp: () => {},
-  onDeleteInstance: () => {},
   onDelete: () => {},
 }
 
@@ -616,30 +613,6 @@ test('停机提示按静态 IP 区分文案', () => {
   assert.ok(text.includes('静态 IP 保留'), '静态 IP 停机必须说明地址不变')
   assert.ok(!text.includes('开机后会分配新的 IPv4'), '静态 IP 不得显示会换地址')
   assert.equal(card.querySelectorAll('[data-cap="static_ip"]').length, 1, '应渲染静态 IP 徽标')
-})
-
-/**
- * 删除按钮与配额入口只出现在支持的厂商。
- *
- * 删除是本项目里最不可逆的操作，所以这里同时断言它用了危险样式 ——
- * 万一有人为了「好看」把它改成普通按钮，误点的代价是整台机器。
- */
-test('删除实例按钮只出现在支持的厂商且用危险样式', () => {
-  const aws = accountCard(awsAccount(), noopHandlers) as unknown as StubNode
-  const awsButtons = aws.querySelectorAll('button')
-  const deleteBtn = awsButtons.find((node) => node.textContent?.trim() === '删除')
-  assert.ok(deleteBtn, '光帆应提供删除实例按钮')
-  assert.ok(
-    deleteBtn.className?.includes('button--danger'),
-    `删除按钮必须用危险样式，实际：${deleteBtn.className}`,
-  )
-
-  const aliyun = accountCard(aliyunAccount(), noopHandlers) as unknown as StubNode
-  const aliyunButtons = aliyun.querySelectorAll('button')
-  assert.ok(
-    !aliyunButtons.some((node) => node.textContent?.trim() === '删除'),
-    '阿里云不支持删除实例，不得渲染按钮',
-  )
 })
 
 test('换 IP 按钮只出现在支持该能力的厂商', () => {

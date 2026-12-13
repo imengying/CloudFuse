@@ -68,8 +68,6 @@ export interface FixtureState {
   releaseStaticIpFails: boolean
   /** 静态 IP 相关调用的顺序日志（验证分配→解绑→绑定→释放）。 */
   staticIpCallLog: string[]
-  /** 实例删除日志（验证 DeleteInstance / ReleaseStaticIp 的顺序）。 */
-  deleteCallLog: string[]
 }
 
 export interface LightsailInstance {

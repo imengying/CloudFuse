@@ -19,7 +19,6 @@ const KIND_LABELS: Record<string, string> = {
   spot_keep_alive: '抢占式保活',
   manual_power: '手动开关机',
   manual_rotate_ip: '手动换 IP',
-  manual_delete_instance: '删除实例',
   collect_failed: '采集失败',
   collection_stalled: '采集停滞',
   alert_sent: '告警送达',

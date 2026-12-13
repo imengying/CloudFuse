@@ -420,7 +420,6 @@ function capabilityTable(settings: SettingsResponse): HTMLElement {
     ['DDNS / DNS 熔断', (caps) => (can(caps, 'threshold_dns_withdraw') ? '✅' : '不支持')],
     ['抢占式保活', (caps) => (can(caps, 'spot_keep_alive') ? '✅' : '不支持')],
     ['一键换 IP', (caps) => (can(caps, 'ip_rotate') ? '✅' : '不支持')],
-    ['删除实例', (caps) => (can(caps, 'instance_delete') ? '✅' : '不支持')],
   ]
 
   table.append(

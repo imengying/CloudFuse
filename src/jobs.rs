@@ -44,13 +44,6 @@ pub enum JobTask {
         #[serde(default)]
         config_version: i64,
     },
-    /// 删除实例并释放关联的静态 IP。
-    DeleteInstance {
-        account_id: i64,
-        instance_key: String,
-        #[serde(default)]
-        config_version: i64,
-    },
     DnsSync {
         account_id: i64,
     },
@@ -88,7 +81,6 @@ impl JobTask {
                 PowerActionDto::Stop => JobType::StopInstance,
             },
             JobTask::RotateIp { .. } => JobType::RotateIp,
-            JobTask::DeleteInstance { .. } => JobType::DeleteInstance,
             JobTask::DnsSync { .. } => JobType::DnsSync,
             JobTask::NotifyTest { .. } => JobType::NotifyTest,
             JobTask::DailyReport => JobType::DailyReport,
@@ -102,7 +94,6 @@ impl JobTask {
             | JobTask::VerifyAccount { account_id }
             | JobTask::Power { account_id, .. }
             | JobTask::RotateIp { account_id, .. }
-            | JobTask::DeleteInstance { account_id, .. }
             | JobTask::DnsSync { account_id } => Some(*account_id),
         }
     }
@@ -424,87 +415,6 @@ pub async fn execute(
                     )
                     .await;
                 Ok(summary)
-            }
-            .await;
-            let _ = db.release_lock(&lock, &owner).await;
-            result
-        }
-        JobTask::DeleteInstance {
-            account_id,
-            instance_key,
-            config_version,
-        } => {
-            let account = db
-                .account_at_version(*account_id, *config_version)
-                .await
-                .map_err(|e| e.to_string())?;
-            let runtime = crate::scheduler::build_runtime(&crypto, &account)
-                .map_err(|e| e.short())?;
-            if !runtime.capabilities.instance_delete {
-                return Err(format!(
-                    "{}不支持删除实例",
-                    runtime.provider.display_name()
-                ));
-            }
-            let (lock, owner) = acquire_instance_lock(&db, *account_id, instance_key).await?;
-            let result = async {
-                let instance = db
-                    .get_instance(*account_id, instance_key)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "实例不存在".to_string())?;
-
-                // 1) 先摘 DNS：实例删掉后就没人认领那条 A 记录了
-                let dns_note = match crate::scheduler::withdraw_dns_before_delete(
-                    &db, &crypto, *account_id, instance_key,
-                )
-                .await
-                {
-                    Ok(Some(name)) => Some(format!("已摘除 DNS 记录 {name}")),
-                    Ok(None) => None,
-                    Err(err) => return Err(format!("摘除 DNS 记录失败，已中止删除：{err}")),
-                };
-
-                // 2) 删除实例并释放静态 IP
-                let outcome = runtime
-                    .client
-                    .delete_instance(instance_key, &instance.region)
-                    .await
-                    .map_err(|e| e.short())?;
-
-                // 3) 清理本地数据（配置 / 用量 / 历史 / DNS 状态 / 去重键）
-                db.delete_instance_data(*account_id, instance_key)
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                let mut notes = vec!["实例已删除".to_string()];
-                if let Some(note) = dns_note {
-                    notes.push(note);
-                }
-                if !outcome.released_static_ips.is_empty() {
-                    notes.push(format!(
-                        "已释放静态 IP：{}",
-                        outcome.released_static_ips.join("、")
-                    ));
-                }
-                if !outcome.failed_static_ips.is_empty() {
-                    notes.push(format!(
-                        "⚠️ 以下静态 IP 释放失败，仍在计费，请手动处理：{}",
-                        outcome.failed_static_ips.join("、")
-                    ));
-                }
-                let _ = db
-                    .add_event(
-                        Some(*account_id),
-                        crate::provider::QuotaScope::Instance.as_str(),
-                        instance_key,
-                        "manual_delete_instance",
-                        "",
-                        &notes.join("；"),
-                        now_ms(),
-                    )
-                    .await;
-                Ok(notes.join("；"))
             }
             .await;
             let _ = db.release_lock(&lock, &owner).await;

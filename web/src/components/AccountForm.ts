@@ -366,7 +366,6 @@ function capabilityNotes(provider: ProviderMeta): HTMLElement[] {
   if (!can(caps, 'balance_query')) unsupported.push('不提供账户余额查询')
   if (!can(caps, 'spot_keep_alive')) unsupported.push('不支持抢占式实例保活')
   if (!can(caps, 'ip_rotate')) unsupported.push('不支持一键换 IP')
-  if (!can(caps, 'instance_delete')) unsupported.push('不支持在控制台删除实例')
 
   const nodes: HTMLElement[] = []
   if (unsupported.length === 0) {
