@@ -1,5 +1,5 @@
 /**
- * 登录设备视图（嵌入设置弹窗的「登录设备」标签页）
+ * 登录设备视图（嵌入设置弹窗的「系统」标签页）
  */
 
 import { api, relativeTime } from '@/api/client'

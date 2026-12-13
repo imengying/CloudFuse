@@ -157,8 +157,6 @@ globalRecord.window = Object.assign(globalRecord.window ?? {}, {
 const { can, CAPABILITY_BOOLEAN_KEYS, REQUIRED_CAPABILITY_KEYS, assertCapabilitiesShape } =
   await import('@/lib/capabilities')
 const { accountCard } = await import('@/components/AccountCard')
-const { defaultDnsLabel, formatInTimezone } = await import('@/components/SettingsModal')
-const { buildTimelineSlots } = await import('@/components/HistoryModal')
 const { humanBytes } = await import('@/api/client')
 type AccountOverview = import('@/api/client').AccountOverview
 
@@ -181,6 +179,7 @@ const ALIYUN_CAPS = {
   region_selector: false,
   ip_rotate: false,
   period_label: '北京时间账期',
+  quota_unit: 'GB' as const,
 }
 
 const AWS_CAPS = {
@@ -197,6 +196,7 @@ const AWS_CAPS = {
   region_selector: false,
   ip_rotate: true,
   period_label: 'UTC 自然月',
+  quota_unit: 'TB' as const,
 }
 
 function aliyunAccount(): AccountOverview {
@@ -205,6 +205,7 @@ function aliyunAccount(): AccountOverview {
     name: '阿里云生产',
     provider: 'aliyun_cdt',
     provider_name: '阿里云 CDT',
+    region_name: '中国香港',
     capabilities: ALIYUN_CAPS,
     enabled: true,
     verified_at: Date.now(),
@@ -225,6 +226,7 @@ function aliyunAccount(): AccountOverview {
         key: 'i-abc',
         name: 'web-1',
         region: 'cn-hongkong',
+        region_name: '中国香港',
         zone: 'cn-hongkong-b',
         bundle_id: 'ecs.t6',
         status: 'running',
@@ -301,6 +303,7 @@ function awsAccount(): AccountOverview {
     name: 'AWS 光帆',
     provider: 'aws_lightsail',
     provider_name: 'AWS 光帆',
+    region_name: '美国（弗吉尼亚）',
     capabilities: AWS_CAPS,
     enabled: true,
     verified_at: Date.now(),
@@ -313,6 +316,7 @@ function awsAccount(): AccountOverview {
         key: 'web-1',
         name: 'web-1',
         region: 'us-east-1',
+        region_name: '美国（弗吉尼亚）',
         zone: 'us-east-1a',
         bundle_id: 'nano_3_0',
         status: 'running',
@@ -381,11 +385,8 @@ function awsAccount(): AccountOverview {
 
 const noopHandlers = {
   onEdit: () => {},
-  onQuotaEdit: () => {},
   onPower: () => {},
-  onSchedule: () => {},
   onRotateIp: () => {},
-  onDelete: () => {},
 }
 
 // ---------------------------------------------------------------------------
@@ -445,10 +446,11 @@ test('AWS 卡片有电源按钮，但没有余额 / 定时 / 保活', () => {
       `AWS 卡片不得出现「${forbidden}」相关控件，实际文本：${text}`,
     )
   }
-  // 电源操作必须出现（实例在运行 → 给「停止」按钮）
-  assert.ok(text.includes('停止'), `AWS 卡片应有停止按钮，实际文本：${text}`)
+  // 电源操作必须出现（实例在运行 → 给停止按钮）
+  const stopBtn = card.querySelectorAll('button').find((b) => b.getAttribute('data-action') === 'stop')
+  assert.ok(stopBtn, `AWS 卡片应有停止按钮，实际文本：${text}`)
   // 但流量相关必须齐全
-  for (const required of ['实例套餐配额', 'web-1（us-east-1）', '1.00 TB', 'UTC 自然月']) {
+  for (const required of ['美国（弗吉尼亚）', '100.00 GB', '1.00 TB']) {
     assert.ok(text.includes(required), `AWS 卡片缺少「${required}」`)
   }
 })
@@ -458,7 +460,9 @@ test('阿里云卡片渲染余额与电源操作', () => {
   const text = card.deepText
 
   assert.equal(card.querySelectorAll('[data-cap="balance"]').length, 1, '应渲染余额条')
-  for (const required of ['账户余额', '¥100.00', '停止', '定时', '抢占式', '账号共享配额', '北京时间账期']) {
+  const stopBtn = card.querySelectorAll('button').find((b) => b.getAttribute('data-action') === 'stop')
+  assert.ok(stopBtn, '阿里云卡片应有停止按钮')
+  for (const required of ['账户余额', '¥100.00', '抢占式', '中国香港']) {
     assert.ok(text.includes(required), `阿里云卡片缺少「${required}」`)
   }
 })
@@ -611,9 +615,14 @@ test('停机提示按静态 IP 区分文案', () => {
   assert.equal(card.querySelectorAll('[data-cap="static_ip"]').length, 1, '应渲染静态 IP 徽标')
 })
 
-test('换 IP 按钮只出现在支持该能力的厂商', () => {
+test('换 IP 按钮只出现在支持该能力且未绑定静态 IP 的实例', () => {
   const aws = accountCard(awsAccount(), noopHandlers) as unknown as StubNode
-  assert.ok(aws.deepText.includes('换 IP'), '光帆应提供换 IP')
+  assert.ok(aws.deepText.includes('换 IP'), '光帆动态 IP 应提供换 IP')
+
+  const staticAws = awsAccount()
+  staticAws.instances = [{ ...staticAws.instances[0]!, static_ip: true }]
+  const staticCard = accountCard(staticAws, noopHandlers) as unknown as StubNode
+  assert.ok(!staticCard.deepText.includes('换 IP'), '光帆绑定静态 IP 后不得显示换 IP 按钮')
 
   const aliyun = accountCard(aliyunAccount(), noopHandlers) as unknown as StubNode
   assert.ok(!aliyun.deepText.includes('换 IP'), '阿里云不支持换 IP，不得渲染按钮')
@@ -666,7 +675,7 @@ test('阿里云停机不显示光帆动态 IPv4 提示', () => {
   assert.ok(!text.includes('新的 IPv4'), '阿里云停机不得误报光帆的换 IPv4 提示')
 })
 
-test('简易定时模式按钮正确显示为「定时」', () => {
+test('简易定时模式卡片正确显示定时胶囊', () => {
   const account = aliyunAccount()
   account.instances[0]!.keep_alive = false
   account.instances[0]!.schedule = {
@@ -678,8 +687,7 @@ test('简易定时模式按钮正确显示为「定时」', () => {
     last_run_at: null,
   }
   const card = accountCard(account, noopHandlers) as unknown as StubNode
-  const btn = card.querySelectorAll('button').find((b) => b.textContent === '定时')
-  assert.ok(btn, 'simple 模式配置了时间时应显示「定时」而不是「设定时」')
+  assert.ok(card.deepText.includes('定时 08:00-23:00'), 'simple 模式配置了时间时应渲染定时胶囊')
 })
 
 test('熔断锁定与保活状态正确禁用电源按钮', () => {
@@ -688,13 +696,13 @@ test('熔断锁定与保活状态正确禁用电源按钮', () => {
   aws.instances[0]!.status_label = '已停止'
   aws.quotas[0]!.threshold_blocked = true
   const awsCard = accountCard(aws, noopHandlers) as unknown as StubNode
-  const startBtn = awsCard.querySelectorAll('button').find((b) => b.textContent === '启动')
+  const startBtn = awsCard.querySelectorAll('button').find((b) => b.getAttribute('data-action') === 'start')
   assert.ok(startBtn?.disabled, '触发超限停机熔断时启动按钮应禁用')
 
   const aliyun = aliyunAccount()
   aliyun.instances[0]!.keep_alive = true
   const aliyunCard = accountCard(aliyun, noopHandlers) as unknown as StubNode
-  const stopBtn = aliyunCard.querySelectorAll('button').find((b) => b.textContent === '停止')
+  const stopBtn = aliyunCard.querySelectorAll('button').find((b) => b.getAttribute('data-action') === 'stop')
   assert.ok(stopBtn?.disabled, '开启保活时停止按钮应禁用')
 })
 
@@ -711,56 +719,6 @@ test('DDNS 摘除与错误徽标正确渲染', () => {
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
   assert.ok(text.includes('DNS 已摘除'), '应显示已摘除状态')
   assert.ok(text.includes('DDNS 异常'), '有 last_error 时应显示异常徽标')
-})
-
-test('defaultDnsLabel 正确剥离区域前缀', () => {
-  assert.equal(defaultDnsLabel('us-east-1:web-1'), 'web-1')
-  assert.equal(defaultDnsLabel('overseas'), 'overseas')
-})
-
-test('buildTimelineSlots 生成固定槽位且跨账期不误算增量', () => {
-  const now = Date.UTC(2026, 11, 13, 12, 30, 0)
-  const h10 = Date.UTC(2026, 11, 13, 10, 15, 0)
-  const h11 = Date.UTC(2026, 11, 13, 11, 20, 0)
-  const h12 = Date.UTC(2026, 11, 13, 12, 10, 0)
-  const slots = buildTimelineSlots(
-    [
-      { recorded_at: h10, used_bytes: 500, quota_bytes: 1000, period: '2026-11' },
-      { recorded_at: h11, used_bytes: 100, quota_bytes: 1000, period: '2026-12' },
-      { recorded_at: h12, used_bytes: 250, quota_bytes: 1000, period: '2026-12' },
-    ],
-    'hourly',
-    now,
-  )
-  assert.equal(slots.length, 25)
-  assert.equal(slots[22]!.usedBytes, 500)
-  assert.equal(slots[23]!.usedBytes, 100)
-  assert.equal(slots[23]!.deltaBytes, null, '跨账期不得计算增量')
-  assert.equal(slots[24]!.usedBytes, 250)
-  assert.equal(slots[24]!.deltaBytes, 150, '同账期相邻点应算出增量')
-})
-
-test('buildTimelineSlots 按北京时间偏移（+480）正确对齐阿里云按天采样', () => {
-  // 北京时间 2026-12-13 10:00 = UTC 2026-12-13 02:00
-  const now = Date.UTC(2026, 11, 13, 2, 0, 0)
-  // 阿里云按天记录时间戳：北京时间 2026-12-13 00:00 = UTC 2026-12-12 16:00
-  const cstMidnight = Date.UTC(2026, 11, 12, 16, 0, 0)
-  const slots = buildTimelineSlots(
-    [{ recorded_at: cstMidnight, used_bytes: 5_000, quota_bytes: 200_000, period: '2026-12' }],
-    'daily',
-    now,
-    480,
-  )
-  assert.equal(slots.length, 31)
-  assert.equal(slots[30]!.label, '12/13', '最后一天槽位必须是北京时间 12/13')
-  assert.equal(slots[30]!.usedBytes, 5_000, '北京时间零点采样必须落在当天而不是错位到前一天')
-})
-
-test('formatInTimezone 正确按 UTC±HH 偏移格式化而非回退浏览器本地时区', () => {
-  const ts = Date.UTC(2026, 11, 13, 1, 5, 0)
-  assert.equal(formatInTimezone(ts, 'UTC+8'), '12/13 09:05')
-  assert.equal(formatInTimezone(ts, 'UTC-5'), '12/12 20:05')
-  assert.equal(formatInTimezone(ts, 'UTC+0'), '12/13 01:05')
 })
 
 /**

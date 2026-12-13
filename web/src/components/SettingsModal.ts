@@ -49,42 +49,6 @@ const BARK_LEVELS = [
   { value: 'critical', label: '重要警告（critical）' },
 ]
 
-const CRON_PRESETS: { label: string; start: string; stop: string }[] = [
-  { label: '早 8 晚 23', start: '0 8 * * *', stop: '0 23 * * *' },
-  { label: '早 9 晚 22', start: '0 9 * * *', stop: '0 22 * * *' },
-  { label: '工作日 9-21', start: '0 9 * * 1-5', stop: '0 21 * * 1-5' },
-  { label: '清空', start: '', stop: '' },
-]
-
-/** 从 subject 派生默认 DNS 标签：去掉 `region:` 前缀。 */
-export function defaultDnsLabel(subject: string): string {
-  const sep = subject.indexOf(':')
-  return sep === -1 ? subject : subject.slice(sep + 1)
-}
-
-function parseUtcOffsetMinutes(tz: string): number | null {
-  const m = /^UTC([+-])(\d{1,2})(?::(\d{2}))?$/i.exec(tz.trim())
-  if (!m) return null
-  const sign = m[1] === '-' ? -1 : 1
-  return sign * (Number(m[2]) * 60 + Number(m[3] ?? '0'))
-}
-
-export function formatInTimezone(ms: number, timezone: string): string {
-  const offsetMin = parseUtcOffsetMinutes(timezone)
-  if (offsetMin !== null) {
-    const shifted = new Date(ms + offsetMin * 60_000)
-    const pad = (n: number): string => String(n).padStart(2, '0')
-    return `${pad(shifted.getUTCMonth() + 1)}/${pad(shifted.getUTCDate())} ${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`
-  }
-  return new Date(ms).toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
-}
-
 interface AccountDraft {
   id: number | null
   provider: string
@@ -146,6 +110,16 @@ function blankAccountDraft(provider: ProviderMeta): AccountDraft {
   }
 }
 
+function formatUnitInput(gb: number, unit: 'GB' | 'TB'): string {
+  const val = unit === 'TB' ? gb / 1024 : gb
+  return String(Number(val.toFixed(4)))
+}
+
+function parseUnitInputToGb(raw: string, unit: 'GB' | 'TB'): number {
+  const n = Number(raw || 0)
+  return unit === 'TB' ? n * 1024 : n
+}
+
 function draftFromAccount(account: AccountOverview, provider: ProviderMeta): AccountDraft {
   const config: Record<string, string> = {}
   for (const item of provider.config_fields) {
@@ -157,6 +131,9 @@ function draftFromAccount(account: AccountOverview, provider: ProviderMeta): Acc
   const quota = account.quotas[0]
   const rule = account.rules?.[0]
   const sched = inst?.schedule
+  const unit = provider.capabilities.quota_unit
+  const thresholdGb = rule?.threshold_gb ?? quota?.threshold_gb ?? 0
+  const overrideGb = rule?.quota_override_gb ?? quota?.quota_override_gb
 
   return {
     id: account.id,
@@ -165,12 +142,9 @@ function draftFromAccount(account: AccountOverview, provider: ProviderMeta): Acc
     enabled: account.enabled,
     credentials: {},
     config,
-    thresholdGb: String(rule?.threshold_gb ?? quota?.threshold_gb ?? 0),
+    thresholdGb: formatUnitInput(thresholdGb, unit),
     quotaOverrideGb:
-      (rule?.quota_override_gb ?? quota?.quota_override_gb) !== null &&
-      (rule?.quota_override_gb ?? quota?.quota_override_gb) !== undefined
-        ? String(rule?.quota_override_gb ?? quota?.quota_override_gb)
-        : '',
+      overrideGb !== null && overrideGb !== undefined ? formatUnitInput(overrideGb, unit) : '',
     overLimitAction:
       rule?.over_limit_action ??
       quota?.over_limit_action ??
@@ -300,10 +274,10 @@ export function openSettings(
 
   const logLevel = selectInput(
     [
-      { value: 'error', label: '只记录错误' },
-      { value: 'warn', label: '错误 + 警告' },
-      { value: 'info', label: '全部流程' },
-      { value: 'debug', label: '调试' },
+      { value: 'error', label: 'ERROR' },
+      { value: 'warn', label: 'WARN' },
+      { value: 'info', label: 'INFO' },
+      { value: 'debug', label: 'DEBUG' },
     ],
     settings.advanced.log_level,
   )
@@ -422,7 +396,7 @@ export function openSettings(
     const backBar = el(
       'div',
       { class: 'button-row' },
-      ghostButton('返回列表', () => {
+      ghostButton('返回', () => {
         accountFormOpen = false
         renderAccountsTab()
         paintFooter()
@@ -495,11 +469,28 @@ export function openSettings(
       return field(item.label, input)
     })
 
-    if (cfgFields.length % 2 === 1) {
+    const hasSchedule = can(caps, 'scheduled_power')
+    let stopModeField: HTMLElement | null = null
+    if (hasSchedule) {
+      const stopModeSelect = selectInput(
+        [
+          { value: 'StopCharging', label: '节省停机' },
+          { value: 'KeepCharging', label: '普通停机' },
+        ],
+        accountDraft.stopMode,
+      )
+      stopModeSelect.addEventListener('change', () => {
+        accountDraft.stopMode = stopModeSelect.value
+      })
+      stopModeField = field('停机模式', stopModeSelect)
+    }
+
+    const totalCfgCount = cfgFields.length + (stopModeField ? 1 : 0)
+    if (totalCfgCount % 2 === 1) {
       cfgFields[cfgFields.length - 1]?.classList.add('account-fields__full')
     }
 
-    // 流量与熔断（无多余通知开关，无 DDNS；默认停机并通知）
+    // 流量与熔断（默认停机并通知）
     const thresholdInput = textInput(accountDraft.thresholdGb, {
       type: 'number',
       min: '0',
@@ -525,6 +516,8 @@ export function openSettings(
       accountDraft.quotaOverrideGb = quotaOverrideInput.value
     })
 
+    const unitLabel = caps.quota_unit
+
     const grid = el(
       'div',
       { class: 'form-grid account-fields' },
@@ -532,29 +525,17 @@ export function openSettings(
       field('名称', nameInput),
       ...credFields,
       ...cfgFields,
-      field('告警阈值（GB）', thresholdInput),
+      stopModeField,
+      field(`告警阈值（${unitLabel}）`, thresholdInput),
       field('超限动作', actionSelect),
     )
 
-    if (caps.quota_scope === 'instance') {
-      const overrideField = field('月度额度覆盖（GB）', quotaOverrideInput)
-      overrideField.classList.add('account-fields__full')
-      grid.append(overrideField)
-    }
+    const enabledToggle = toggle('启用该实例', accountDraft.enabled, (v) => {
+      accountDraft.enabled = v
+    })
 
-    // 定时开关机 & 停机模式（严格由能力矩阵驱动）
-    if (can(caps, 'scheduled_power')) {
-      const stopModeSelect = selectInput(
-        [
-          { value: 'StopCharging', label: '节省停机' },
-          { value: 'KeepCharging', label: '普通停机' },
-        ],
-        accountDraft.stopMode,
-      )
-      stopModeSelect.addEventListener('change', () => {
-        accountDraft.stopMode = stopModeSelect.value
-      })
-
+    // 定时开关机（严格由能力矩阵驱动；定时方式单独一行，Cron 模式无多余预设按钮）
+    if (hasSchedule) {
       const startTimeInput = textInput(accountDraft.startTime, { type: 'time' })
       const stopTimeInput = textInput(accountDraft.stopTime, { type: 'time' })
       startTimeInput.addEventListener('input', () => {
@@ -575,12 +556,9 @@ export function openSettings(
           return
         }
         try {
-          const { next } = await api.cronPreview(expr, settings.timezone)
+          const { next_formatted } = await api.cronPreview(expr, settings.timezone)
           if (closed || seq !== previewSeq) return
-          target.textContent = next
-            .slice(0, 3)
-            .map((ms) => formatInTimezone(ms, settings.timezone))
-            .join(' · ')
+          target.textContent = next_formatted.slice(0, 3).join(' · ')
         } catch (err) {
           if (closed || seq !== previewSeq) return
           target.textContent = err instanceof Error ? err.message : '表达式无效'
@@ -610,10 +588,9 @@ export function openSettings(
       })
 
       grid.append(
-        field('停机模式', stopModeSelect),
         el(
           'div',
-          { class: 'field' },
+          { class: 'cron-mode-row account-fields__full' },
           el('span', { class: 'field-label', text: '定时方式' }),
           segmented<'simple' | 'advanced'>({
             value: accountDraft.scheduleMode,
@@ -632,28 +609,7 @@ export function openSettings(
       if (accountDraft.scheduleMode === 'simple') {
         grid.append(field('每日开机', startTimeInput), field('每日关机', stopTimeInput))
       } else {
-        const presetRow = el(
-          'div',
-          { class: 'button-row account-fields__full' },
-          ...CRON_PRESETS.map((p) =>
-            el('button', {
-              class: 'button button--secondary button--small',
-              type: 'button',
-              text: p.label,
-              on: {
-                click: () => {
-                  accountDraft.startCron = p.start
-                  accountDraft.stopCron = p.stop
-                  startCronInput.value = p.start
-                  stopCronInput.value = p.stop
-                  schedulePreview()
-                },
-              },
-            }),
-          ),
-        )
         grid.append(
-          presetRow,
           el(
             'div',
             { class: 'field' },
@@ -673,31 +629,31 @@ export function openSettings(
       }
     }
 
-    // 底部开关并排一行（对齐 CDT-Monitor .toggle-list；单开关占左列，避开右下角悬浮按钮）
-    const enabledToggle = toggle('启用该实例', accountDraft.enabled, (v) => {
-      accountDraft.enabled = v
-    })
-    const toggleList = el('div', { class: 'account-fields__full toggle-list' })
-    if (can(caps, 'spot_keep_alive')) {
-      toggleList.append(
-        toggle('抢占式保活', accountDraft.keepAlive, (v) => {
-          accountDraft.keepAlive = v
-        }),
+    // 实例级配额且无保活开关（如光帆）：月度额度覆盖与「启用该实例」并排同一行
+    if (caps.quota_scope === 'instance' && !can(caps, 'spot_keep_alive')) {
+      grid.append(
+        field(`月度额度覆盖（${unitLabel}）`, quotaOverrideInput),
+        el('div', { class: 'field field--toggle-slot' }, enabledToggle),
       )
+    } else {
+      if (caps.quota_scope === 'instance') {
+        const overrideField = field(`月度额度覆盖（${unitLabel}）`, quotaOverrideInput)
+        overrideField.classList.add('account-fields__full')
+        grid.append(overrideField)
+      }
+      const toggleList = el('div', { class: 'account-fields__full toggle-list' })
+      if (can(caps, 'spot_keep_alive')) {
+        toggleList.append(
+          toggle('抢占式保活', accountDraft.keepAlive, (v) => {
+            accountDraft.keepAlive = v
+          }),
+        )
+      }
+      toggleList.append(enabledToggle)
+      grid.append(toggleList)
     }
-    toggleList.append(enabledToggle)
-    grid.append(toggleList)
 
-    return el(
-      'div',
-      { class: 'account-editor' },
-      el(
-        'div',
-        { class: 'account-editor__head' },
-        el('b', { text: isEdit ? `编辑「${accountDraft.name}」` : '新增实例' }),
-      ),
-      grid,
-    )
+    return el('div', { class: 'account-editor' }, grid)
   }
 
   async function saveAccountForm(): Promise<void> {
@@ -718,14 +674,16 @@ export function openSettings(
         }
       }
     }
-    const thresholdNum = Number(accountDraft.thresholdGb || 0)
+    const thresholdNum = parseUnitInputToGb(accountDraft.thresholdGb, caps.quota_unit)
     if (!Number.isFinite(thresholdNum) || thresholdNum < 0) {
       toast('阈值不合法', 'warn')
       return
     }
     const overrideRaw = accountDraft.quotaOverrideGb.trim()
     const overrideNum =
-      caps.quota_scope === 'instance' && overrideRaw !== '' ? Number(overrideRaw) : null
+      caps.quota_scope === 'instance' && overrideRaw !== ''
+        ? parseUnitInputToGb(overrideRaw, caps.quota_unit)
+        : null
     if (overrideNum !== null && (!Number.isFinite(overrideNum) || overrideNum < 0)) {
       toast('月度额度覆盖不合法', 'warn')
       return
@@ -929,7 +887,6 @@ export function openSettings(
   }
 
   function buildDdnsGroupForm(): HTMLElement {
-    const isEdit = ddnsDraft.id !== null
     const allAccounts = (store.get().overview?.accounts ?? []).filter((a) =>
       can(a.capabilities, 'dns_linkage'),
     )
@@ -989,6 +946,8 @@ export function openSettings(
             : allAccounts.length
               ? '所有实例均已加入'
               : '暂无可选实例',
+          disabled: true,
+          hidden: true,
         },
         ...availableAccounts.map((a) => {
           const other = otherGroupByAccount.get(a.id)
@@ -1056,33 +1015,31 @@ export function openSettings(
     const topBar = el(
       'div',
       { class: 'button-row' },
-      ghostButton('返回列表', () => {
+      ghostButton('返回', () => {
         ddnsFormOpen = false
         renderDdnsTab()
         paintFooter()
       }),
-      testBtn,
     )
 
-    const pickerField = field('关联实例', pickerSelect)
-    pickerField.classList.add('account-fields__full')
+    const pickerRow = el(
+      'div',
+      { class: 'inline-action-row inline-action-row--grid account-fields__full' },
+      field('关联实例', pickerSelect),
+      testBtn,
+    )
 
     const editor = el(
       'div',
       { class: 'account-editor' },
       el(
         'div',
-        { class: 'account-editor__head' },
-        el('b', { text: isEdit ? `编辑「${ddnsDraft.name}」` : '新建分组' }),
-      ),
-      el(
-        'div',
         { class: 'form-grid account-fields' },
         field('分组名称', nameInput),
-        field('域名后缀', suffixInput),
+        field('域名', suffixInput),
         field('Zone ID', zoneInput),
         tokenField,
-        pickerField,
+        pickerRow,
         ddnsDraft.members.length > 0 ? membersList : null,
         testResult,
       ),
@@ -1187,29 +1144,24 @@ export function openSettings(
       el(
         'div',
         { class: 'form-stack' },
-        el(
-          'div',
-          { class: 'settings-group-title' },
-          el('span', { text: 'Telegram' }),
-          ghostButton('测试', () => void testNotify('telegram')),
-        ),
+        el('div', { class: 'settings-group-title' }, el('span', { text: 'Telegram' })),
         el(
           'div',
           { class: 'form-grid' },
           field('Chat ID', telegramChatId),
           field('Bot Token', telegramToken),
         ),
-        telegramEnabled,
+        el(
+          'div',
+          { class: 'inline-action-row' },
+          telegramEnabled,
+          ghostButton('测试', () => void testNotify('telegram')),
+        ),
       ),
       el(
         'div',
         { class: 'settings-group-block' },
-        el(
-          'div',
-          { class: 'settings-group-title' },
-          el('span', { text: 'Bark' }),
-          ghostButton('测试', () => void testNotify('bark')),
-        ),
+        el('div', { class: 'settings-group-title' }, el('span', { text: 'Bark' })),
         el('div', { class: 'form-grid' }, field('服务器地址', barkUrl), field('Device Key', barkKey)),
         el(
           'div',
@@ -1217,15 +1169,24 @@ export function openSettings(
           field('普通级别', barkNormalLevel),
           field('告警级别', barkAlertLevel),
         ),
-        barkEnabled,
+        el(
+          'div',
+          { class: 'inline-action-row' },
+          barkEnabled,
+          ghostButton('测试', () => void testNotify('bark')),
+        ),
       ),
     ),
     report: el(
       'div',
       { class: 'settings-section form-stack' },
       el('div', { class: 'form-grid' }, field('推送时间', reportTime), field('时区', reportTz)),
-      reportEnabled,
-      el('div', { class: 'button-row' }, ghostButton('立即推送', () => void sendReportNow())),
+      el(
+        'div',
+        { class: 'inline-action-row' },
+        reportEnabled,
+        ghostButton('立即推送', () => void sendReportNow()),
+      ),
     ),
     turnstile: el(
       'div',
@@ -1236,7 +1197,7 @@ export function openSettings(
         field('Site Key', turnstileSiteKey),
         field('Secret Key', turnstileSecretKey),
       ),
-      turnstileEnabled,
+      el('div', { class: 'inline-action-row' }, turnstileEnabled),
     ),
     logs: logPanel.element,
     system: el(
@@ -1319,10 +1280,10 @@ export function openSettings(
     paintFooter()
   }
 
-  const body = el('div', { class: 'settings-shell' }, tabBar, contentHost)
-  const modal = openModal('控制台设置', body, saveButton, {
+  const modal = openModal('控制台设置', contentHost, saveButton, {
     className: 'modal--settings',
     eyebrow: 'SYSTEM PREFERENCES',
+    subheader: tabBar,
     onClose: () => {
       closed = true
       if (previewTimer !== null) window.clearTimeout(previewTimer)

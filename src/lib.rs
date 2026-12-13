@@ -314,6 +314,7 @@ struct OverviewAccount {
     name: String,
     provider: &'static str,
     provider_name: &'static str,
+    region_name: String,
     capabilities: Capabilities,
     enabled: bool,
     verified_at: Option<i64>,
@@ -369,6 +370,7 @@ struct InstanceOut {
     key: String,
     name: String,
     region: String,
+    region_name: String,
     zone: String,
     bundle_id: Option<String>,
     status: String,
@@ -488,10 +490,12 @@ struct OverviewOut {
 fn build_tags(
     caps: &Capabilities,
     instances: &[InstanceRow],
-    quotas: &[QuotaOut],
+    rules: &[QuotaRuleRow],
     enabled: bool,
 ) -> Vec<TagOut> {
     let mut tags = Vec::new();
+    let scope = caps.quota_scope.as_str();
+    let active_rules: Vec<&QuotaRuleRow> = rules.iter().filter(|r| r.scope == scope).collect();
 
     if !enabled {
         tags.push(TagOut {
@@ -501,8 +505,8 @@ fn build_tags(
         });
     }
 
-    // 阈值告警：有任意主体设了阈值就算开了
-    let with_threshold = quotas.iter().filter(|quota| quota.threshold_bytes > 0).count();
+    // 阈值告警：按已配置规则统计，首次采集前也能即时展示
+    let with_threshold = active_rules.iter().filter(|r| r.threshold_bytes > 0).count();
     if with_threshold > 0 {
         tags.push(TagOut {
             text: format!("告警 {with_threshold} 项"),
@@ -518,9 +522,9 @@ fn build_tags(
     }
 
     // 超限自动动作：按实际配置的动作统计
-    let stopping = quotas
+    let stopping = active_rules
         .iter()
-        .filter(|quota| quota.threshold_bytes > 0 && quota.over_limit_action == "stop_and_notify")
+        .filter(|r| r.threshold_bytes > 0 && r.over_limit_action == "stop_and_notify")
         .count();
     if caps.threshold_stop && stopping > 0 {
         tags.push(TagOut {
@@ -531,11 +535,11 @@ fn build_tags(
     }
 
     // DDNS：区分「真的在发布」与「开了但没选分组」
-    let dns_on = quotas.iter().filter(|quota| quota.dns_enabled).count();
+    let dns_on = active_rules.iter().filter(|r| r.dns_on()).count();
     if dns_on > 0 {
-        let missing_group = quotas
+        let missing_group = active_rules
             .iter()
-            .filter(|quota| quota.dns_enabled && quota.dns_group_id.is_none())
+            .filter(|r| r.dns_on() && r.dns_group_id.is_none())
             .count();
         if missing_group > 0 {
             tags.push(TagOut {
@@ -767,39 +771,113 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
 // ===========================================================================
 
 async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
-    let accounts = app.db.list_accounts().await?;
-    let mut out = Vec::with_capacity(accounts.len());
+    // 1 次 D1 `batch()` RPC 替代 O(5N+5) N+1 查询，最大化降低延迟与请求开销。
+    let db::OverviewSnapshot {
+        accounts,
+        dns_groups,
+        instances: all_instances,
+        rules: all_rules,
+        usage: all_usage,
+        dns_records: mut dns_records_map,
+        balances: mut balances_map,
+    } = app.db.load_overview_snapshot().await?;
 
-    // 分组是整个实例共享的配置，循环外取一次
-    let dns_groups = app.db.list_dns_groups().await.unwrap_or_default();
-    for account in accounts {
+    let mut instances_map: HashMap<i64, Vec<InstanceRow>> = HashMap::new();
+    for row in all_instances {
+        instances_map.entry(row.account_id).or_default().push(row);
+    }
+    let mut rules_map: HashMap<i64, Vec<&QuotaRuleRow>> = HashMap::new();
+    for row in &all_rules {
+        rules_map.entry(row.account_id).or_default().push(row);
+    }
+    let mut usage_map: HashMap<i64, Vec<UsageCurrentRow>> = HashMap::new();
+    for row in all_usage {
+        usage_map.entry(row.account_id).or_default().push(row);
+    }
+
+    let mut out = Vec::with_capacity(accounts.len());
+    for account in &accounts {
         let Some(provider) = account.provider_id() else {
             continue;
         };
         let caps = provider.capabilities();
-        // 账号配置原样回传（表单据此回填）；单实例额度覆盖已收口到
-        // quota_rules.quota_override_bytes，不再需要 GB 换算副本。
         let config: serde_json::Value =
             serde_json::from_str(&account.provider_config).unwrap_or(serde_json::json!({}));
 
-        let instances = app.db.list_instances(account.id).await.unwrap_or_default();
-        let rules = app.db.list_quota_rules(account.id).await.unwrap_or_default();
-        let usage = app.db.list_usage(account.id).await.unwrap_or_default();
-        let dns_records = app.db.list_dns_records(account.id).await.unwrap_or_default();
-        // 余额只有能力允许时才查（数据库里也只会被这些账号写入）
+        let mut instances = instances_map.remove(&account.id).unwrap_or_default();
+        // 首次采集成功前（尚未通过凭据核验）按配置补一条占位实例，
+        // 让卡片在首轮同步前就能展示地域与换 IP / 电源入口；
+        // 已核验过的账号若实例为空（例如云端控制台已删除），不补占位。
+        if instances.is_empty()
+            && account.verified_at.is_none()
+            && account.cloud_account_id.is_none()
+            && let Ok(parsed) = provider::ProviderConfig::parse(provider, &account.provider_config)
+        {
+            let (_, _, instance_key, region) = parsed.primary_target();
+            if !instance_key.is_empty() {
+                instances.push(InstanceRow {
+                    account_id: account.id,
+                    instance_key,
+                    name: account.name.clone(),
+                    region,
+                    zone: String::new(),
+                    bundle_id: None,
+                    monthly_quota_bytes: None,
+                    status: "unknown".into(),
+                    public_ip: None,
+                    public_ipv6: None,
+                    private_ip: None,
+                    spot: 0,
+                    static_ip: 0,
+                    keep_alive: 0,
+                    stop_mode: None,
+                    schedule_mode: None,
+                    schedule_start_time: None,
+                    schedule_stop_time: None,
+                    schedule_start_cron: None,
+                    schedule_stop_cron: None,
+                    last_schedule_at: None,
+                    last_schedule_stop_at: None,
+                    transition_until: None,
+                    raw_json: "{}".into(),
+                    updated_at: account.updated_at,
+                });
+            }
+        }
+        let rules: Vec<QuotaRuleRow> = rules_map
+            .remove(&account.id)
+            .unwrap_or_default()
+            .into_iter()
+            .cloned()
+            .collect();
+        let usage = usage_map.remove(&account.id).unwrap_or_default();
+        let dns_records = dns_records_map.remove(&account.id).unwrap_or_default();
         let balance = if caps.balance_query {
-            app.db.get_balance(account.id).await.unwrap_or(None)
+            balances_map.remove(&account.id)
         } else {
             None
         };
 
         let quotas_out =
             build_quotas(provider, &caps, &instances, &rules, &usage, &dns_groups, &dns_records);
+        let tags = build_tags(&caps, &instances, &rules, account.is_enabled());
+        let raw_region = instances
+            .first()
+            .map(|inst| inst.region.clone())
+            .filter(|r| !r.is_empty())
+            .or_else(|| {
+                provider::ProviderConfig::parse(provider, &account.provider_config)
+                    .ok()
+                    .map(|parsed| parsed.primary_target().3)
+            })
+            .unwrap_or_default();
+        let region_name = provider.region_display_name(&raw_region).to_string();
         out.push(OverviewAccount {
             id: account.id,
             name: account.name.clone(),
             provider: provider.as_str(),
             provider_name: provider.display_name(),
+            region_name,
             capabilities: caps,
             enabled: account.is_enabled(),
             verified_at: account.verified_at,
@@ -821,7 +899,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
             }),
             instances: instances
                 .iter()
-                .map(|instance| instance_out(instance, &caps))
+                .map(|instance| instance_out(provider, instance, &caps))
                 .collect(),
             rules: rules
                 .iter()
@@ -839,12 +917,12 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
                     dns_label: rule.dns_label.clone(),
                 })
                 .collect(),
-            tags: build_tags(&caps, &instances, &quotas_out, account.is_enabled()),
+            tags,
             quotas: quotas_out,
         });
     }
 
-    let groups_dto = build_dns_group_dtos(app).await?;
+    let groups_dto = assemble_dns_group_dtos(&dns_groups, &accounts, &all_rules);
     let summary = build_summary(&out);
     Ok(OverviewOut {
         accounts: out,
@@ -855,11 +933,12 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
 }
 
 /// 实例 DTO。**电源相关字段只在能力允许时出现**，前端无需二次判断。
-fn instance_out(instance: &InstanceRow, caps: &Capabilities) -> InstanceOut {
+fn instance_out(provider: ProviderId, instance: &InstanceRow, caps: &Capabilities) -> InstanceOut {
     let status = instance.status_enum();
     InstanceOut {
         key: instance.instance_key.clone(),
         name: instance.name.clone(),
+        region_name: provider.region_display_name(&instance.region).to_string(),
         region: instance.region.clone(),
         zone: instance.zone.clone(),
         bundle_id: instance.bundle_id.clone(),
@@ -981,14 +1060,16 @@ fn build_quotas(
             out_bytes: row.out_bytes,
             quota_bytes: row.quota_bytes,
             percent,
-            used_human: models::human_bytes(row.used_bytes),
-            quota_human: row.quota_bytes.map(models::human_bytes),
-            in_human: models::human_bytes(row.in_bytes),
-            out_human: models::human_bytes(row.out_bytes),
+            used_human: models::human_bytes_for_unit(row.used_bytes, caps.quota_unit),
+            quota_human: row
+                .quota_bytes
+                .map(|bytes| models::human_bytes_for_unit(bytes, caps.quota_unit)),
+            in_human: models::human_bytes_for_unit(row.in_bytes, caps.quota_unit),
+            out_human: models::human_bytes_for_unit(row.out_bytes, caps.quota_unit),
             threshold_human: rule
                 .map(|rule| rule.threshold_bytes)
                 .filter(|bytes| *bytes > 0)
-                .map(models::human_bytes),
+                .map(|bytes| models::human_bytes_for_unit(bytes, caps.quota_unit)),
             bar_width: view::bar_width(percent),
             threshold_tick: view::threshold_tick(
                 rule.map(|rule| rule.threshold_bytes).unwrap_or(0),
@@ -1103,7 +1184,7 @@ async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response
         TurnstileGate::Broken => {
             return error_with_code(
                 500,
-                "人机校验配置异常，请联系管理员检查私钥与 MASTER_KEY",
+                "人机校验配置异常，请检查私钥与 MASTER_KEY",
                 "turnstile_broken",
             );
         }
@@ -1285,7 +1366,7 @@ fn default_true() -> bool {
 
 /// 校验并加密凭据。返回 `(ciphertext, changed)`。
 ///
-/// 修改账号时支持局部更新：若只改了 AccessKey ID / Session Token 或只改了 Secret，
+/// 修改账号时支持局部更新：若只改了 AccessKey ID 或只改了 Secret，
 /// 会解密旧凭据合并未修改的字段后重新加密，不再静默丢弃用户的修改。
 fn build_credentials(
     provider: ProviderId,
@@ -1856,11 +1937,9 @@ async fn handle_power(
     .await
 }
 
-/// 更换实例公网 IP。
+/// 更换实例动态公网 IPv4（通过停机再启动触发 AWS Lightsail 分配新动态 IPv4，IPv6 不变）。
 ///
-/// 走任务队列而不是同步执行：换 IP 要连续 4 次云 API 调用
-/// （分配 → 解绑 → 绑定 → 释放），同步等会占用请求预算，
-/// 而且失败时还要做回滚。
+/// 走任务队列而不是同步执行：停机 + 启动耗时约几十秒，不能阻塞 HTTP 请求。
 async fn handle_rotate_ip(
     app: &AppCtx,
     account_id: i64,
@@ -1880,6 +1959,12 @@ async fn handle_rotate_ip(
             format!("{} 不支持更换公网 IP", provider.display_name()),
             "capability_unsupported",
         );
+    }
+
+    if let Ok(Some(inst)) = app.db.get_instance(account_id, instance_key).await
+        && inst.static_ip != 0
+    {
+        return error_response(400, "实例已绑定静态 IP，不支持通过停机重启更换公网 IP");
     }
 
     submit_job(
@@ -2075,16 +2160,18 @@ async fn apply_inline_account_extras(
         }
     }
 
-    if let Some(sched) = schedule
-        && caps.scheduled_power
-        && !instance_key.is_empty()
-    {
+    if !instance_key.is_empty() {
         app.db
             .ensure_instance_placeholder(account_id, &instance_key, account_name, &region, now)
             .await?;
-        if let Err(resp) = apply_schedule_input(app, account_id, &instance_key, sched, now).await? {
-            return Ok(Err(resp));
-        }
+    }
+
+    if let Some(sched) = schedule
+        && caps.scheduled_power
+        && !instance_key.is_empty()
+        && let Err(resp) = apply_schedule_input(app, account_id, &instance_key, sched, now).await?
+    {
+        return Ok(Err(resp));
     }
 
     Ok(Ok(()))
@@ -2102,7 +2189,15 @@ async fn handle_cron_preview(req: &Request) -> worker::Result<Response> {
         return error_with_code(400, err, "invalid_cron");
     }
     let next = scheduler::cron::next_occurrences(&expression, tz, now_ms(), 5);
-    json_response(&serde_json::json!({ "next": next }), 200, None)
+    let next_formatted: Vec<String> = next
+        .iter()
+        .map(|&ms| view::format_in_timezone(ms, tz))
+        .collect();
+    json_response(
+        &serde_json::json!({ "next": next, "next_formatted": next_formatted }),
+        200,
+        None,
+    )
 }
 
 // ===========================================================================
@@ -2394,13 +2489,16 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
     };
     let subject = params.get("subject").cloned().unwrap_or_default();
 
-    let rule = app.db.get_quota_rule(account_id, scope, &subject).await?;
-    let usage = app.db.get_usage_row(account_id, scope, &subject).await?;
-    let (hourly, daily) = app
+    let db::HistorySnapshot {
+        rule,
+        usage,
+        hourly,
+        daily,
+        account,
+    } = app
         .db
-        .usage_history(account_id, scope, &subject)
+        .load_history_snapshot(account_id, scope, &subject)
         .await?;
-    let account = app.db.get_account(account_id).await?;
     let provider_id = account.and_then(|account| account.provider_id());
     let period_label = provider_id
         .map(|provider| provider.capabilities().period_label)
@@ -2409,6 +2507,10 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
         Some(ProviderId::AliyunCdt) => 480,
         _ => 0,
     };
+    let panel_offset_minutes = models::utc_offset_minutes(&app.timezone);
+    let now = now_ms();
+    let hourly_slots = view::build_timeline_slots(&hourly, true, now, panel_offset_minutes);
+    let daily_slots = view::build_timeline_slots(&daily, false, now, day_offset_minutes);
 
     ok(&models::UsageHistoryResponse {
         scope,
@@ -2423,8 +2525,9 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
         threshold_bytes: rule.as_ref().map(|r| r.threshold_bytes).unwrap_or(0),
         hourly,
         daily,
+        hourly_slots,
+        daily_slots,
         period_label: period_label.to_string(),
-        day_offset_minutes,
     })
 }
 
@@ -2432,16 +2535,16 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
 // DDNS 分组
 // ===========================================================================
 
-/// 组装全量 DDNS 分组 DTO（附带 `usage` 与已绑定的实例 `members`）。
-async fn build_dns_group_dtos(app: &AppCtx) -> worker::Result<Vec<dns::DnsGroupDto>> {
-    let groups = app.db.list_dns_groups().await?;
-    let accounts = app.db.list_accounts().await.unwrap_or_default();
-    let rules = app.db.list_all_quota_rules().await.unwrap_or_default();
-
+/// 从已加载的数据在内存中组装 DDNS 分组 DTO（零额外 D1 查询）。
+fn assemble_dns_group_dtos(
+    groups: &[dns::DnsGroup],
+    accounts: &[models::AccountRow],
+    rules: &[QuotaRuleRow],
+) -> Vec<dns::DnsGroupDto> {
     let mut out = Vec::with_capacity(groups.len());
-    for group in &groups {
+    for group in groups {
         let mut dto = group.dto();
-        for rule in &rules {
+        for rule in rules {
             if !rule.dns_on() || rule.dns_group_id != Some(group.id) {
                 continue;
             }
@@ -2468,7 +2571,13 @@ async fn build_dns_group_dtos(app: &AppCtx) -> worker::Result<Vec<dns::DnsGroupD
         dto.usage = dto.members.len() as i64;
         out.push(dto);
     }
-    Ok(out)
+    out
+}
+
+/// 组装全量 DDNS 分组 DTO（单次 D1 `batch()` RPC 读取全量上下文）。
+async fn build_dns_group_dtos(app: &AppCtx) -> worker::Result<Vec<dns::DnsGroupDto>> {
+    let (groups, accounts, rules) = app.db.load_dns_groups_context().await?;
+    Ok(assemble_dns_group_dtos(&groups, &accounts, &rules))
 }
 
 /// 原子更新一个 DDNS 分组的关联实例列表，并为受影响账号自动下发一次 DNS 收敛。
@@ -2835,25 +2944,21 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
         Err(err) => return error_response(400, err),
     };
     let now = now_ms();
+    let mut writes: Vec<(&'static str, String)> = Vec::new();
 
     if let Some(timezone) = input.timezone.as_deref() {
         if !models::is_supported_timezone(timezone) {
             return error_response(400, "不支持的时区");
         }
-        app.db
-            .set_setting(setting_key::TIMEZONE, timezone, now)
-            .await?;
+        writes.push((setting_key::TIMEZONE, timezone.to_string()));
     }
 
     if let Some(advanced) = input.advanced {
         let normalized = advanced.normalized();
-        app.db
-            .set_setting(
-                setting_key::ADVANCED,
-                &serde_json::to_string(&normalized).unwrap_or_default(),
-                now,
-            )
-            .await?;
+        writes.push((
+            setting_key::ADVANCED,
+            serde_json::to_string(&normalized).unwrap_or_default(),
+        ));
     }
 
     if let Some(value) = input.telegram {
@@ -2873,13 +2978,10 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
                     .map_err(|e| worker::Error::RustError(e.to_string()))?,
             );
         }
-        app.db
-            .set_setting(
-                setting_key::TELEGRAM,
-                &serde_json::to_string(&config).unwrap_or_default(),
-                now,
-            )
-            .await?;
+        writes.push((
+            setting_key::TELEGRAM,
+            serde_json::to_string(&config).unwrap_or_default(),
+        ));
     }
 
     if let Some(value) = input.bark {
@@ -2912,9 +3014,10 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
         if let Some(level) = value.get("alert_level").and_then(|v| v.as_str()) {
             config.alert_level = models::PushLevel::parse(level);
         }
-        app.db
-            .set_setting(setting_key::BARK, &serde_json::to_string(&config).unwrap_or_default(), now)
-            .await?;
+        writes.push((
+            setting_key::BARK,
+            serde_json::to_string(&config).unwrap_or_default(),
+        ));
     }
 
     if let Some(value) = input.turnstile {
@@ -2937,13 +3040,10 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
         if config.enabled && !config.is_complete() {
             return error_response(400, "启用 Turnstile 需要同时填写 Site Key 与 Secret Key");
         }
-        app.db
-            .set_setting(
-                setting_key::TURNSTILE,
-                &serde_json::to_string(&config).unwrap_or_default(),
-                now,
-            )
-            .await?;
+        writes.push((
+            setting_key::TURNSTILE,
+            serde_json::to_string(&config).unwrap_or_default(),
+        ));
     }
 
     if let Some(report) = input.daily_report {
@@ -2957,14 +3057,13 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
         let previous: models::DailyReportConfig =
             Db::json_from_map(&app.settings_map, setting_key::DAILY_REPORT);
         config.last_sent_date = previous.last_sent_date;
-        app.db
-            .set_setting(
-                setting_key::DAILY_REPORT,
-                &serde_json::to_string(&config).unwrap_or_default(),
-                now,
-            )
-            .await?;
+        writes.push((
+            setting_key::DAILY_REPORT,
+            serde_json::to_string(&config).unwrap_or_default(),
+        ));
     }
+
+    app.db.set_settings_batch(&writes, now).await?;
 
     ok(&serde_json::json!({ "updated": true }))
 }
@@ -2975,6 +3074,9 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
 
 #[event(fetch)]
 pub async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
+    if !req.url()?.path().starts_with("/api/") {
+        return env.assets("ASSETS")?.fetch_request(req).await;
+    }
     let app = match AppCtx::load(&env).await {
         Ok(app) => app,
         Err(err) => {
@@ -2984,9 +3086,6 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
     };
     logging::init_from_config(Some(&app.advanced.log_level));
 
-    if !req.url()?.path().starts_with("/api/") {
-        return env.assets("ASSETS")?.fetch_request(req).await;
-    }
     match route_api(&app, req).await {
         Ok(response) => Ok(response),
         Err(err) => {
@@ -2996,15 +3095,19 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
     }
 }
 
+fn init_logging_from_settings(settings: &HashMap<String, String>) {
+    let config: models::AdvancedConfig = settings
+        .get(setting_key::ADVANCED)
+        .and_then(|raw| serde_json::from_str::<models::AdvancedConfig>(raw).ok())
+        .unwrap_or_default();
+    logging::init_from_config(Some(&config.normalized().log_level));
+}
+
 #[event(scheduled)]
 pub async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
-    if let Ok(advanced) = Db::new(&env).get_setting(setting_key::ADVANCED).await {
-        let config: models::AdvancedConfig = advanced
-            .and_then(|raw| serde_json::from_str::<models::AdvancedConfig>(&raw).ok())
-            .unwrap_or_default();
-        logging::init_from_config(Some(&config.normalized().log_level));
-    }
-    if let Err(err) = tasks::dispatch_cron(&env, event.schedule() as i64).await {
+    let settings = Db::new(&env).get_settings_map().await.unwrap_or_default();
+    init_logging_from_settings(&settings);
+    if let Err(err) = tasks::dispatch_cron(&env, event.schedule() as i64, &settings).await {
         log_error!(
             "{}",
             serde_json::json!({ "event": "cron_dispatch_failed", "error": err.to_string() })
@@ -3019,14 +3122,10 @@ pub async fn queue(
     _ctx: Context,
 ) -> worker::Result<()> {
     use worker::MessageExt;
-    if let Ok(advanced) = Db::new(&env).get_setting(setting_key::ADVANCED).await {
-        let config: models::AdvancedConfig = advanced
-            .and_then(|raw| serde_json::from_str::<models::AdvancedConfig>(&raw).ok())
-            .unwrap_or_default();
-        logging::init_from_config(Some(&config.normalized().log_level));
-    }
+    let settings = Db::new(&env).get_settings_map().await.unwrap_or_default();
+    init_logging_from_settings(&settings);
     for message in batch.messages()? {
-        match tasks::consume(&env, message.body()).await {
+        match tasks::consume(&env, message.body(), &settings).await {
             Ok(()) => message.ack(),
             Err(err) => {
                 let text = err.to_string();
@@ -3239,7 +3338,7 @@ mod tests {
             updated_at: 0,
         };
 
-        let aws = instance_out(&row, &ProviderId::AwsLightsail.capabilities());
+        let aws = instance_out(ProviderId::AwsLightsail, &row, &ProviderId::AwsLightsail.capabilities());
         assert!(aws.spot.is_none(), "AWS 不得下发抢占式标记");
         assert!(aws.keep_alive.is_none());
         // 光帆支持停机，但没有「节省停机 / 普通停机」这个计费选项
@@ -3250,7 +3349,7 @@ mod tests {
         assert!(!json.contains("stop_mode"));
         assert!(!json.contains("keep_alive"));
 
-        let aliyun = instance_out(&row, &ProviderId::AliyunCdt.capabilities());
+        let aliyun = instance_out(ProviderId::AliyunCdt, &row, &ProviderId::AliyunCdt.capabilities());
         assert_eq!(aliyun.spot, Some(true));
         assert!(aliyun.schedule.is_some());
     }

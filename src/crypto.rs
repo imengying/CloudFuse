@@ -7,7 +7,7 @@
 //!    每次加解密都传 **AAD**（`cloudfuse/v1/<provider>/<purpose>`），
 //!    于是密文无法被搬到别的 provider 或别的用途下复用（比如把 AWS 的密钥
 //!    拷进阿里云账号的字段，解密会直接失败）。
-//! 2. **管理员凭证校验**：用户名与密码只来自 Worker 环境变量
+//! 2. **登录凭证校验**：用户名与密码只来自 Worker 环境变量
 //!    （`ADMIN_USERNAME` / `ADMIN_PASSWORD`），**不支持**在后台改，也不写进 D1。
 //!    用常量时间比较，避免通过响应时间差推断密码。
 //! 3. **会话 Token**：`v1.<payload_b64url>.<sig_b64url>`，`HMAC-SHA256`，

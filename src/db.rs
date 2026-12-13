@@ -42,6 +42,26 @@ pub struct DnsRecordView {
     pub last_error: Option<String>,
 }
 
+/// 概览页一次 D1 `batch()` RPC 拉取的完整快照。
+pub struct OverviewSnapshot {
+    pub accounts: Vec<AccountRow>,
+    pub dns_groups: Vec<crate::dns::DnsGroup>,
+    pub instances: Vec<InstanceRow>,
+    pub rules: Vec<QuotaRuleRow>,
+    pub usage: Vec<UsageCurrentRow>,
+    pub dns_records: HashMap<i64, Vec<DnsRecordView>>,
+    pub balances: HashMap<i64, (crate::provider::Balance, i64)>,
+}
+
+/// 历史图表页一次 D1 `batch()` RPC 拉取的完整快照。
+pub struct HistorySnapshot {
+    pub rule: Option<QuotaRuleRow>,
+    pub usage: Option<UsageCurrentRow>,
+    pub hourly: Vec<UsageSample>,
+    pub daily: Vec<UsageSample>,
+    pub account: Option<AccountRow>,
+}
+
 fn j_opt_text(value: Option<&str>) -> JsValue {
     match value {
         Some(v) => JsValue::from_str(v),
@@ -190,6 +210,37 @@ impl Db {
         Ok(())
     }
 
+    /// 一次 D1 `batch()` 原子写入多条系统配置（减少设置保存时的 D1 往返次数）。
+    pub async fn set_settings_batch(
+        &self,
+        entries: &[(&str, String)],
+        now: i64,
+    ) -> worker::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn()?;
+        let mut stmts = Vec::with_capacity(entries.len());
+        for (key, value) in entries {
+            stmts.push(
+                conn.prepare(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                )
+                .bind(&[j_text(key), j_text(value), j_i64(now)])?,
+            );
+        }
+        let results = conn.batch(stmts).await?;
+        for res in results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "批量保存设置失败".into()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// 从已加载的键值缓存里反序列化 JSON 配置；缺失或损坏时回退默认值。
     pub fn json_from_map<T: DeserializeOwned + Default>(map: &HashMap<String, String>, key: &str) -> T {
         map.get(key)
@@ -333,8 +384,11 @@ impl Db {
     }
 
     pub async fn delete_account(&self, id: i64) -> worker::Result<()> {
-        // 显式清理关联数据：部分表的外键是 CASCADE，但 dns_records / 账本
-        // 依赖 SQLite 的外键开关（D1 每次连接默认开启），这里显式删除更稳。
+        let conn = self.conn()?;
+        let fired = format!("threshold_fired:{id}:%");
+        let alert = format!("alert_sent:%:{id}:%");
+        let collect = format!("collect_failed:{id}:%");
+        let mut stmts = Vec::with_capacity(10);
         for sql in [
             "DELETE FROM balances WHERE account_id = ?",
             "DELETE FROM usage_history WHERE account_id = ?",
@@ -346,9 +400,20 @@ impl Db {
             "DELETE FROM event_logs WHERE account_id = ?",
             "DELETE FROM accounts WHERE id = ?",
         ] {
-            self.exec(sql, &[j_i64(id)]).await?;
+            stmts.push(conn.prepare(sql).bind(&[j_i64(id)])?);
         }
-        let _ = self.delete_dedupe_for_account(id).await;
+        stmts.push(
+            conn.prepare("DELETE FROM dedupe_keys WHERE key LIKE ? OR key LIKE ? OR key LIKE ?")
+                .bind(&[j_text(&fired), j_text(&alert), j_text(&collect)])?,
+        );
+        let results = conn.batch(stmts).await?;
+        for res in results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "删除账号批量清理失败".into()),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -733,7 +798,8 @@ impl Db {
                 dns_enabled, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, 'stop_and_notify', 0, ?, ?)
              ON CONFLICT(account_id, scope, subject) DO UPDATE SET
-                label = excluded.label",
+                label = excluded.label
+              WHERE quota_rules.label != excluded.label",
             &[
                 j_i64(account_id),
                 j_text(scope.as_str()),
@@ -1049,7 +1115,10 @@ impl Db {
              ON CONFLICT(account_id, scope, subject, day) DO UPDATE SET
                 in_bytes = excluded.in_bytes,
                 out_bytes = excluded.out_bytes,
-                synced_at = excluded.synced_at",
+                synced_at = excluded.synced_at
+              WHERE usage_ledger.in_bytes != excluded.in_bytes
+                 OR usage_ledger.out_bytes != excluded.out_bytes
+                 OR excluded.synced_at - usage_ledger.synced_at > 86400000",
             &[
                 j_i64(account_id),
                 j_text(scope.as_str()),
@@ -1268,40 +1337,167 @@ impl Db {
     }
 
     /// 读取某主体的图表数据。
-    pub async fn usage_history(
+    /// 一次 D1 `batch()` RPC 拉取历史图表所需的全部 5 项数据（规则 + 快照 + 小时/日历史 + 账号）。
+    pub async fn load_history_snapshot(
         &self,
         account_id: i64,
         scope: QuotaScope,
         subject: &str,
-    ) -> worker::Result<(Vec<UsageSample>, Vec<UsageSample>)> {
-        let hourly = self
-            .query::<UsageSample>(
-                "SELECT recorded_at, used_bytes, quota_bytes, period FROM usage_history
-                 WHERE account_id = ? AND scope = ? AND subject = ? AND bucket = 'hour'
-                 ORDER BY recorded_at DESC LIMIT ?",
-                &[
+    ) -> worker::Result<HistorySnapshot> {
+        let conn = self.conn()?;
+        let results = conn
+            .batch(vec![
+                conn.prepare(
+                    "SELECT * FROM quota_rules WHERE account_id = ? AND scope = ? AND subject = ?",
+                )
+                .bind(&[j_i64(account_id), j_text(scope.as_str()), j_text(subject)])?,
+                conn.prepare(
+                    "SELECT * FROM usage_current WHERE account_id = ? AND scope = ? AND subject = ?",
+                )
+                .bind(&[j_i64(account_id), j_text(scope.as_str()), j_text(subject)])?,
+                conn.prepare(
+                    "SELECT recorded_at, used_bytes, quota_bytes, period FROM usage_history
+                     WHERE account_id = ? AND scope = ? AND subject = ? AND bucket = 'hour'
+                     ORDER BY recorded_at DESC LIMIT ?",
+                )
+                .bind(&[
                     j_i64(account_id),
                     j_text(scope.as_str()),
                     j_text(subject),
                     j_i64(CHART_HOURLY_POINTS),
-                ],
-            )
-            .await?;
-        let daily = self
-            .query::<UsageSample>(
-                "SELECT recorded_at, used_bytes, quota_bytes, period FROM usage_history
-                 WHERE account_id = ? AND scope = ? AND subject = ? AND bucket = 'day'
-                 ORDER BY recorded_at DESC LIMIT ?",
-                &[
+                ])?,
+                conn.prepare(
+                    "SELECT recorded_at, used_bytes, quota_bytes, period FROM usage_history
+                     WHERE account_id = ? AND scope = ? AND subject = ? AND bucket = 'day'
+                     ORDER BY recorded_at DESC LIMIT ?",
+                )
+                .bind(&[
                     j_i64(account_id),
                     j_text(scope.as_str()),
                     j_text(subject),
                     j_i64(CHART_DAILY_POINTS),
-                ],
-            )
+                ])?,
+                conn.prepare("SELECT * FROM accounts WHERE id = ?")
+                    .bind(&[j_i64(account_id)])?,
+            ])
             .await?;
-        // 查询用了 DESC 取最近 N 条，返回前反转成时间升序（图表直接用）
-        Ok((hourly.into_iter().rev().collect(), daily.into_iter().rev().collect()))
+
+        if results.len() != 5 {
+            return Err(worker::Error::RustError("D1 历史批量查询结果数异常".into()));
+        }
+        for res in &results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "D1 历史批量查询失败".into()),
+                ));
+            }
+        }
+
+        let rule = results[0].results::<QuotaRuleRow>()?.into_iter().next();
+        let usage = results[1].results::<UsageCurrentRow>()?.into_iter().next();
+        let hourly = results[2].results::<UsageSample>()?.into_iter().rev().collect();
+        let daily = results[3].results::<UsageSample>()?.into_iter().rev().collect();
+        let account = results[4].results::<AccountRow>()?.into_iter().next();
+
+        Ok(HistorySnapshot {
+            rule,
+            usage,
+            hourly,
+            daily,
+            account,
+        })
+    }
+
+    /// 一次 D1 `batch()` RPC 读取 DDNS 分组列表所需的全部上下文（分组 + 账号 + 规则）。
+    pub async fn load_dns_groups_context(
+        &self,
+    ) -> worker::Result<(Vec<crate::dns::DnsGroup>, Vec<AccountRow>, Vec<QuotaRuleRow>)> {
+        #[derive(serde::Deserialize)]
+        struct DnsGroupRow {
+            id: i64,
+            name: String,
+            zone_id: String,
+            suffix: String,
+            token_enc: String,
+            created_at: i64,
+            updated_at: i64,
+        }
+        let conn = self.conn()?;
+        let results = conn
+            .batch(vec![
+                conn.prepare(
+                    "SELECT id, name, zone_id, suffix, token_enc, created_at, updated_at
+                     FROM dns_groups ORDER BY name COLLATE NOCASE",
+                ),
+                conn.prepare("SELECT * FROM accounts ORDER BY id"),
+                conn.prepare("SELECT * FROM quota_rules ORDER BY account_id, scope, subject"),
+            ])
+            .await?;
+        if results.len() != 3 {
+            return Err(worker::Error::RustError("D1 分组批量查询结果数异常".into()));
+        }
+        for res in &results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "D1 分组批量查询失败".into()),
+                ));
+            }
+        }
+        let groups = results[0]
+            .results::<DnsGroupRow>()?
+            .into_iter()
+            .map(|row| crate::dns::DnsGroup {
+                id: row.id,
+                name: row.name,
+                zone_id: row.zone_id,
+                suffix: row.suffix,
+                token_enc: row.token_enc,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            })
+            .collect();
+        let accounts = results[1].results()?;
+        let rules = results[2].results()?;
+        Ok((groups, accounts, rules))
+    }
+
+    /// 一次 D1 `batch()` RPC 拉取单账号 DNS 收敛所需的规则、用量与实例快照。
+    pub async fn load_account_dns_context(
+        &self,
+        account_id: i64,
+    ) -> worker::Result<(Vec<QuotaRuleRow>, Vec<UsageCurrentRow>, Vec<InstanceRow>)> {
+        let conn = self.conn()?;
+        let results = conn
+            .batch(vec![
+                conn.prepare(
+                    "SELECT * FROM quota_rules WHERE account_id = ? ORDER BY scope, subject",
+                )
+                .bind(&[j_i64(account_id)])?,
+                conn.prepare(
+                    "SELECT * FROM usage_current WHERE account_id = ? ORDER BY scope, subject",
+                )
+                .bind(&[j_i64(account_id)])?,
+                conn.prepare(
+                    "SELECT * FROM instances WHERE account_id = ? ORDER BY region, instance_key",
+                )
+                .bind(&[j_i64(account_id)])?,
+            ])
+            .await?;
+        if results.len() != 3 {
+            return Err(worker::Error::RustError("D1 账号 DNS 上下文查询结果数异常".into()));
+        }
+        for res in &results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "D1 账号 DNS 上下文查询失败".into()),
+                ));
+            }
+        }
+        Ok((
+            results[0].results()?,
+            results[1].results()?,
+            results[2].results()?,
+        ))
     }
 
     // =======================================================================
@@ -1483,10 +1679,21 @@ impl Db {
     // dns_records
     // =======================================================================
 
-    /// 某账号下所有主体的记录状态（概览页一次取完，避免 N+1 查询）。
-    pub async fn list_dns_records(&self, account_id: i64) -> worker::Result<Vec<DnsRecordView>> {
+    /// 一次 D1 `batch()` RPC 原子拉取概览页所需的全部 7 张表快照。
+    pub async fn load_overview_snapshot(&self) -> worker::Result<OverviewSnapshot> {
         #[derive(serde::Deserialize)]
-        struct Row {
+        struct DnsGroupRow {
+            id: i64,
+            name: String,
+            zone_id: String,
+            suffix: String,
+            token_enc: String,
+            created_at: i64,
+            updated_at: i64,
+        }
+        #[derive(serde::Deserialize)]
+        struct DnsRecRow {
+            account_id: i64,
             scope: String,
             subject: String,
             record_type: String,
@@ -1494,24 +1701,109 @@ impl Db {
             desired_state: String,
             last_error: Option<String>,
         }
-        let rows: Vec<Row> = self
-            .query(
-                "SELECT scope, subject, record_type, published_ip, desired_state, last_error
-                 FROM dns_records WHERE account_id = ?",
-                &[j_i64(account_id)],
-            )
+        #[derive(serde::Deserialize)]
+        struct BalanceRow {
+            account_id: i64,
+            amount: f64,
+            currency: Option<String>,
+            cash: Option<f64>,
+            credit: Option<f64>,
+            sampled_at: i64,
+        }
+
+        let conn = self.conn()?;
+        let results = conn
+            .batch(vec![
+                conn.prepare("SELECT * FROM accounts ORDER BY id"),
+                conn.prepare(
+                    "SELECT id, name, zone_id, suffix, token_enc, created_at, updated_at
+                     FROM dns_groups ORDER BY name COLLATE NOCASE",
+                ),
+                conn.prepare("SELECT * FROM instances ORDER BY account_id, region, instance_key"),
+                conn.prepare("SELECT * FROM quota_rules ORDER BY account_id, scope, subject"),
+                conn.prepare("SELECT * FROM usage_current ORDER BY account_id, scope, subject"),
+                conn.prepare(
+                    "SELECT account_id, scope, subject, record_type, published_ip, desired_state, last_error
+                     FROM dns_records",
+                ),
+                conn.prepare(
+                    "SELECT account_id, amount, currency, cash, credit, sampled_at FROM balances",
+                ),
+            ])
             .await?;
-        Ok(rows
+
+        if results.len() != 7 {
+            return Err(worker::Error::RustError("D1 概览批量查询结果数异常".into()));
+        }
+        for res in &results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "D1 概览批量查询失败".into()),
+                ));
+            }
+        }
+
+        let accounts: Vec<AccountRow> = results[0].results()?;
+        let dns_groups: Vec<crate::dns::DnsGroup> = results[1]
+            .results::<DnsGroupRow>()?
             .into_iter()
-            .map(|row| DnsRecordView {
-                scope: row.scope,
-                subject: row.subject,
-                record_type: row.record_type,
-                published_ip: row.published_ip,
-                desired_state: row.desired_state,
-                last_error: row.last_error,
+            .map(|row| crate::dns::DnsGroup {
+                id: row.id,
+                name: row.name,
+                zone_id: row.zone_id,
+                suffix: row.suffix,
+                token_enc: row.token_enc,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
             })
-            .collect())
+            .collect();
+        let instances: Vec<InstanceRow> = results[2].results()?;
+        let rules: Vec<QuotaRuleRow> = results[3].results()?;
+        let usage: Vec<UsageCurrentRow> = results[4].results()?;
+
+        let mut dns_records: HashMap<i64, Vec<DnsRecordView>> = HashMap::new();
+        for row in results[5].results::<DnsRecRow>()? {
+            dns_records
+                .entry(row.account_id)
+                .or_default()
+                .push(DnsRecordView {
+                    scope: row.scope,
+                    subject: row.subject,
+                    record_type: row.record_type,
+                    published_ip: row.published_ip,
+                    desired_state: row.desired_state,
+                    last_error: row.last_error,
+                });
+        }
+
+        let balances: HashMap<i64, (crate::provider::Balance, i64)> = results[6]
+            .results::<BalanceRow>()?
+            .into_iter()
+            .map(|r| {
+                (
+                    r.account_id,
+                    (
+                        crate::provider::Balance {
+                            amount: r.amount,
+                            currency: r.currency,
+                            cash: r.cash,
+                            credit: r.credit,
+                        },
+                        r.sampled_at,
+                    ),
+                )
+            })
+            .collect();
+
+        Ok(OverviewSnapshot {
+            accounts,
+            dns_groups,
+            instances,
+            rules,
+            usage,
+            dns_records,
+            balances,
+        })
     }
 
     pub async fn get_dns_record(
@@ -1652,18 +1944,6 @@ impl Db {
         self.exec(
             "DELETE FROM dedupe_keys WHERE key LIKE ? OR key LIKE ?",
             &[j_text(&fired), j_text(&alert)],
-        )
-        .await?;
-        Ok(())
-    }
-
-    async fn delete_dedupe_for_account(&self, account_id: i64) -> worker::Result<()> {
-        let fired = format!("threshold_fired:{account_id}:%");
-        let alert = format!("alert_sent:%:{account_id}:%");
-        let collect = format!("collect_failed:{account_id}:%");
-        self.exec(
-            "DELETE FROM dedupe_keys WHERE key LIKE ? OR key LIKE ? OR key LIKE ?",
-            &[j_text(&fired), j_text(&alert), j_text(&collect)],
         )
         .await?;
         Ok(())
@@ -1958,12 +2238,12 @@ impl Db {
             .is_some())
     }
 
-    /// 刷新 `last_seen_at`（节流：一分钟内不重复写，省 D1 写配额）。
+    /// 刷新 `last_seen_at`（节流：5 分钟内不重复写，省 D1 写配额）。
     pub async fn touch_session(&self, sid: &str, now: i64) -> worker::Result<()> {
         self.exec(
             "UPDATE sessions SET last_seen_at = ?
              WHERE sid = ? AND last_seen_at < ?",
-            &[j_i64(now), j_text(sid), j_i64(now - 60_000)],
+            &[j_i64(now), j_text(sid), j_i64(now - 300_000)],
         )
         .await?;
         Ok(())
@@ -2043,60 +2323,54 @@ impl Db {
         let history_cutoff = now - HISTORY_RETENTION_DAYS * DAY_MS;
         let log_cutoff = now - LOG_RETENTION_DAYS * DAY_MS;
         let job_cutoff = now - JOB_RETENTION_DAYS * DAY_MS;
+        let dedupe_cutoff = now - 65 * DAY_MS;
 
-        let history = self
-            .exec(
-                "DELETE FROM usage_history WHERE recorded_at < ?",
-                &[j_i64(history_cutoff)],
-            )
+        let conn = self.conn()?;
+        let results = conn
+            .batch(vec![
+                conn.prepare("DELETE FROM usage_history WHERE recorded_at < ?")
+                    .bind(&[j_i64(history_cutoff)])?,
+                conn.prepare("DELETE FROM usage_ledger WHERE synced_at < ?")
+                    .bind(&[j_i64(history_cutoff)])?,
+                conn.prepare(
+                    "DELETE FROM jobs WHERE created_at < ? AND status IN ('success', 'failed')",
+                )
+                .bind(&[j_i64(job_cutoff)])?,
+                conn.prepare("DELETE FROM event_logs WHERE created_at < ?")
+                    .bind(&[j_i64(log_cutoff)])?,
+                conn.prepare("DELETE FROM dedupe_keys WHERE created_at < ?")
+                    .bind(&[j_i64(dedupe_cutoff)])?,
+                conn.prepare("DELETE FROM sessions WHERE expires_at <= ?")
+                    .bind(&[j_i64(now)])?,
+                conn.prepare("DELETE FROM login_attempts WHERE expires_at <= ?")
+                    .bind(&[j_i64(now)])?,
+                conn.prepare(
+                    "DELETE FROM locks WHERE expires_at <= ? AND NOT EXISTS (
+                        SELECT 1 FROM jobs WHERE jobs.id = locks.owner AND jobs.status IN ('pending', 'running')
+                     )",
+                )
+                .bind(&[j_i64(now)])?,
+            ])
             .await?;
 
-        // 日账本按账期前缀读取（`YYYY-MM-%`），跨月的行永远读不到，
-        // 所以可以随历史一起裁掉 —— 它只用于当月求和，不参与历史图表。
-        self.exec(
-            "DELETE FROM usage_ledger WHERE synced_at < ?",
-            &[j_i64(history_cutoff)],
-        )
-        .await?;
-
-        let jobs = self
-            .exec(
-                "DELETE FROM jobs WHERE created_at < ? AND status IN ('success', 'failed')",
-                &[j_i64(job_cutoff)],
-            )
-            .await?;
-
-        let events = self
-            .exec(
-                "DELETE FROM event_logs WHERE created_at < ?",
-                &[j_i64(log_cutoff)],
-            )
-            .await?;
-
-        // 去重键保留 65 天（覆盖跨月账期与上月残留），不影响当前账期防重
-        self.exec(
-            "DELETE FROM dedupe_keys WHERE created_at < ?",
-            &[j_i64(now - 65 * DAY_MS)],
-        )
-        .await?;
-
-        self.exec("DELETE FROM sessions WHERE expires_at <= ?", &[j_i64(now)])
-            .await?;
-        self.exec("DELETE FROM login_attempts WHERE expires_at <= ?", &[j_i64(now)])
-            .await?;
-        // 只清没人持有的锁：正在跑的任务还要靠它互斥
-        self.exec(
-            "DELETE FROM locks WHERE expires_at <= ? AND NOT EXISTS (
-                SELECT 1 FROM jobs WHERE jobs.id = locks.owner AND jobs.status IN ('pending', 'running')
-             )",
-            &[j_i64(now)],
-        )
-        .await?;
-
+        for res in &results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "数据保留清理批量执行失败".into()),
+                ));
+            }
+        }
+        let changes = |idx: usize| -> usize {
+            results
+                .get(idx)
+                .and_then(|r| r.meta().ok().flatten())
+                .and_then(|m| m.changes)
+                .unwrap_or(0)
+        };
         Ok(HousekeepingReport {
-            history,
-            jobs,
-            events,
+            history: changes(0),
+            jobs: changes(2),
+            events: changes(3),
         })
     }
 }

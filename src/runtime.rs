@@ -14,6 +14,10 @@ pub fn timeout<T>(
     race(future, worker::Delay::from(Duration::from_millis(ms)))
 }
 
+pub async fn sleep(ms: u64) {
+    worker::Delay::from(Duration::from_millis(ms)).await;
+}
+
 fn race<T>(
     future: impl Future<Output = T>,
     timer: impl Future<Output = ()>,

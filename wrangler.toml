@@ -8,8 +8,8 @@
 #        Deploy command: bun run deploy      ← 自动建库 + 迁移 + 发布
 #   2. Settings → Variables and Secrets
 #        MASTER_KEY       openssl rand -hex 32
-#        ADMIN_USERNAME   管理员用户名
-#        ADMIN_PASSWORD   管理员密码
+#        ADMIN_USERNAME   登录用户名
+#        ADMIN_PASSWORD   登录密码
 #
 # 其余业务配置（云账号、Turnstile、Telegram、Bark、日报、时区、Cloudflare DNS）
 # 全部存 D1，在网页「设置」里改，即时生效。

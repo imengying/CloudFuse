@@ -22,7 +22,12 @@ export function openModal(
   title: string,
   content: HTMLElement,
   footer?: HTMLElement,
-  options?: { onClose?: () => void; className?: string; eyebrow?: string },
+  options?: {
+    onClose?: () => void
+    className?: string
+    eyebrow?: string
+    subheader?: HTMLElement
+  },
 ): ModalHandle {
   const dialog = el('dialog', {
     class: `modal${options?.className ? ` ${options.className}` : ''}`,
@@ -56,8 +61,11 @@ export function openModal(
 
   const head = el('header', { class: 'modal-head' }, titleWrap, closeBtn)
 
+  dialog.append(head)
+  if (options?.subheader) {
+    dialog.append(el('div', { class: 'modal-subhead' }, options.subheader))
+  }
   dialog.append(
-    head,
     el('div', { class: 'modal-body' }, content),
     footer ? el('footer', { class: 'modal-foot' }, footer) : el('div', { class: 'modal-foot-empty' }),
   )
@@ -162,12 +170,14 @@ export function textInput(
 }
 
 export function selectInput(
-  options: { value: string; label: string }[],
+  options: { value: string; label: string; disabled?: boolean; hidden?: boolean }[],
   value: string,
 ): HTMLSelectElement {
   const select = el('select', { class: 'native-select' })
   for (const option of options) {
     const node = el('option', { value: option.value, text: option.label })
+    if (option.disabled) node.disabled = true
+    if (option.hidden) node.hidden = true
     if (option.value === value) node.selected = true
     select.append(node)
   }

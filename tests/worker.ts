@@ -63,11 +63,6 @@ const state: FixtureState = {
   lastPowerRegion: null as string | null,
   /** 开机后依次分配的 IPv4 主机号。 */
   ipAllocCounter: 0,
-  staticIps: [],
-  allocateStaticIpFails: false,
-  attachStaticIpFails: false,
-  releaseStaticIpFails: false,
-  staticIpCallLog: [],
 }
 
 /**
@@ -127,11 +122,6 @@ function resetState(): void {
   state.dnsZoneDenied = false
   state.lastPowerRegion = null
   state.ipAllocCounter = 0
-  state.staticIps = []
-  state.allocateStaticIpFails = false
-  state.attachStaticIpFails = false
-  state.releaseStaticIpFails = false
-  state.staticIpCallLog = []
 }
 
 const testDirectory = await mkdtemp(resolve(tmpdir(), 'cloudfuse-test-'))
@@ -346,27 +336,6 @@ const mf = new Miniflare({
         return Response.json({ regions: [{ name: 'us-east-1' }] })
       }
 
-      if (target.endsWith('.ReleaseStaticIp')) {
-        state.staticIpCallLog.push('release')
-        if (state.releaseStaticIpFails) {
-          return Response.json({ message: 'release failed' }, { status: 400 })
-        }
-        const { staticIpName } = (await request.json()) as { staticIpName: string }
-        state.staticIps = state.staticIps.filter((item) => item.name !== staticIpName)
-        return Response.json({ operations: [{ id: 'op', status: 'Succeeded' }] })
-      }
-
-      if (target.endsWith('.GetStaticIps')) {
-        return Response.json({
-          staticIps: state.staticIps.map((sip) => ({
-            name: sip.name,
-            ipAddress: sip.ipAddress,
-            isAttached: sip.attachedTo !== null,
-            attachedTo: sip.attachedTo,
-          })),
-        })
-      }
-
       if (target.endsWith('.GetInstance')) {
         state.instancesCalls += 1
         const { instanceName } = (await request.json()) as { instanceName: string }
@@ -381,49 +350,6 @@ const mf = new Miniflare({
         }
         return Response.json({ instance: toLightsailJson(instance) })
       }
-
-      if (target.endsWith('.AllocateStaticIp')) {
-        state.staticIpCallLog.push('allocate')
-        if (state.allocateStaticIpFails) {
-          return Response.json({ message: 'quota exceeded' }, { status: 400 })
-        }
-        const { staticIpName } = (await request.json()) as { staticIpName: string }
-        state.ipAllocCounter += 1
-        state.staticIps.push({
-          name: staticIpName,
-          attachedTo: null,
-          ipAddress: `52.1.0.${state.ipAllocCounter + 200}`,
-        })
-        return Response.json({ operations: [{ id: 'op', status: 'Succeeded' }] })
-      }
-
-      if (target.endsWith('.DetachStaticIp')) {
-        state.staticIpCallLog.push('detach')
-        const { staticIpName } = (await request.json()) as { staticIpName: string }
-        const sip = state.staticIps.find((item) => item.name === staticIpName)
-        if (sip) sip.attachedTo = null
-        return Response.json({ operations: [{ id: 'op', status: 'Succeeded' }] })
-      }
-
-      if (target.endsWith('.AttachStaticIp')) {
-        state.staticIpCallLog.push('attach')
-        if (state.attachStaticIpFails) {
-          return Response.json({ message: 'attach failed' }, { status: 400 })
-        }
-        const { staticIpName, instanceName } = (await request.json()) as {
-          staticIpName: string
-          instanceName: string
-        }
-        const sip = state.staticIps.find((item) => item.name === staticIpName)
-        if (sip) sip.attachedTo = instanceName
-        const instance = state.lightsailInstances.find((item) => item.name === instanceName)
-        if (instance && sip) {
-          instance.ipv4 = sip.ipAddress
-          instance.isStaticIp = true
-        }
-        return Response.json({ operations: [{ id: 'op', status: 'Succeeded' }] })
-      }
-
 
       // 停机 / 开机：真实的语义是「停机释放公网 IPv4，开机重新分配」，
       // 而 IPv6 保持不变。夹具必须复现这一点，否则测不出换 IP 的行为。
@@ -593,9 +519,9 @@ function toLightsailJson(instance: LightsailInstance) {
     name: instance.name,
     isStaticIp: instance.isStaticIp ?? false,
     bundleId: instance.bundleId,
-    // API 直接给出的权威额度（GB）。夹具默认给 1000 GB = 1 TB。
+    // API 直接给出的权威额度（GB）。AWS Lightsail 口径 1 TB = 1024 GB（半额区域 0.5 TB = 512 GB）。
     networking: {
-      monthlyTransfer: { gbPerMonthAllocated: instance.quotaGb ?? 1000 },
+      monthlyTransfer: { gbPerMonthAllocated: instance.quotaGb ?? 1024 },
     },
     blueprintId: 'amazon_linux_2023',
     state: { name: instance.state, code: 16 },
@@ -900,7 +826,7 @@ test('AWS：添加账号并采集实例流量', async () => {
   assert.equal(quota.in_bytes, 30_000_000_000, '入向流量应被计入')
   assert.equal(quota.out_bytes, 70_000_000_000, '出向流量应被计入')
   assert.equal(quota.used_bytes, 100_000_000_000, '额度按入 + 出计算')
-  assert.equal(quota.quota_bytes, 1_000_000_000_000, 'nano 套餐 1 TB')
+  assert.equal(quota.quota_bytes, 1_024_000_000_000, 'nano 套餐 1 TB = 1024 GB')
 })
 
 test('AWS：重复采集幂等（用量不翻倍）', async () => {
@@ -2119,6 +2045,9 @@ test('清理只保留最近 32 天的历史、日志与任务', async () => {
     .first<{ n: number }>()
   assert.ok((before?.n ?? 0) >= 3, '前置：应已写入三条历史')
 
+  // 清理节流周期为 6 小时：测试前清掉上次清理标记，确保本轮 Cron 立即派发维护任务
+  await db.prepare("DELETE FROM settings WHERE key = 'last_cleanup_at'").run()
+
   // 触发维护任务
   const worker = await mf.getWorker()
   await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: new Date(now) })
@@ -2155,11 +2084,18 @@ test('清理只保留最近 32 天的历史、日志与任务', async () => {
  *
  * 顺序不能变：先分配再解绑，否则中间会出现实例没有公网 IP 的窗口。
  */
-test('换 IP 按分配→解绑→绑定→释放的顺序执行', async () => {
+test('换 IP 通过停机再启动更换动态公网 IPv4（不转为静态 IP，IPv6 不变）', async () => {
   resetState()
   await clearAccounts()
   state.lightsailInstances = [
-    { name: 'rot-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.1' },
+    {
+      name: 'rot-1',
+      bundleId: 'nano_3_0',
+      state: 'running',
+      region: 'us-east-1',
+      ipv4: '54.0.0.1',
+      ipv6: '2600:1f18::101',
+    },
   ]
   state.lightsailTraffic = {}
   const accountId = await createAccount({
@@ -2171,6 +2107,7 @@ test('换 IP 按分配→解绑→绑定→释放的顺序执行', async () => {
   })
   await refreshAccount(accountId)
 
+  const callsBefore = state.lightsailCallLog.length
   const response = await call(`/api/v1/accounts/${accountId}/instances/us-east-1:rot-1/rotate-ip`, {
     method: 'POST',
     body: JSON.stringify({}),
@@ -2180,58 +2117,59 @@ test('换 IP 按分配→解绑→绑定→释放的顺序执行', async () => {
   const job = await waitJob(jobId)
   assert.equal(job.status, 'success', `换 IP 应成功：${job.error_msg}`)
 
-  assert.deepEqual(
-    state.staticIpCallLog,
-    ['allocate', 'attach'],
-    '动态 IP 实例没有旧静态 IP，因此既不用解绑也不用释放',
+  const actions = state.lightsailCallLog
+    .slice(callsBefore)
+    .map((entry) => entry.split(':')[1])
+  assert.ok(actions.includes('StopInstance'), '应先执行停机')
+  assert.ok(actions.includes('StartInstance'), '应随后执行启动')
+  assert.ok(
+    actions.indexOf('StopInstance') < actions.indexOf('StartInstance'),
+    '必须先停机再启动',
   )
-  assert.equal(state.staticIps.length, 1, '应恰好留下一个静态 IP')
-  const sip = state.staticIps[0]
-  assert.equal(sip.attachedTo, 'rot-1', '新静态 IP 应绑定到实例')
-  assert.equal(state.lightsailInstances[0].ipv4, sip.ipAddress, '实例应换用新地址')
 
-  // 库里的标记必须同步
+  const newIp = state.lightsailInstances[0].ipv4
+  assert.ok(newIp && newIp !== '54.0.0.1', '实例应获得新动态 IPv4')
+  assert.equal(state.lightsailInstances[0].ipv6, '2600:1f18::101', 'IPv6 应保持不变')
+
   const row = await db
-    .prepare('SELECT static_ip, public_ip FROM instances WHERE instance_key = ?')
+    .prepare('SELECT static_ip, public_ip, status FROM instances WHERE instance_key = ?')
     .bind('us-east-1:rot-1')
-    .first<{ static_ip: number; public_ip: string | null }>()
-  assert.equal(row?.static_ip, 1, '应标记为静态 IP')
-  assert.equal(row?.public_ip, sip.ipAddress, '应写入新 IP')
+    .first<{ static_ip: number; public_ip: string | null; status: string }>()
+  assert.equal(row?.static_ip, 0, '不得将动态 IP 实例改为静态 IP')
+  assert.equal(row?.public_ip, newIp, '应写入新动态 IP')
+  assert.equal(row?.status, 'running', '换 IP 完成后应恢复运行中')
 })
 
-test('换 IP 已有静态 IP 时会解绑并释放旧地址', async () => {
+test('换 IP 拒绝已绑定静态 IP 的实例（不触发停机重启）', async () => {
   resetState()
   await clearAccounts()
   state.lightsailInstances = [
-    { name: 'rot-2', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.7' },
+    {
+      name: 'rot-static',
+      bundleId: 'nano_3_0',
+      state: 'running',
+      region: 'us-east-1',
+      ipv4: '54.0.0.7',
+      isStaticIp: true,
+    },
   ]
-  state.staticIps = [{ name: 'rot-2-old', attachedTo: 'rot-2', ipAddress: '54.0.0.7' }]
-  state.lightsailInstances[0].isStaticIp = true
   state.lightsailTraffic = {}
   const accountId = await createAccount({
     provider: 'aws_lightsail',
-    name: 'AWS 换 IP 旧',
+    name: 'AWS 静态 IP 拒绝',
     credentials: { access_key_id: 'AKIDROT2', secret_access_key: 'secret' },
-    config: { region: 'us-east-1', instance_name: 'rot-2' },
+    config: { region: 'us-east-1', instance_name: 'rot-static' },
     enabled: true,
   })
   await refreshAccount(accountId)
 
-  const response = await call(`/api/v1/accounts/${accountId}/instances/us-east-1:rot-2/rotate-ip`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  })
-  const { job_id: jobId } = await json<{ job_id: string }>(response)
-  const job = await waitJob(jobId)
-  assert.equal(job.status, 'success', `换 IP 应成功：${job.error_msg}`)
-
-  assert.deepEqual(
-    state.staticIpCallLog,
-    ['allocate', 'detach', 'attach', 'release'],
-    '已有静态 IP 时必须先解绑再绑定',
+  const powerBefore = state.powerCalls
+  const response = await call(
+    `/api/v1/accounts/${accountId}/instances/us-east-1:rot-static/rotate-ip`,
+    { method: 'POST', body: JSON.stringify({}) },
   )
-  assert.equal(state.staticIps.length, 1, '旧静态 IP 应被释放，不能残留计费')
-  assert.ok(!state.staticIps.some((item) => item.name === 'rot-2-old'), '旧地址必须释放')
+  assert.equal(response.status, 400, '静态 IP 实例应直接被拒绝')
+  assert.equal(state.powerCalls, powerBefore, '不得触发任何停机或启动操作')
 })
 
 
@@ -2303,102 +2241,6 @@ test('配额规则拒绝非法 GB 输入', async () => {
     dns_enabled: false,
   })
   assert.equal(negative.status, 400, '负阈值必须被拒绝')
-})
-
-/**
- * 回滚：新分配的静态 IP 即使没绑定也在计费，任何一步失败都必须释放它。
- */
-test('换 IP 绑定失败时回滚释放新分配的静态 IP', async () => {
-  resetState()
-  await clearAccounts()
-  state.lightsailInstances = [
-    { name: 'rot-3', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.9' },
-  ]
-  state.lightsailTraffic = {}
-  state.attachStaticIpFails = true
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 换 IP 回滚',
-    credentials: { access_key_id: 'AKIDROT3', secret_access_key: 'secret' },
-    config: { region: 'us-east-1', instance_name: 'rot-3' },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-
-  const response = await call(`/api/v1/accounts/${accountId}/instances/us-east-1:rot-3/rotate-ip`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  })
-  const { job_id: jobId } = await json<{ job_id: string }>(response)
-  const job = await waitJob(jobId)
-  assert.equal(job.status, 'failed', '绑定失败时任务应失败')
-
-  assert.equal(
-    state.staticIps.length,
-    0,
-    `回滚必须释放新分配的静态 IP，否则它会一直计费：${JSON.stringify(state.staticIps)}`,
-  )
-  assert.equal(state.lightsailInstances[0].ipv4, '54.0.0.9', '原 IP 不应被改动')
-})
-
-test('换 IP 释放旧地址失败不影响整体成功', async () => {
-  resetState()
-  await clearAccounts()
-  state.lightsailInstances = [
-    { name: 'rot-4', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.11' },
-  ]
-  state.staticIps = [{ name: 'rot-4-old', attachedTo: 'rot-4', ipAddress: '54.0.0.11' }]
-  state.lightsailInstances[0].isStaticIp = true
-  state.lightsailTraffic = {}
-  state.releaseStaticIpFails = true
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 换 IP 释放失败',
-    credentials: { access_key_id: 'AKIDROT4', secret_access_key: 'secret' },
-    config: { region: 'us-east-1', instance_name: 'rot-4' },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-
-  const response = await call(`/api/v1/accounts/${accountId}/instances/us-east-1:rot-4/rotate-ip`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  })
-  const { job_id: jobId } = await json<{ job_id: string }>(response)
-  const job = await waitJob(jobId)
-  assert.equal(
-    job.status,
-    'success',
-    '实例已经用上新 IP，释放旧地址失败只该告警而不该让整个操作失败',
-  )
-})
-
-test('换 IP 分配失败时不做任何改动', async () => {
-  resetState()
-  await clearAccounts()
-  state.lightsailInstances = [
-    { name: 'rot-5', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.13' },
-  ]
-  state.lightsailTraffic = {}
-  state.allocateStaticIpFails = true
-  const accountId = await createAccount({
-    provider: 'aws_lightsail',
-    name: 'AWS 换 IP 分配失败',
-    credentials: { access_key_id: 'AKIDROT5', secret_access_key: 'secret' },
-    config: { region: 'us-east-1', instance_name: 'rot-5' },
-    enabled: true,
-  })
-  await refreshAccount(accountId)
-
-  const response = await call(`/api/v1/accounts/${accountId}/instances/us-east-1:rot-5/rotate-ip`, {
-    method: 'POST',
-    body: JSON.stringify({}),
-  })
-  const { job_id: jobId } = await json<{ job_id: string }>(response)
-  const job = await waitJob(jobId)
-  assert.equal(job.status, 'failed')
-  assert.deepEqual(state.staticIpCallLog, ['allocate'], '分配失败后不应再有任何调用')
-  assert.equal(state.staticIps.length, 0)
 })
 
 test('阿里云账号调用换 IP 被能力闸门拒绝', async () => {
@@ -2958,11 +2800,18 @@ test('阿里云 CDT：DDNS 分组绑定实例发布、停机自动摘除、解�
   assert.equal(state.dnsRecords.length, 0, '删除账号前应先摘除其 Cloudflare DNS 记录')
 })
 
-test('换 IP 成功后立即同步 DDNS 到新地址', async () => {
+test('换 IP 成功后立即同步 DDNS A 记录到新 IPv4，固定 IPv6 的 AAAA 记录保持不动零变更', async () => {
   resetState()
   await clearAccounts()
   state.lightsailInstances = [
-    { name: 'rotdns', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.9.0.1' },
+    {
+      name: 'rotdns',
+      bundleId: 'nano_3_0',
+      state: 'running',
+      region: 'us-east-1',
+      ipv4: '54.9.0.1',
+      ipv6: '2600:1f18::9',
+    },
   ]
   state.lightsailTraffic = {}
   const accountId = await createAccount({
@@ -2986,8 +2835,12 @@ test('换 IP 成功后立即同步 DDNS 到新地址', async () => {
     dns_label: 'rotdns',
   })
   await dnsSync(accountId)
-  assert.equal(state.dnsRecords[0]?.content, '54.9.0.1')
+  const aBefore = state.dnsRecords.find((r) => r.type === 'A')
+  const aaaaBefore = state.dnsRecords.find((r) => r.type === 'AAAA')
+  assert.equal(aBefore?.content, '54.9.0.1')
+  assert.equal(aaaaBefore?.content, '2600:1f18::9')
 
+  const dnsDeletesBefore = state.dnsDeletes
   const rotRes = await call(
     `/api/v1/accounts/${accountId}/instances/${encodeURIComponent('us-east-1:rotdns')}/rotate-ip`,
     { method: 'POST', body: JSON.stringify({}) },
@@ -2996,11 +2849,14 @@ test('换 IP 成功后立即同步 DDNS 到新地址', async () => {
   assert.equal(rotJob.status, 'success')
   const newIp = state.lightsailInstances[0]?.ipv4
   assert.ok(newIp && newIp !== '54.9.0.1')
-  assert.equal(
-    state.dnsRecords.find((r) => r.name === 'rotdns.rotdns.example.com')?.content,
-    newIp,
-    '换 IP 完成后应立即将 DDNS 更新到新公网 IP',
+  const aAfter = state.dnsRecords.find((r) => r.type === 'A' && r.name === 'rotdns.rotdns.example.com')
+  const aaaaAfter = state.dnsRecords.find(
+    (r) => r.type === 'AAAA' && r.name === 'rotdns.rotdns.example.com',
   )
+  assert.equal(aAfter?.content, newIp, '换 IP 完成后应立即将 DDNS A 记录更新到新公网 IPv4')
+  assert.equal(aaaaAfter?.id, aaaaBefore?.id, '固定 IPv6 的 AAAA 记录不得被重建')
+  assert.equal(aaaaAfter?.content, '2600:1f18::9', 'IPv6 AAAA 记录保持原地址')
+  assert.equal(state.dnsDeletes, dnsDeletesBefore, '换 IP 期间不得摘除既有 AAAA 记录')
 })
 
 test('编辑账号支持部分凭据更新与内联规则/定时保存，并自动触发凭据校验', async () => {

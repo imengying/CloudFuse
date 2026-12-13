@@ -62,6 +62,49 @@ impl ProviderId {
         }
     }
 
+    /// 地域 ID → 简洁中文名（对齐 CDT-Monitor 卡片副标题）。不认识的地域原样返回。
+    pub fn region_display_name(self, region: &str) -> &str {
+        let trimmed = region.trim();
+        match (self, trimmed) {
+            (ProviderId::AliyunCdt, "cn-hongkong") => "中国香港",
+            (ProviderId::AliyunCdt, "cn-hangzhou") => "华东 1（杭州）",
+            (ProviderId::AliyunCdt, "cn-shanghai") => "华东 2（上海）",
+            (ProviderId::AliyunCdt, "cn-qingdao") => "华北 1（青岛）",
+            (ProviderId::AliyunCdt, "cn-beijing") => "华北 2（北京）",
+            (ProviderId::AliyunCdt, "cn-zhangjiakou") => "华北 3（张家口）",
+            (ProviderId::AliyunCdt, "cn-huhehaote") => "华北 5（呼和浩特）",
+            (ProviderId::AliyunCdt, "cn-wulanchabu") => "华北 6（乌兰察布）",
+            (ProviderId::AliyunCdt, "cn-shenzhen") => "华南 1（深圳）",
+            (ProviderId::AliyunCdt, "cn-heyuan") => "华南 2（河源）",
+            (ProviderId::AliyunCdt, "cn-guangzhou") => "华南 3（广州）",
+            (ProviderId::AliyunCdt, "cn-chengdu") => "西南 1（成都）",
+            (ProviderId::AliyunCdt, "ap-southeast-1") => "新加坡",
+            (ProviderId::AliyunCdt, "ap-northeast-1") => "日本（东京）",
+            (ProviderId::AliyunCdt, "ap-northeast-2") => "韩国（首尔）",
+            (ProviderId::AliyunCdt, "us-west-1") => "美国（硅谷）",
+            (ProviderId::AliyunCdt, "us-east-1") => "美国（弗吉尼亚）",
+            (ProviderId::AwsLightsail, "ap-east-1") => "中国香港",
+            (ProviderId::AwsLightsail, "ap-southeast-1") => "新加坡",
+            (ProviderId::AwsLightsail, "ap-northeast-1") => "日本（东京）",
+            (ProviderId::AwsLightsail, "ap-northeast-2") => "韩国（首尔）",
+            (ProviderId::AwsLightsail, "ap-southeast-2") => "澳大利亚（悉尼）",
+            (ProviderId::AwsLightsail, "ap-southeast-3") => "印尼（雅加达）",
+            (ProviderId::AwsLightsail, "ap-southeast-5") => "马来西亚",
+            (ProviderId::AwsLightsail, "ap-south-1") => "印度（孟买）",
+            (ProviderId::AwsLightsail, "us-east-1") => "美国（弗吉尼亚）",
+            (ProviderId::AwsLightsail, "us-east-2") => "美国（俄亥俄）",
+            (ProviderId::AwsLightsail, "us-west-2") => "美国（俄勒冈）",
+            (ProviderId::AwsLightsail, "ca-central-1") => "加拿大（蒙特利尔）",
+            (ProviderId::AwsLightsail, "eu-west-1") => "爱尔兰",
+            (ProviderId::AwsLightsail, "eu-west-2") => "英国（伦敦）",
+            (ProviderId::AwsLightsail, "eu-west-3") => "法国（巴黎）",
+            (ProviderId::AwsLightsail, "eu-central-1") => "德国（法兰克福）",
+            (ProviderId::AwsLightsail, "eu-north-1") => "瑞典（斯德哥尔摩）",
+            (ProviderId::AwsLightsail, "sa-east-1") => "巴西（圣保罗）",
+            (_, other) => other,
+        }
+    }
+
     /// 把配额主体或实例键归一化为可读的 DNS 派生基名（不含区域前缀）。
     ///
     /// 厂商主键编码规则必须收敛在 provider 层，禁止上层直接调用某家厂商的 split 函数。
@@ -109,6 +152,7 @@ impl ProviderId {
                 region_selector: false,
                 ip_rotate: false,
                 period_label: "北京时间账期",
+                quota_unit: "GB",
             },
             // AWS 光帆：实例级套餐配额。
             // 支持开机 / 停机与「超限自动停机」—— 光帆额度用完后不会自动停，
@@ -128,6 +172,7 @@ impl ProviderId {
                 region_selector: false,
                 ip_rotate: true,
                 period_label: "UTC 自然月",
+                quota_unit: "TB",
             },
         }
     }
@@ -181,6 +226,8 @@ pub struct Capabilities {
     /// 阿里云的 EIP 换绑语义与计费规则不同，不在这里硬凑。
     pub ip_rotate: bool,
     pub period_label: &'static str,
+    /// 前端配置阈值与额度覆盖时的展示单位（`"GB"` 或 `"TB"`；`1 TB = 1024 GB`）。
+    pub quota_unit: &'static str,
 }
 
 impl Capabilities {
@@ -662,24 +709,12 @@ impl ProviderClient {
     }
 }
 
-/// 一条静态 IP 记录。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaticIp {
-    pub name: String,
-    pub ip_address: String,
-    /// 绑定的实例名；未绑定为 `None`。
-    pub attached_to: Option<String>,
-}
-
-/// 换 IP 的结果。
+/// 换 IP 的结果（动态公网 IPv4 通过停机再启动更换，IPv6 保持不变）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotatedIp {
     pub old_ip: Option<String>,
-    /// 换完立即读到的 IP；为空表示实例还没刷新，采集器下一轮会拿到。
+    /// 换完立即读到的新 IPv4；为空表示实例仍在启动，下一轮采集自动刷新。
     pub new_ip: Option<String>,
-    pub static_ip_name: String,
-    /// 旧静态 IP 释放失败时的告警文案（非空表示该静态 IP 仍在计费）。
-    pub release_warning: Option<String>,
 }
 
 /// 账期。由 Provider 的计费口径决定，与面板时区无关。

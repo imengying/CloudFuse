@@ -1,12 +1,12 @@
 /**
- * 登录页（对齐 CDT-Monitor 视觉：居中 glass-card + 带图标凹槽输入框 + 实心主按钮）
+ * 登录页（居中玻璃卡片 + Cloudflare Turnstile 通过后自动收起）
  */
 
 import { login } from '@/lib/actions'
 import { ApiError } from '@/api/client'
 import { el, iconSvg, passwordToggleButton } from '@/lib/dom'
 import { icons } from '@/lib/icons'
-import { toast } from '@/lib/store'
+import { currentTheme, THEME_EVENT } from '@/lib/theme'
 import { field, inputShell } from '@/components/Modal'
 
 interface TurnstileApi {
@@ -15,14 +15,21 @@ interface TurnstileApi {
     options: {
       sitekey: string
       theme?: string
+      size?: string
+      language?: string
+      appearance?: string
+      execution?: string
+      'refresh-expired'?: string
       callback: (token: string) => void
       'expired-callback'?: () => void
       'error-callback'?: () => void
       'timeout-callback'?: () => void
+      'unsupported-callback'?: () => void
     },
   ) => string
   reset?: (widgetId?: string) => void
   remove?: (widgetId?: string) => void
+  getResponse?: (widgetId?: string) => string | undefined
 }
 
 declare global {
@@ -31,24 +38,60 @@ declare global {
   }
 }
 
-const TURNSTILE_SCRIPT_ID = 'cloudfuse-turnstile-script'
+const TURNSTILE_SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
+const TURNSTILE_TIMEOUT_MS = 10_000
+
+let turnstileScriptPromise: Promise<void> | null = null
+
+function loadTurnstileScript(): Promise<void> {
+  if (window.turnstile) return Promise.resolve()
+  if (turnstileScriptPromise) return turnstileScriptPromise
+
+  turnstileScriptPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script')
+    const finish = (error?: Error): void => {
+      window.clearTimeout(timer)
+      if (error) {
+        script.remove()
+        turnstileScriptPromise = null
+        reject(error)
+      } else {
+        resolve()
+      }
+    }
+    const timer = window.setTimeout(
+      () => finish(new Error('Cloudflare Turnstile 加载超时')),
+      TURNSTILE_TIMEOUT_MS,
+    )
+    script.src = TURNSTILE_SCRIPT_URL
+    script.async = true
+    script.defer = true
+    script.onload = () => finish()
+    script.onerror = () => finish(new Error('Cloudflare Turnstile 加载失败'))
+    document.head.append(script)
+  })
+  return turnstileScriptPromise
+}
 
 export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''): () => void {
+  const key = siteKey.trim()
   const username = el('input', {
     type: 'text',
-    placeholder: '管理员用户名',
+    placeholder: '请输入用户名',
     autocomplete: 'username',
     spellcheck: 'false',
   }) as HTMLInputElement
   const password = el('input', {
     type: 'password',
-    placeholder: '请输入管理员密码',
+    placeholder: '请输入密码',
     autocomplete: 'current-password',
   }) as HTMLInputElement
 
   let turnstileToken = ''
   let submitting = false
   let widgetId: string | undefined
+  let renderStarted = false
+  let widgetVersion = 0
   let disposed = false
 
   const errorBox = el('div', { class: 'inline-error', role: 'alert' })
@@ -56,11 +99,12 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
     errorBox.hidden = false
     errorBox.replaceChildren(iconSvg(icons.alert, 16), el('span', { text: message }))
   }
-  if (bootError) {
-    showError(bootError)
-  } else {
+  const hideError = (): void => {
     errorBox.hidden = true
+    errorBox.replaceChildren()
   }
+  if (bootError) showError(bootError)
+  else hideError()
 
   const submit = el(
     'button',
@@ -77,22 +121,103 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
     )
   }
 
-  const host = turnstileHost(
-    siteKey,
-    (token) => {
-      turnstileToken = token
+  // Turnstile 区块：未启用时隐藏；启用后默认展示，校验通过即自动收起
+  const widgetHost = el('div', { class: 'cf-turnstile' })
+  const widgetSection = el(
+    'div',
+    {
+      hidden: !key,
+      'data-role': key ? 'turnstile-section' : 'turnstile-off',
     },
-    () => {
-      turnstileToken = ''
-    },
-    (id) => {
-      if (disposed) {
-        window.turnstile?.remove?.(id)
-      } else {
-        widgetId = id
-      }
-    },
+    widgetHost,
   )
+
+  const removeWidget = (): void => {
+    if (widgetId !== undefined && window.turnstile) {
+      try {
+        window.turnstile.remove?.(widgetId)
+      } catch {
+        // 忽略已卸载节点
+      }
+      widgetId = undefined
+    }
+    widgetHost.replaceChildren()
+  }
+
+  const resetWidget = (): void => {
+    if (disposed || !key) return
+    turnstileToken = ''
+    widgetSection.hidden = false
+    if (widgetId !== undefined && window.turnstile) {
+      window.turnstile.reset?.(widgetId)
+    }
+  }
+
+  const mountWidget = async (): Promise<void> => {
+    if (renderStarted || disposed || !key) return
+    const version = widgetVersion
+    renderStarted = true
+    try {
+      await loadTurnstileScript()
+    } catch {
+      if (!disposed && version === widgetVersion) {
+        renderStarted = false
+        showError('人机校验组件加载失败，填写密码后点击登录可重试')
+      }
+      return
+    }
+    if (disposed || version !== widgetVersion || !window.turnstile || widgetId !== undefined) {
+      return
+    }
+    widgetId = window.turnstile.render(widgetHost, {
+      sitekey: key,
+      theme: currentTheme(),
+      size: 'flexible',
+      language: 'zh-CN',
+      appearance: 'always',
+      execution: 'render',
+      'refresh-expired': 'manual',
+      callback: (token: string) => {
+        turnstileToken = token
+        widgetSection.hidden = true
+      },
+      'expired-callback': () => resetWidget(),
+      'timeout-callback': () => resetWidget(),
+      'error-callback': () => {
+        resetWidget()
+        showError('人机校验出错，请重试')
+      },
+      'unsupported-callback': () => {
+        turnstileToken = ''
+        widgetSection.hidden = false
+        showError('当前浏览器不支持人机校验组件，请更换浏览器后重试')
+      },
+    })
+  }
+
+  const onThemeChange = (): void => {
+    if (disposed || !key || widgetSection.hidden || widgetId === undefined) return
+    widgetVersion += 1
+    removeWidget()
+    renderStarted = false
+    turnstileToken = ''
+    void mountWidget()
+  }
+  window.addEventListener(THEME_EVENT, onThemeChange)
+
+  const currentToken = (): string => {
+    if (turnstileToken) return turnstileToken
+    if (widgetId !== undefined && window.turnstile?.getResponse) {
+      try {
+        const res = window.turnstile.getResponse(widgetId)
+        if (res) turnstileToken = res
+        return res ?? ''
+      } catch {
+        return ''
+      }
+    }
+    return ''
+  }
 
   const form = el(
     'form',
@@ -105,18 +230,21 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
         },
       },
     },
-    el('p', { class: 'eyebrow', text: 'CLOUDFUSE · ADMIN ACCESS' }),
-    el('h1', { text: '欢迎回来' }),
-    el('p', { class: 'muted', text: '使用管理员凭据进入多云流量控制台' }),
+    el(
+      'div',
+      { class: 'auth-card__head' },
+      el('span', { class: 'brand-mark', 'aria-hidden': 'true' }, iconSvg(icons.brandLogo, 22)),
+      el('h1', { text: '欢迎回来' }),
+    ),
     el(
       'div',
       { class: 'form-stack' },
-      field('管理员用户名', inputShell({ icon: icons.user, input: username })),
+      field('用户名', inputShell({ icon: icons.user, input: username })),
       field(
-        '管理员密码',
+        '密码',
         inputShell({ icon: icons.key, input: password, trailing: passwordToggleButton(password) }),
       ),
-      host,
+      widgetSection,
     ),
     errorBox,
     submit,
@@ -128,25 +256,24 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
       showError('请填写用户名与密码')
       return
     }
-    if (siteKey && !turnstileToken) {
-      showError('请先完成人机校验')
+    const token = currentToken()
+    if (key && !token) {
+      if (!renderStarted) {
+        void mountWidget()
+        return
+      }
+      showError('人机校验尚未完成，请稍候重试')
       return
     }
     submitting = true
-    errorBox.hidden = true
+    hideError()
     syncSubmit()
     try {
-      await login(username.value.trim(), password.value, turnstileToken)
+      await login(username.value.trim(), password.value, token)
     } catch (error) {
-      if (siteKey) {
-        turnstileToken = ''
-        if (widgetId !== undefined) window.turnstile?.reset?.(widgetId)
-      }
-      if (error instanceof ApiError) {
-        showError(error.message)
-      } else {
-        showError('登录失败，请稍后重试')
-      }
+      if (disposed) return
+      resetWidget()
+      showError(error instanceof ApiError ? error.message : '登录失败，请稍后重试')
     } finally {
       submitting = false
       syncSubmit()
@@ -157,59 +284,11 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
     el('main', { class: 'login-shell' }, el('div', { class: 'login-card-stack' }, form)),
   )
   username.focus()
+  if (key) void mountWidget()
 
   return () => {
     disposed = true
-    if (widgetId !== undefined) {
-      try {
-        window.turnstile?.remove?.(widgetId)
-      } catch {
-        // 忽略已卸载节点
-      }
-      widgetId = undefined
-    }
+    window.removeEventListener(THEME_EVENT, onThemeChange)
+    removeWidget()
   }
-}
-
-function turnstileHost(
-  siteKey: string,
-  onToken: (token: string) => void,
-  onReset: () => void,
-  onMounted: (widgetId: string) => void,
-): HTMLElement | null {
-  if (!siteKey) return null
-  const host = el('div', { class: 'cf-turnstile' })
-
-  const mount = (): void => {
-    if (!window.turnstile || !host.isConnected) return
-    const id = window.turnstile.render(host, {
-      sitekey: siteKey,
-      theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
-      callback: onToken,
-      'expired-callback': onReset,
-      'timeout-callback': onReset,
-      'error-callback': () => {
-        onReset()
-        toast('人机校验加载异常，请重试', 'warn')
-      },
-    })
-    onMounted(id)
-  }
-
-  if (window.turnstile) {
-    queueMicrotask(mount)
-  } else {
-    let script = document.getElementById(TURNSTILE_SCRIPT_ID) as HTMLScriptElement | null
-    if (!script) {
-      script = el('script', {
-        id: TURNSTILE_SCRIPT_ID,
-        src: 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
-        async: true,
-      }) as HTMLScriptElement
-      script.addEventListener('error', () => toast('人机校验脚本加载失败', 'danger'))
-      document.head.append(script)
-    }
-    script.addEventListener('load', mount, { once: true })
-  }
-  return host
 }

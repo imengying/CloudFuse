@@ -26,8 +26,8 @@
 | 变量 | 说明 |
 | --- | --- |
 | `MASTER_KEY` | `openssl rand -hex 32`；加密全部密文并签名会话，**务必备份且勿随意轮换** |
-| `ADMIN_USERNAME` | 管理员用户名 |
-| `ADMIN_PASSWORD` | 管理员密码 |
+| `ADMIN_USERNAME` | 登录用户名 |
+| `ADMIN_PASSWORD` | 登录密码 |
 
 云账号、DDNS 分组、Telegram / Bark、Turnstile、日报与时区均在网页「设置」中维护，即时生效。
 
@@ -81,12 +81,7 @@
         "lightsail:GetInstance",
         "lightsail:GetInstanceMetricData",
         "lightsail:StartInstance",
-        "lightsail:StopInstance",
-        "lightsail:GetStaticIps",
-        "lightsail:AllocateStaticIp",
-        "lightsail:DetachStaticIp",
-        "lightsail:AttachStaticIp",
-        "lightsail:ReleaseStaticIp"
+        "lightsail:StopInstance"
       ],
       "Resource": "*"
     }
@@ -97,13 +92,12 @@
 > `"Version": "2012-10-17"` 是 AWS IAM 策略语言当前最新且唯一的正式版本号。`sts:GetCallerIdentity` 无需额外授权。
 
 按需裁剪 `Action`：
-- **仅监控 + 告警 / DNS 熔断**：`GetInstance`、`GetInstanceMetricData`
-- **+ 手动启停 / 超限停机**：再加 `StartInstance`、`StopInstance`
-- **+ 一键换 IP**：再加 `GetStaticIps`、`AllocateStaticIp`、`DetachStaticIp`、`AttachStaticIp`、`ReleaseStaticIp`
+- **仅监控 + 告警 / DDNS**：`GetInstance`、`GetInstanceMetricData`
+- **+ 启停 / 超限停机 / 一键换 IP（停机重启换动态 IPv4）**：再加 `StartInstance`、`StopInstance`
 
 2. **创建用户与密钥**：IAM → **Users → Create user**（不勾选控制台访问）→ **Attach policies directly** 绑定 `CloudFuseLightsailPolicy` → **Security credentials → Create access key**（选 `Other`）。
 3. **接入面板**：每个配置对应单个实例，填入 `Access Key ID` / `Secret Access Key`，选择区域并填写实例名称（同一 AWS 账号可添加多条配置监控不同实例）。
-4. **要点**：每轮约消耗 3 次子请求（`GetInstance` + 2 次指标查询）；半额度区域（孟买/悉尼/雅加达/马来西亚/香港/圣保罗）已自动折半；未绑定静态 IP 时停机会释放 IPv4（IPv6 固定）。
+4. **要点**：每轮约消耗 3 次子请求（`GetInstance` + 2 次指标查询）；半额度区域（孟买/悉尼/雅加达/马来西亚/香港/圣保罗）已自动折半；未绑定静态 IP 时停机再启动自动更换动态公网 IPv4（已绑定静态 IP 时隐藏换 IP 按钮），IPv6 地址在停机/重启后保持固定不变，DDNS 的 `AAAA` 记录不会重复改写。
 
 ### Cloudflare DDNS（自动 A / AAAA 双栈）
 

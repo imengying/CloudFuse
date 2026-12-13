@@ -35,7 +35,8 @@ fn bundle_monthly_gb(bundle_id: &str) -> Option<f64> {
         "2xlarge_win_1_0" | "2xlarge_win_2_0" | "2xlarge_win_3_0" => 7.0,
         _ => return None,
     };
-    Some(tb * 1000.0)
+    // AWS Lightsail API 的 gbPerMonthAllocated 按 1 TB = 1024 GB 返回（如 0.5 TB = 512 GB）。
+    Some(tb * 1024.0)
 }
 
 /// 该区域是否为「半额度」区域（套餐流量与其他区域相比减半）。
@@ -78,15 +79,15 @@ mod tests {
     fn known_bundles_map_to_gb() {
         assert_eq!(
             lightsail_bundle_monthly_bytes("nano_3_0", "us-east-1"),
-            Some(1_000_000_000_000)
+            Some(1_024_000_000_000)
         );
         assert_eq!(
             lightsail_bundle_monthly_bytes("medium_3_0", "eu-west-1"),
-            Some(4_000_000_000_000)
+            Some(4_096_000_000_000)
         );
         assert_eq!(
             lightsail_bundle_monthly_bytes("2xlarge_2_0", "us-west-2"),
-            Some(7_000_000_000_000)
+            Some(7_168_000_000_000)
         );
     }
 
@@ -94,7 +95,7 @@ mod tests {
     fn bundle_lookup_is_case_insensitive_and_trimmed() {
         assert_eq!(
             lightsail_bundle_monthly_bytes("  NANO_3_0 ", "us-east-1"),
-            Some(1_000_000_000_000)
+            Some(1_024_000_000_000)
         );
     }
 
@@ -111,8 +112,8 @@ mod tests {
             assert!(is_half_allowance_region(region), "{region} 应为半额度区域");
             assert_eq!(
                 lightsail_bundle_monthly_bytes("nano_3_0", region),
-                Some(500_000_000_000),
-                "{region} 的 nano 额度应为 0.5 TB"
+                Some(512_000_000_000),
+                "{region} 的 nano 额度应为 0.5 TB（512 GB）"
             );
         }
         // 其余区域保持标准额度
@@ -120,7 +121,7 @@ mod tests {
             assert!(!is_half_allowance_region(region));
             assert_eq!(
                 lightsail_bundle_monthly_bytes("nano_3_0", region),
-                Some(1_000_000_000_000)
+                Some(1_024_000_000_000)
             );
         }
     }

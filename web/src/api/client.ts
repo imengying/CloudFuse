@@ -114,6 +114,7 @@ export interface InstanceInfo {
   key: string
   name: string
   region: string
+  region_name?: string
   zone: string
   bundle_id: string | null
   status: string
@@ -264,6 +265,7 @@ export interface AccountOverview {
   name: string
   provider: string
   provider_name: string
+  region_name?: string
   capabilities: Capabilities
   enabled: boolean
   verified_at: number | null
@@ -351,6 +353,13 @@ export interface UsageSample {
   period: string
 }
 
+export interface TimelineSlot {
+  label: string
+  used_bytes: number | null
+  delta_bytes: number | null
+  period: string | null
+}
+
 export interface UsageHistoryResponse {
   scope: QuotaScope
   subject: string
@@ -360,8 +369,9 @@ export interface UsageHistoryResponse {
   threshold_bytes: number
   hourly: UsageSample[]
   daily: UsageSample[]
+  hourly_slots: TimelineSlot[]
+  daily_slots: TimelineSlot[]
   period_label: string
-  day_offset_minutes: number
 }
 
 export interface EventLog {
@@ -492,6 +502,28 @@ export async function waitForJob(
 // 接口集合
 // ---------------------------------------------------------------------------
 
+export interface AccountPayload {
+  provider: string
+  name: string
+  credentials: Record<string, string>
+  config: Record<string, unknown>
+  enabled: boolean
+  quota_rule?: {
+    quota_override_gb?: number | null
+    threshold_gb: number
+    over_limit_action: string
+  }
+  schedule?: {
+    keep_alive: boolean
+    stop_mode: string | null
+    mode: string
+    start_time: string | null
+    stop_time: string | null
+    start_cron: string | null
+    stop_cron: string | null
+  }
+}
+
 export const api = {
   // 会话
   session: (overview = false) =>
@@ -502,7 +534,6 @@ export const api = {
 
   // 只读
   overview: () => request<OverviewResponse>('/overview'),
-  providers: () => request<ProviderMeta[]>('/providers'),
   settings: () => request<SettingsResponse>('/settings'),
   history: (accountId: number, scope: QuotaScope, subject: string) =>
     request<UsageHistoryResponse>(
@@ -511,56 +542,18 @@ export const api = {
   events: (query = '') => request<{ events: EventLog[] }>(`/events${query}`),
   sessions: () => request<{ sessions: SessionDevice[] }>('/sessions'),
   cronPreview: (expression: string, timezone: string) =>
-    request<{ next: number[] }>(
+    request<{ next: number[]; next_formatted: string[] }>(
       `/cron/preview?expression=${encodeURIComponent(expression)}&timezone=${encodeURIComponent(timezone)}`,
     ),
 
   // 账号（支持内联同时提交配额规则与定时策略）
-  createAccount: (body: {
-    provider: string
-    name: string
-    credentials: Record<string, string>
-    config: Record<string, unknown>
-    enabled: boolean
-    quota_rule?: {
-      quota_override_gb?: number | null
-      threshold_gb: number
-      over_limit_action: string
-    }
-    schedule?: {
-      keep_alive: boolean
-      stop_mode: string | null
-      mode: string
-      start_time: string | null
-      stop_time: string | null
-      start_cron: string | null
-      stop_cron: string | null
-    }
-  }) => request<{ account_id: number; job_id: string }>('/accounts', json(body)),
-  updateAccount: (
-    id: number,
-    body: {
-      provider: string
-      name: string
-      credentials: Record<string, string>
-      config: Record<string, unknown>
-      enabled: boolean
-      quota_rule?: {
-        quota_override_gb?: number | null
-        threshold_gb: number
-        over_limit_action: string
-      }
-      schedule?: {
-        keep_alive: boolean
-        stop_mode: string | null
-        mode: string
-        start_time: string | null
-        stop_time: string | null
-        start_cron: string | null
-        stop_cron: string | null
-      }
-    },
-  ) => request<{ updated: boolean; job_id?: string | null }>(`/accounts/${id}`, { ...json(body), method: 'PUT' }),
+  createAccount: (body: AccountPayload) =>
+    request<{ account_id: number; job_id: string }>('/accounts', json(body)),
+  updateAccount: (id: number, body: AccountPayload) =>
+    request<{ updated: boolean; job_id?: string | null }>(`/accounts/${id}`, {
+      ...json(body),
+      method: 'PUT',
+    }),
   deleteAccount: (id: number) =>
     request<{ deleted: boolean }>(`/accounts/${id}`, { method: 'DELETE' }),
   refreshAccount: (id: number) =>
@@ -583,29 +576,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input),
     }),
-  dnsSync: (id: number) =>
-    request<AcceptedJob>(`/accounts/${id}/dns-sync`, { method: 'POST' }),
-
-  // 配额规则
-  saveQuotaRule: (
-    accountId: number,
-    body: {
-      scope: string
-      subject: string
-      label: string
-      over_limit_action: string
-      dns_enabled: boolean
-      dns_group_id?: number | null
-      dns_label?: string
-      /** 只接受 GB，换算与校验在服务端完成。 */
-      threshold_gb: number
-      quota_override_gb?: number | null
-    },
-  ) =>
-    request<{ updated: boolean }>(`/accounts/${accountId}/quota-rules`, {
-      ...json(body),
-      method: 'PUT',
-    }),
 
   // 实例（能力受限）
   power: (accountId: number, instanceKey: string, action: 'start' | 'stop') =>
@@ -618,23 +588,6 @@ export const api = {
     request<AcceptedJob>(
       `/accounts/${accountId}/instances/${encodeURIComponent(instanceKey)}/rotate-ip`,
       json({}),
-    ),
-  schedule: (
-    accountId: number,
-    instanceKey: string,
-    body: {
-      keep_alive: boolean
-      stop_mode: string | null
-      mode: string
-      start_time: string | null
-      stop_time: string | null
-      start_cron: string | null
-      stop_cron: string | null
-    },
-  ) =>
-    request<{ updated: boolean }>(
-      `/accounts/${accountId}/instances/${encodeURIComponent(instanceKey)}/schedule`,
-      { ...json(body), method: 'PUT' },
     ),
 
   // 设置

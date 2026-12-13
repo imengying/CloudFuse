@@ -131,6 +131,22 @@ pub fn human_bytes(bytes: i64) -> String {
     format!("{:.2} {}", scaled, units[idx])
 }
 
+/// 按厂商配额单位展示额度/阈值：`"TB"` 口径下 `1 TB = 1024 GB`
+///（如 `512 GB` 显示 `512.00 GB`，`1010 GB` 显示 `1010.00 GB`，`1024 GB` 显示 `1.00 TB`）。
+pub fn human_bytes_for_unit(bytes: i64, quota_unit: &str) -> String {
+    const GB_BYTES: f64 = 1_000_000_000.0;
+    const TB_BYTES: f64 = 1_024_000_000_000.0;
+    if quota_unit == "TB" {
+        if bytes >= 1_024_000_000_000 {
+            return format!("{:.2} TB", bytes as f64 / TB_BYTES);
+        }
+        if bytes >= 1_000_000_000_000 {
+            return format!("{:.2} GB", bytes as f64 / GB_BYTES);
+        }
+    }
+    human_bytes(bytes)
+}
+
 /// 金额展示。
 pub fn human_amount(amount: f64, currency: Option<&str>) -> String {
     let symbol = match currency.unwrap_or("").to_ascii_uppercase().as_str() {
@@ -148,6 +164,7 @@ pub fn human_amount(amount: f64, currency: Option<&str>) -> String {
 /// `settings` 表里约定的键。
 pub mod setting_key {
     pub const TIMEZONE: &str = "timezone";
+    pub const LAST_CLEANUP_AT: &str = "last_cleanup_at";
     pub const DAILY_REPORT: &str = "daily_report";
     pub const ADVANCED: &str = "advanced";
     pub const TELEGRAM: &str = "telegram";
@@ -348,7 +365,7 @@ pub struct UsageSample {
     pub period: String,
 }
 
-/// 图表数据。
+/// 图表数据（含 Rust 侧预对齐的固定槽位与同账期增量）。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UsageHistoryResponse {
     pub scope: QuotaScope,
@@ -359,9 +376,9 @@ pub struct UsageHistoryResponse {
     pub threshold_bytes: i64,
     pub hourly: Vec<UsageSample>,
     pub daily: Vec<UsageSample>,
+    pub hourly_slots: Vec<crate::view::TimelineSlot>,
+    pub daily_slots: Vec<crate::view::TimelineSlot>,
     pub period_label: String,
-    /// 该厂商日账期/按天采样对应的时区偏移（分钟）：阿里云为 +480（北京时间），AWS 为 0（UTC）。
-    pub day_offset_minutes: i32,
 }
 
 // ---------------------------------------------------------------------------

@@ -14,7 +14,7 @@
 #
 MASTER_KEY=
 
-# 管理员账号：两者都必需，缺任一项登录会返回 500 credentials_not_configured
+# 登录账号：两者都必需，缺任一项登录会返回 500 credentials_not_configured
 ADMIN_USERNAME=
 # 生产环境用 16 位以上强密码
 ADMIN_PASSWORD=

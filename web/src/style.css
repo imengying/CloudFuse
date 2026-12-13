@@ -236,16 +236,6 @@ h2 {
   color: var(--muted);
 }
 
-.spacer {
-  flex: 1;
-}
-
-.divider {
-  height: 1px;
-  background: var(--hairline);
-  margin: 4px 0;
-}
-
 /* ------------------------------------------------------------------------- */
 /* 动效                                                                       */
 /* ------------------------------------------------------------------------- */
@@ -320,13 +310,6 @@ h2 {
   font-size: 15px;
   font-weight: 780;
   line-height: 1.2;
-}
-
-.brand-sub {
-  display: block;
-  font-size: 11px;
-  font-weight: 650;
-  color: var(--muted-soft);
 }
 
 .brand-mark {
@@ -410,21 +393,6 @@ h2 {
   align-items: start;
 }
 
-.form-section {
-  display: grid;
-  gap: 14px;
-  margin-bottom: 18px;
-}
-
-.form-title {
-  margin: 0;
-  font-size: 11px;
-  font-weight: 800;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--muted);
-}
-
 .field {
   display: block;
   min-width: 0;
@@ -432,12 +400,22 @@ h2 {
 }
 
 .field > .field-label {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 20px;
+  line-height: 1.2;
   font-size: 11px;
   font-weight: 800;
   color: var(--muted);
   text-transform: uppercase;
   margin: 0 0 8px 3px;
+}
+
+.field > .field-label .badge {
+  padding: 1px 7px;
+  font-size: 10px;
+  line-height: 16px;
 }
 
 .field-hint {
@@ -449,7 +427,7 @@ h2 {
 }
 
 .input-shell {
-  min-height: 50px;
+  min-height: 46px;
   padding: 0 14px;
   display: flex;
   align-items: center;
@@ -463,6 +441,10 @@ h2 {
   transition:
     background var(--duration-fast) ease,
     box-shadow var(--duration-fast) ease;
+}
+
+.auth-card .input-shell {
+  min-height: 50px;
 }
 
 .input-shell:hover {
@@ -489,6 +471,11 @@ h2 {
   outline: 0;
   background: transparent;
   color: var(--ink);
+  height: 44px;
+  font-size: 14px;
+}
+
+.auth-card .input-shell input {
   height: 48px;
   font-size: 14.5px;
 }
@@ -1058,16 +1045,6 @@ h2 {
   color: var(--muted-soft);
 }
 
-.metric-sub {
-  display: block;
-  margin-top: 3px;
-  font-size: 11px;
-  color: var(--muted-soft);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 /* 空状态大卡片 */
 .empty-state {
   width: 100%;
@@ -1131,10 +1108,14 @@ h2 {
 
 .account-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(390px, 1fr));
-  gap: 18px;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 16px;
   margin-top: 20px;
   align-items: start;
+}
+
+.account-grid > * {
+  max-width: 440px;
 }
 
 .account-card {
@@ -1208,10 +1189,11 @@ h2 {
 }
 
 .account-card__side {
+  min-width: clamp(132px, 38%, 168px);
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 7px;
+  gap: 8px;
 }
 
 .status-pill {
@@ -1246,12 +1228,18 @@ h2 {
 }
 
 .account-billing {
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: end;
+  align-items: baseline;
+  column-gap: 16px;
+  row-gap: 2px;
   text-align: right;
 }
 
 .account-billing > div {
   display: grid;
-  gap: 1px;
+  gap: 2px;
 }
 
 .account-billing span {
@@ -1329,30 +1317,17 @@ h2 {
   margin-top: 16px;
 }
 
-.section-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-  font-size: 11px;
-  font-weight: 800;
-  color: var(--muted);
-  text-transform: uppercase;
-}
-
-.section-note {
-  font-weight: 650;
-  color: var(--muted-soft);
-  text-transform: none;
-}
-
 .quota-list {
   display: grid;
   gap: 14px;
 }
 
 .quota-row {
-  padding: 14px 16px;
+  padding: 0;
+}
+
+.quota-row--pooled {
+  padding: 13px 15px;
   border-radius: 14px;
   background: var(--surface-muted);
   box-shadow: inset 0 0 0 1px var(--line);
@@ -1374,17 +1349,25 @@ h2 {
 }
 
 .traffic-value {
-  margin-top: 8px;
+  margin-top: 16px;
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
   gap: 10px;
 }
 
+.quota-row--pooled .traffic-value {
+  margin-top: 8px;
+}
+
 .traffic-value strong {
-  font-size: 26px;
+  font-size: 30px;
   line-height: 1.1;
   font-variant-numeric: tabular-nums;
+}
+
+.quota-row--pooled .traffic-value strong {
+  font-size: 24px;
 }
 
 .traffic-value small {
@@ -1418,6 +1401,10 @@ h2 {
   background: var(--solid-bg);
   transform-origin: left center;
   animation: progress-in 0.7s 0.25s var(--ease-emphasis) both;
+}
+
+.account-card.is-updated .progress-track i {
+  animation: none;
 }
 
 .progress-track i.warning {
@@ -1459,75 +1446,12 @@ h2 {
   color: var(--red-ink);
 }
 
-/* 实例行 */
-.instance-list {
-  display: grid;
-  gap: 8px;
-}
-
-.instance-row {
-  padding: 11px 13px;
-  border-radius: 12px;
-  background: var(--surface-sunken);
-  box-shadow: inset 0 0 0 1px var(--line);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-}
-
-.instance-main {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 8px;
-  min-width: 0;
-  flex: 1 1 200px;
-}
-
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex: 0 0 auto;
-}
-
-.status-dot.is-on {
-  background: var(--green);
-}
-
-.status-dot.is-off {
-  background: var(--muted-icon);
-}
-
-.instance-name {
-  font-size: 13px;
-  font-weight: 720;
-}
-
-.instance-status,
-.instance-meta {
-  font-size: 11.5px;
-  color: var(--muted-soft);
-}
-
-.instance-hint {
-  font-size: 11px;
-  color: var(--amber);
-  font-weight: 650;
-}
-
-.instance-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
 .account-address {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+  margin-top: 4px;
   color: var(--muted);
   font-size: 12px;
 }
@@ -1590,12 +1514,11 @@ h2 {
 
 .account-card__footer {
   margin-top: 16px;
-  padding-top: 12px;
-  border-top: 1px solid var(--hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .account-card__footer > span {
@@ -1655,11 +1578,17 @@ dialog.modal--settings {
 }
 
 dialog.modal--settings[open] {
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+.modal-subhead {
+  padding: 0 26px 14px;
 }
 
 dialog.modal--settings .modal-body {
+  padding-top: 6px;
   padding-bottom: 84px;
+  scrollbar-gutter: stable;
 }
 
 dialog.modal--settings .modal-foot {
@@ -1687,6 +1616,72 @@ dialog.modal--settings .modal-foot .button--primary {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 13px;
+}
+
+.cron-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+}
+
+.field--toggle-slot {
+  align-self: end;
+}
+
+.field--toggle-slot .toggle-row {
+  min-height: 46px;
+  height: 46px;
+  padding: 0 14px;
+}
+
+.inline-action-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.inline-action-row > .toggle-row {
+  min-width: 210px;
+  flex: 0 0 auto;
+}
+
+.inline-action-row > .button {
+  min-height: 52px;
+  white-space: nowrap;
+}
+
+.inline-action-row--grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+
+.inline-action-row--grid > .button {
+  min-height: 46px;
+  height: 46px;
+}
+
+.auth-card__head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 24px;
+  text-align: center;
+}
+
+.auth-card__head h1 {
+  margin: 0;
+  text-align: center;
+}
+
+[data-role='turnstile-section'],
+.cf-turnstile {
+  width: 100%;
+  min-height: 65px;
 }
 
 .settings-toolbar-end {
@@ -1767,19 +1762,7 @@ dialog.modal--chart {
   display: none;
 }
 
-.modal-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
 /* 设置分页栏（对齐 CDT-Monitor .settings-tabs） */
-.settings-shell {
-  display: grid;
-  gap: 20px;
-}
-
 .settings-tabs {
   padding: 4px;
   display: flex;
@@ -2067,6 +2050,10 @@ dialog.modal--chart {
 
   .account-grid {
     grid-template-columns: 1fr;
+  }
+
+  .account-grid > * {
+    max-width: none;
   }
 }
 

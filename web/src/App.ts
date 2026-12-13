@@ -24,7 +24,12 @@ import {
   runJob,
 } from '@/lib/actions'
 import { currentTheme, THEME_EVENT, toggleTheme } from '@/lib/theme'
-import { accountCard, type AccountCardHandlers } from '@/components/AccountCard'
+import {
+  accountCard,
+  accountCardSignature,
+  accountCardUpdatedText,
+  type AccountCardHandlers,
+} from '@/components/AccountCard'
 import { openSettings, type OpenSettingsOptions } from '@/components/SettingsModal'
 import { renderLogin } from '@/components/LoginModal'
 import { renderToasts } from '@/components/ToastStack'
@@ -36,8 +41,8 @@ function brandLockup(centered = false): HTMLElement {
   return el(
     'div',
     { class: `brand-lockup${centered ? ' brand-lockup--center' : ''}` },
-    el('span', { class: 'brand-mark', 'aria-hidden': 'true' }, iconSvg(icons.cloud, 22)),
-    el('div', {}, el('b', { text: 'CloudFuse' }), el('span', { class: 'brand-sub', text: '多云流量监控' })),
+    el('span', { class: 'brand-mark', 'aria-hidden': 'true' }, iconSvg(icons.brandLogo, 22)),
+    el('b', { text: 'CloudFuse' }),
   )
 }
 
@@ -62,14 +67,14 @@ export class App {
   private lastOverview: OverviewResponse | null = null
   private lastOverviewLoading = false
   private lastOverviewError = ''
+  private lastSummarySig = ''
+  private lastOverviewAt = 0
+  private readonly cards = new Map<number, { sig: string; node: HTMLElement }>()
 
   private readonly handlers: AccountCardHandlers = {
     onEdit: (account) => this.openSettingsModal({ editAccountId: account.id }),
-    onQuotaEdit: (account) => this.openSettingsModal({ editAccountId: account.id }),
     onPower: (account, instanceKey, action) => void this.power(account, instanceKey, action),
     onRotateIp: (account, instanceKey) => void this.rotateIp(account, instanceKey),
-    onSchedule: (account) => this.openSettingsModal({ editAccountId: account.id }),
-    onDelete: (account) => void this.deleteAccount(account),
   }
 
   constructor(root: HTMLElement) {
@@ -88,7 +93,14 @@ export class App {
     document.addEventListener('visibilitychange', () => {
       if (this.pollTimer !== null) window.clearTimeout(this.pollTimer)
       this.pollTimer = null
-      if (!document.hidden && store.get().phase === 'ready') void this.poll()
+      if (!document.hidden && store.get().phase === 'ready') {
+        const elapsed = Date.now() - this.lastOverviewAt
+        if (elapsed >= POLL_MS) {
+          void this.poll()
+        } else {
+          this.schedulePoll(Math.max(1000, POLL_MS - elapsed))
+        }
+      }
     })
     window.addEventListener('beforeunload', () => {
       if (this.pollTimer !== null) window.clearTimeout(this.pollTimer)
@@ -96,18 +108,19 @@ export class App {
     })
   }
 
-  private schedulePoll(): void {
+  private schedulePoll(delay = POLL_MS): void {
     if (this.pollTimer !== null) window.clearTimeout(this.pollTimer)
     this.pollTimer = null
     if (document.hidden || store.get().phase !== 'ready') return
     this.pollTimer = window.setTimeout(() => {
       this.pollTimer = null
       void this.poll()
-    }, POLL_MS)
+    }, delay)
   }
 
   private async poll(): Promise<void> {
-    if (store.get().phase === 'ready') await loadOverview()
+    if (document.hidden || store.get().phase !== 'ready') return
+    await loadOverview()
     this.schedulePoll()
   }
 
@@ -273,7 +286,7 @@ export class App {
         type: 'button',
         on: { click: () => this.openSettingsModal({ startWithAdd: true }) },
       },
-      iconSvg(icons.cloud, 35),
+      iconSvg(icons.brandLogo, 36),
       el('h3', { text: '添加第一个云端实例' }),
       el('p', { text: '进入设置完成凭据与实例配置' }),
       el('span', {}, el('span', { text: '打开设置' }), iconSvg(icons.chevronRight, 16)),
@@ -330,17 +343,29 @@ export class App {
 
     const overview = state.overview
     if (!overview) {
-      this.metricStrip.replaceChildren(...metricCells(null, true))
+      if (this.lastSummarySig !== '__loading__') {
+        this.lastSummarySig = '__loading__'
+        this.metricStrip.replaceChildren(...metricCells(null, true))
+      }
       this.emptyCard.hidden = state.overviewLoading
       this.grid.hidden = true
       return
     }
 
-    this.metricStrip.replaceChildren(...metricCells(overview.summary, false))
+    if (overviewDataChanged) {
+      this.lastOverviewAt = Date.now()
+    }
+
+    const summarySig = JSON.stringify(overview.summary)
+    if (summarySig !== this.lastSummarySig) {
+      this.lastSummarySig = summarySig
+      this.metricStrip.replaceChildren(...metricCells(overview.summary, false))
+    }
 
     if (!overviewDataChanged) return
 
     if (overview.accounts.length === 0) {
+      this.cards.clear()
       this.grid.replaceChildren()
       this.grid.hidden = true
       this.emptyCard.hidden = false
@@ -348,9 +373,56 @@ export class App {
     }
     this.emptyCard.hidden = true
     this.grid.hidden = false
-    this.grid.replaceChildren(
-      ...overview.accounts.map((account) => accountCard(account, this.handlers)),
-    )
+    this.reconcileAccountCards(overview.accounts)
+  }
+
+  /**
+   * 按账号 ID 增量更新卡片 DOM：
+   * - 未变化的卡片仅原地刷新相对时间，完全不触碰布局与动画；
+   * - 有数据变动的卡片复用原 `<article>` 节点替换内部子节点，不重播 `stage-in` 入场动画；
+   * - 仅对真正新增的账号挂载新卡片，彻底消除刷新闪烁。
+   */
+  private reconcileAccountCards(accounts: AccountOverview[]): void {
+    if (!this.grid) return
+    const nextIds = new Set(accounts.map((account) => account.id))
+    for (const [id, entry] of this.cards) {
+      if (!nextIds.has(id)) {
+        entry.node.remove()
+        this.cards.delete(id)
+      }
+    }
+
+    let cursor: ChildNode | null = this.grid.firstChild
+    for (const account of accounts) {
+      const sig = accountCardSignature(account)
+      const existing = this.cards.get(account.id)
+      let node: HTMLElement
+
+      if (existing) {
+        node = existing.node
+        if (existing.sig !== sig) {
+          const fresh = accountCard(account, this.handlers)
+          node.className = `${fresh.className} is-updated`
+          node.replaceChildren(...Array.from(fresh.childNodes))
+          existing.sig = sig
+        } else {
+          const updatedAt = node.querySelector<HTMLElement>('[data-role="updated-at"]')
+          if (updatedAt) {
+            const text = accountCardUpdatedText(account)
+            if (updatedAt.textContent !== text) updatedAt.textContent = text
+          }
+        }
+      } else {
+        node = accountCard(account, this.handlers)
+        this.cards.set(account.id, { sig, node })
+      }
+
+      if (node !== cursor) {
+        this.grid.insertBefore(node, cursor)
+      } else {
+        cursor = cursor.nextSibling
+      }
+    }
   }
 
   private teardown(): void {
@@ -376,6 +448,8 @@ export class App {
     this.lastOverview = null
     this.lastOverviewLoading = false
     this.lastOverviewError = ''
+    this.lastSummarySig = ''
+    this.cards.clear()
     this.root.replaceChildren()
   }
 
@@ -395,19 +469,6 @@ export class App {
     openSettings(settings, () => void loadOverview(), options)
   }
 
-  private async deleteAccount(account: AccountOverview): Promise<void> {
-    if (!window.confirm(`删除实例「${account.name}」？关联历史、规则与已发布 DNS 记录将一并清理。`)) {
-      return
-    }
-    try {
-      await api.deleteAccount(account.id)
-      toast('已删除', 'ok')
-      await loadOverview()
-    } catch (error) {
-      reportError(error, '删除失败')
-    }
-  }
-
   private async power(
     account: AccountOverview,
     instanceKey: string,
@@ -425,13 +486,16 @@ export class App {
   private async rotateIp(account: AccountOverview, instanceKey: string): Promise<void> {
     const instance = account.instances.find((item) => item.key === instanceKey)
     const name = instance?.name || instanceKey
-    const detail = instance?.static_ip
-      ? '将分配新静态 IP 并释放旧地址。'
-      : '将分配并绑定静态 IP（后续停机不释放）。'
-    if (!window.confirm(`更换「${name}」公网 IP？\n${detail}旧地址立即失效。`)) return
+    if (
+      !window.confirm(
+        `停止并重启「${name}」以更换动态公网 IPv4？\n期间会短暂断网，IPv6 地址保持不变。`,
+      )
+    ) {
+      return
+    }
     try {
       const submitted = await api.rotateIp(account.id, instanceKey)
-      toast('已提交换 IP…', 'ok')
+      toast('已提交换 IP（停机重启中）…', 'ok')
       await runJob(submitted, '换 IP 完成')
     } catch (error) {
       reportError(error, '换 IP 失败')

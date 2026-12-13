@@ -4,12 +4,17 @@
 //! 单条消息 = 一个账号（或一个 job），因此单次 invocation 的 D1 调用数与
 //! 子请求数都与账号总数无关。
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use worker::{Env, Result};
 
 use crate::db::Db;
-use crate::models::now_ms;
-use crate::scheduler::{NotifyGate, channels_from_env};
+use crate::models::{now_ms, setting_key};
+use crate::scheduler::{NotifyGate, channels_from_map};
+
+/// 数据保留清理节流周期（6 小时一次，而不是每 5 分钟跑 288 次/天，大幅节省队列与 D1 配额）。
+const CLEANUP_INTERVAL_MS: i64 = 6 * 3_600_000;
 
 /// 队列消息体。**不含任何凭据**。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -19,7 +24,7 @@ pub enum TaskMessage {
     /// 一个账号的一轮巡检。
     Cron { account_id: i64, scheduled_at: i64 },
     /// 维护任务（清理 / 日报）。
-    Maintenance { report_due: bool },
+    Maintenance { report_due: bool, cleanup_due: bool },
 }
 
 pub async fn enqueue_job(env: &Env, id: &str) -> Result<()> {
@@ -28,41 +33,34 @@ pub async fn enqueue_job(env: &Env, id: &str) -> Result<()> {
         .await
 }
 
-/// Cron 入口：派发每账号一条消息 + 按需派发维护任务。
-pub async fn dispatch_cron(env: &Env, scheduled_at: i64) -> Result<()> {
+/// Cron 入口：派发每账号一条消息 + 按需派发维护任务（复用单次 `settings` 查询）。
+pub async fn dispatch_cron(
+    env: &Env,
+    scheduled_at: i64,
+    settings: &HashMap<String, String>,
+) -> Result<()> {
     let db = Db::new(env);
     let now = now_ms();
     // 超时的 running 任务先明确置失败，避免永久卡住
     db.recover_jobs(now).await?;
 
     let accounts = db.list_enabled_accounts().await?;
-    let queue = env.queue("TASKS")?;
-    let messages: Vec<TaskMessage> = accounts
+    let mut batch: Vec<TaskMessage> = accounts
         .iter()
         .map(|account| TaskMessage::Cron {
             account_id: account.id,
             scheduled_at,
         })
         .collect();
-    for chunk in messages.chunks(100) {
-        queue.send_batch(chunk.to_vec()).await?;
-    }
 
     // 待执行的 job 也通过队列补偿（例如入队时失败）
-    let pending: Vec<TaskMessage> = db
-        .pending_jobs()
-        .await?
-        .into_iter()
-        .map(|job| TaskMessage::Job { id: job.id })
-        .collect();
-    for chunk in pending.chunks(100) {
-        queue.send_batch(chunk.to_vec()).await?;
+    for job in db.pending_jobs().await? {
+        batch.push(TaskMessage::Job { id: job.id });
     }
 
-    // 采集停滞检查：直接在这里做，**不经过队列** ——
-    // 队列积压本身就是「采集停滞」的常见原因之一，再走一遍队列等于自己堵自己。
-    {
-        let gate = NotifyGate::new(channels_from_env(env).await?);
+    // 采集停滞检查：仅在存在启用账号时执行，且不经过队列避免队列积压自堵。
+    if !accounts.is_empty() {
+        let gate = NotifyGate::new(channels_from_map(env, settings)?);
         if let Err(err) = crate::scheduler::check_collection_health(&db, &gate, now).await {
             log_error!(
                 "{}",
@@ -71,19 +69,32 @@ pub async fn dispatch_cron(env: &Env, scheduled_at: i64) -> Result<()> {
         }
     }
 
-    // 维护任务：日报到期 或 需要清理
-    let global_tz = timezone(env).await?;
+    // 维护任务：仅在日报到期或距离上次清理已满 6 小时时派发（从 288 次/天降到约 4–5 次/天）。
+    let global_tz = timezone_from_map(settings);
     let report_due = {
-        let config: crate::models::DailyReportConfig = db
-            .get_setting(crate::models::setting_key::DAILY_REPORT)
-            .await?
-            .and_then(|raw| serde_json::from_str::<crate::models::DailyReportConfig>(&raw).ok())
-            .unwrap_or_default();
+        let config: crate::models::DailyReportConfig =
+            Db::json_from_map(settings, setting_key::DAILY_REPORT);
         crate::scheduler::report_due(&config, now, &global_tz).is_some()
     };
-    queue
-        .send(TaskMessage::Maintenance { report_due })
-        .await?;
+    let last_cleanup = settings
+        .get(setting_key::LAST_CLEANUP_AT)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let cleanup_due = last_cleanup <= 0 || now.saturating_sub(last_cleanup) >= CLEANUP_INTERVAL_MS;
+
+    if report_due || cleanup_due {
+        batch.push(TaskMessage::Maintenance {
+            report_due,
+            cleanup_due,
+        });
+    }
+
+    if !batch.is_empty() {
+        let queue = env.queue("TASKS")?;
+        for chunk in batch.chunks(100) {
+            queue.send_batch(chunk.to_vec()).await?;
+        }
+    }
     Ok(())
 }
 
@@ -113,9 +124,13 @@ pub fn is_retryable(error: &str) -> bool {
 /// 确定性失败（配置缺失、凭据无效、参数非法）重试多少次都一样，只会白烧
 /// 免费版每天 10,000 次的队列操作额度，并额外写一条死信。调用方应在
 /// `consume` 外层用 [`is_retryable`] 区分。
-pub async fn consume(env: &Env, message: &TaskMessage) -> Result<()> {
-    let gate = NotifyGate::new(channels_from_env(env).await?);
-    let tz = timezone(env).await?;
+pub async fn consume(
+    env: &Env,
+    message: &TaskMessage,
+    settings: &HashMap<String, String>,
+) -> Result<()> {
+    let gate = NotifyGate::new(channels_from_map(env, settings)?);
+    let tz = timezone_from_map(settings);
     match message {
         TaskMessage::Job { id } => {
             let db = Db::new(env);
@@ -166,25 +181,31 @@ pub async fn consume(env: &Env, message: &TaskMessage) -> Result<()> {
             );
             Ok(())
         }
-        TaskMessage::Maintenance { report_due } => {
+        TaskMessage::Maintenance {
+            report_due,
+            cleanup_due,
+        } => {
             let db = Db::new(env);
-            let report = db.housekeeping(now_ms()).await?;
-            log_info!(
-                "{}",
-                serde_json::json!({
-                    "event": "housekeeping",
-                    "history": report.history,
-                    "jobs": report.jobs,
-                    "events": report.events,
-                })
-            );
+            if *cleanup_due {
+                let now = now_ms();
+                let report = db.housekeeping(now).await?;
+                let _ = db
+                    .set_setting(setting_key::LAST_CLEANUP_AT, &now.to_string(), now)
+                    .await;
+                log_info!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "housekeeping",
+                        "history": report.history,
+                        "jobs": report.jobs,
+                        "events": report.events,
+                    })
+                );
+            }
             if *report_due {
                 let now = now_ms();
-                let mut config: crate::models::DailyReportConfig = db
-                    .get_setting(crate::models::setting_key::DAILY_REPORT)
-                    .await?
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default();
+                let mut config: crate::models::DailyReportConfig =
+                    Db::json_from_map(settings, setting_key::DAILY_REPORT);
                 if let Some(date) = crate::scheduler::report_due(&config, now, &tz) {
                     let report_tz = if config.timezone.trim().is_empty() {
                         tz.as_str()
@@ -226,11 +247,12 @@ pub async fn consume(env: &Env, message: &TaskMessage) -> Result<()> {
     }
 }
 
-async fn timezone(env: &Env) -> Result<String> {
-    Ok(Db::new(env)
-        .get_setting(crate::models::setting_key::TIMEZONE)
-        .await?
-        .unwrap_or_else(|| crate::models::DEFAULT_TIMEZONE.to_string()))
+fn timezone_from_map(settings: &HashMap<String, String>) -> String {
+    settings
+        .get(setting_key::TIMEZONE)
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::models::DEFAULT_TIMEZONE.to_string())
 }
 
 #[cfg(test)]

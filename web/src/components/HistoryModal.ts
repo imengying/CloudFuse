@@ -7,7 +7,7 @@
  */
 
 import { el, iconSvg, segmented } from '@/lib/dom'
-import { api, humanBytes, type UsageHistoryResponse, type UsageSample } from '@/api/client'
+import { api, humanBytes, type TimelineSlot, type UsageHistoryResponse } from '@/api/client'
 import { icons } from '@/lib/icons'
 import { openModal } from '@/components/Modal'
 import { toast } from '@/lib/store'
@@ -35,80 +35,6 @@ export interface HistoryTarget {
 }
 
 export type HistoryRange = 'hourly' | 'daily'
-
-export interface TimelineSlot {
-  label: string
-  usedBytes: number | null
-  deltaBytes: number | null
-  period: string | null
-}
-
-const HOUR_MS = 3_600_000
-const DAY_MS = 86_400_000
-
-/**
- * 把后端原始采样点规整成固定槽位时间轴（25 个小时槽或 31 个日槽），
- * 并计算同账期内相邻槽位的新增用量。
- *
- * `dayOffsetMinutes` 表示日账期时区偏移（阿里云 +480 北京时间，AWS 0 UTC），
- * 避免按 UTC 零点整除把北京时间的日采样错位一天。
- */
-export function buildTimelineSlots(
-  samples: UsageSample[],
-  range: HistoryRange,
-  nowMs = Date.now(),
-  dayOffsetMinutes = 0,
-): TimelineSlot[] {
-  const step = range === 'hourly' ? HOUR_MS : DAY_MS
-  const count = range === 'hourly' ? 25 : 31
-  const offsetMs = range === 'daily' ? dayOffsetMinutes * 60_000 : 0
-  const bucketOf = (ts: number): number =>
-    Math.floor((ts + offsetMs) / step) * step - offsetMs
-  const anchor = bucketOf(nowMs)
-  const start = anchor - (count - 1) * step
-
-  const byBucket = new Map<number, UsageSample>()
-  for (const sample of samples) {
-    const bucket = bucketOf(sample.recorded_at)
-    const prev = byBucket.get(bucket)
-    if (!prev || sample.recorded_at >= prev.recorded_at) {
-      byBucket.set(bucket, sample)
-    }
-  }
-
-  const slots: TimelineSlot[] = []
-  let prevSample: UsageSample | null = null
-
-  for (let i = 0; i < count; i += 1) {
-    const ts = start + i * step
-    const sample = byBucket.get(ts) ?? null
-    const label =
-      range === 'hourly'
-        ? (() => {
-            const d = new Date(ts)
-            return `${String(d.getHours()).padStart(2, '0')}:00`
-          })()
-        : (() => {
-            // 按账期所在时区格式化月/日，与浏览器本地时区无关
-            const d = new Date(ts + offsetMs)
-            return `${d.getUTCMonth() + 1}/${d.getUTCDate()}`
-          })()
-
-    let deltaBytes: number | null = null
-    if (sample && prevSample && sample.period === prevSample.period) {
-      deltaBytes = Math.max(0, sample.used_bytes - prevSample.used_bytes)
-    }
-    if (sample) prevSample = sample
-
-    slots.push({
-      label,
-      usedBytes: sample ? sample.used_bytes : null,
-      deltaBytes,
-      period: sample ? sample.period : null,
-    })
-  }
-  return slots
-}
 
 interface ChartLike {
   setOption: (option: unknown, notMerge?: boolean) => void
@@ -199,13 +125,7 @@ function renderHistory(
 
   const paintChart = (): void => {
     if (!chart) return
-    const samples = activeRange === 'hourly' ? data.hourly : data.daily
-    const slots = buildTimelineSlots(
-      samples,
-      activeRange,
-      Date.now(),
-      data.day_offset_minutes ?? 0,
-    )
+    const slots = activeRange === 'hourly' ? data.hourly_slots : data.daily_slots
     chart.setOption(buildOption(data, slots, activeRange, currentTheme() === 'dark'), true)
   }
 
@@ -289,7 +209,7 @@ function buildOption(
           smooth: true,
           connectNulls: false,
           showSymbol: false,
-          data: slots.map((slot) => slot.usedBytes),
+          data: slots.map((slot) => slot.used_bytes),
           lineStyle: { width: 2, color: accent },
           itemStyle: { color: accent },
           areaStyle: { opacity: 0.14, color: accent },
@@ -297,7 +217,7 @@ function buildOption(
       : {
           type: 'bar',
           barMaxWidth: 18,
-          data: slots.map((slot) => slot.usedBytes),
+          data: slots.map((slot) => slot.used_bytes),
           itemStyle: { color: accent, borderRadius: [4, 4, 0, 0] },
         }
 
@@ -320,10 +240,10 @@ function buildOption(
         const first = params[0]
         if (!first) return ''
         const slot = slots[first.dataIndex]
-        if (!slot || slot.usedBytes === null) return `${slot?.label ?? ''}<br/>暂无采样`
-        const lines = [slot.label, `账期累计：${humanBytes(slot.usedBytes)}`]
-        if (slot.deltaBytes !== null) {
-          lines.push(`${deltaLabel}：+${humanBytes(slot.deltaBytes)}`)
+        if (!slot || slot.used_bytes === null) return `${slot?.label ?? ''}<br/>暂无采样`
+        const lines = [slot.label, `账期累计：${humanBytes(slot.used_bytes)}`]
+        if (slot.delta_bytes !== null) {
+          lines.push(`${deltaLabel}：+${humanBytes(slot.delta_bytes)}`)
         }
         return lines.join('<br/>')
       },

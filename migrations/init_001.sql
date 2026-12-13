@@ -16,10 +16,10 @@ PRAGMA foreign_keys = ON;
 
 -- ---------------------------------------------------------------------------
 -- settings：全局配置 KV
---   schema_version / timezone / daily_report / advanced
---   telegram / bark / turnstile / advanced / daily_report
+--   schema_version / timezone / last_cleanup_at / daily_report / advanced
+--   telegram / bark / turnstile
 --   （Cloudflare 凭据已迁到 dns_groups，每个分组一份）
--- 管理员账号密码不在此表，只来自环境变量（ADMIN_USERNAME / ADMIN_PASSWORD）。
+-- 登录账号密码不在此表，只来自环境变量（ADMIN_USERNAME / ADMIN_PASSWORD）。
 -- ---------------------------------------------------------------------------
 CREATE TABLE settings (
   key        TEXT PRIMARY KEY,
@@ -61,7 +61,7 @@ CREATE INDEX idx_accounts_identity
 CREATE INDEX idx_accounts_provider ON accounts (provider, enabled);
 
 -- ---------------------------------------------------------------------------
--- instances：实例（阿里云 1 台 ECS / AWS 光帆 N 台）
+-- instances：实例（每个配置对应 1 台实例）
 --
 -- spot / keep_alive / stop_mode / schedule_* 只对 capabilities.scheduled_power
 -- 与 spot_keep_alive 为 true 的 Provider 有意义；写入路径由能力闸门拦截，

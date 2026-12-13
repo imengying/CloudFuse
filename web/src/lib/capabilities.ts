@@ -28,6 +28,7 @@ export interface Capabilities {
   /** 是否支持「一键换公网 IP」。 */
   ip_rotate: boolean
   period_label: string
+  quota_unit: 'GB' | 'TB'
 }
 
 /** 全部布尔能力字段（用于一致性断言与遍历）。 */
@@ -50,6 +51,7 @@ export const REQUIRED_CAPABILITY_KEYS = [
   ...CAPABILITY_BOOLEAN_KEYS,
   'quota_scope',
   'period_label',
+  'quota_unit',
 ] as const satisfies readonly (keyof Capabilities)[]
 
 /** 读取一个布尔能力。组件里只允许用这个函数判断能力。 */

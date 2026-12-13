@@ -25,12 +25,11 @@ export interface ThemePreferences {
 function normalize(value: unknown): ThemePreferences {
   const input = (value && typeof value === 'object' ? value : {}) as Partial<ThemePreferences>
   const mode = input.mode
-  // 旧版本可能存过别的值，一律回落到 system
   return { mode: mode === 'light' || mode === 'dark' ? mode : 'system' }
 }
 
 /** 读取已保存的偏好。localStorage 不可用时退回默认值。 */
-export function readPreferences(): ThemePreferences {
+function readPreferences(): ThemePreferences {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY)
     return normalize(raw ? JSON.parse(raw) : null)
@@ -40,7 +39,7 @@ export function readPreferences(): ThemePreferences {
 }
 
 /** 解析出实际生效的主题。 */
-export function resolveTheme(preferences: ThemePreferences, systemDark = systemPrefersDark()): Theme {
+function resolveTheme(preferences: ThemePreferences, systemDark = systemPrefersDark()): Theme {
   if (preferences.mode === 'light' || preferences.mode === 'dark') return preferences.mode
   return systemDark ? 'dark' : 'light'
 }

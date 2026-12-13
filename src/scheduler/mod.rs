@@ -203,19 +203,19 @@ impl NotifyGate {
 // 通知渠道装配
 // ===========================================================================
 
-/// 从 D1 配置装配通知渠道（解密 Token）。任一步失败都视为未配置该渠道。
-pub async fn channels_from_env(env: &worker::Env) -> worker::Result<Channels> {
-    let db = Db::new(env);
+/// 从已加载的 `settings` 映射装配通知渠道（0 额外 D1 查询）。
+pub fn channels_from_map(
+    env: &worker::Env,
+    settings: &HashMap<String, String>,
+) -> worker::Result<Channels> {
     let crypto = crate::crypto::Crypto::new(
         crate::crypto::MasterKey::from_env(env)
             .map_err(|e| worker::Error::RustError(e.to_string()))?,
     );
     let mut channels = Channels::default();
 
-    if let Some(raw) = db
-        .get_setting(crate::models::setting_key::TELEGRAM)
-        .await?
-        && let Ok(config) = serde_json::from_str::<crate::models::TelegramConfig>(&raw)
+    if let Some(raw) = settings.get(crate::models::setting_key::TELEGRAM)
+        && let Ok(config) = serde_json::from_str::<crate::models::TelegramConfig>(raw)
         && config.enabled
         && let (Some(token_enc), Some(chat_id)) = (config.token_enc.as_deref(), config.chat_id)
         && let Some(token) =
@@ -224,10 +224,8 @@ pub async fn channels_from_env(env: &worker::Env) -> worker::Result<Channels> {
         channels.telegram = Some(crate::notifier::TelegramChannel { token, chat_id });
     }
 
-    if let Some(raw) = db
-        .get_setting(crate::models::setting_key::BARK)
-        .await?
-        && let Ok(config) = serde_json::from_str::<crate::models::BarkConfig>(&raw)
+    if let Some(raw) = settings.get(crate::models::setting_key::BARK)
+        && let Ok(config) = serde_json::from_str::<crate::models::BarkConfig>(raw)
         && config.enabled
         && let Some(device_key_enc) = config.device_key_enc.as_deref()
         && let Some(device_key) =
@@ -242,6 +240,12 @@ pub async fn channels_from_env(env: &worker::Env) -> worker::Result<Channels> {
     }
 
     Ok(channels)
+}
+
+/// 从 D1 配置装配通知渠道（解密 Token）。任一步失败都视为未配置该渠道。
+pub async fn channels_from_env(env: &worker::Env) -> worker::Result<Channels> {
+    let settings = Db::new(env).get_settings_map().await?;
+    channels_from_map(env, &settings)
 }
 
 // ===========================================================================
@@ -918,6 +922,12 @@ async fn reconcile_dns_record(
                 }
             }
         }
+        if state.desired_state == DesiredState::Withdrawn
+            && state.published_ip.is_none()
+            && state.last_error.is_none()
+        {
+            return Ok(None);
+        }
         state.published_ip = None;
         state.desired_state = DesiredState::Withdrawn;
         state.last_error = None;
@@ -928,8 +938,16 @@ async fn reconcile_dns_record(
         return Ok(None);
     };
 
-    // 已发布且 IP 一致 → 无需调用
-    if state.record_id.is_some() && state.published_ip.as_deref() == Some(ip) {
+    // 已发布且 IP 一致（IPv6 大小写无关，Lightsail 停机重启后 IPv6 固定不变）→ 零 Cloudflare 请求、零无效 D1 写
+    if state.record_id.is_some()
+        && state
+            .published_ip
+            .as_deref()
+            .is_some_and(|published| published.eq_ignore_ascii_case(ip))
+    {
+        if state.desired_state == DesiredState::Published && state.last_error.is_none() {
+            return Ok(None);
+        }
         state.desired_state = DesiredState::Published;
         state.last_error = None;
         state.updated_at = now;
@@ -1101,9 +1119,10 @@ pub async fn reconcile_account_dns(
     if !runtime.capabilities.dns_linkage {
         return Ok(0);
     }
-    let rules = db.list_quota_rules(account.id).await.map_err(|e| e.to_string())?;
-    let usage = db.list_usage(account.id).await.map_err(|e| e.to_string())?;
-    let instances = db.list_instances(account.id).await.map_err(|e| e.to_string())?;
+    let (rules, usage, instances) = db
+        .load_account_dns_context(account.id)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut changed = 0usize;
 
     for instance in &instances {
@@ -1115,7 +1134,7 @@ pub async fn reconcile_account_dns(
             .find(|rule| rule.scope == scope.as_str() && rule.subject == subject);
 
         let Some((group, label)) =
-            load_dns_binding(db, runtime.provider, account.id, scope, &subject).await
+            resolve_dns_binding(db, runtime.provider, rule, &subject).await
         else {
             match withdraw_disabled_dns_if_any(db, crypto, account.id, scope, &subject).await {
                 Ok(Some(msg)) => {
@@ -1824,14 +1843,14 @@ pub async fn check_collection_health(
 /// 读取某个主体的 DNS 绑定（分组 + 记录名）。
 ///
 /// 未开启、未选分组、或分组不完整时返回 `None` —— 调用方据此跳过联动或清理旧记录。
-pub async fn load_dns_binding(
+/// 根据已加载的配额规则解析 DDNS 分组与记录名（避免重复查询 `quota_rules`）。
+async fn resolve_dns_binding(
     db: &Db,
     provider: ProviderId,
-    account_id: i64,
-    scope: QuotaScope,
+    rule: Option<&QuotaRuleRow>,
     subject: &str,
 ) -> Option<(DnsGroup, String)> {
-    let rule = db.get_quota_rule(account_id, scope, subject).await.ok()??;
+    let rule = rule?;
     if !rule.dns_on() {
         return None;
     }

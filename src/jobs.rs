@@ -377,23 +377,56 @@ pub async fn execute(
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "实例不存在".to_string())?;
 
+                if instance.static_ip != 0 {
+                    return Err("实例已绑定静态 IP，不支持通过停机重启更换公网 IP".into());
+                }
+                if crate::scheduler::is_threshold_stop_blocked(
+                    &db,
+                    runtime.provider,
+                    *account_id,
+                    instance_key,
+                    &instance.region,
+                )
+                .await
+                {
+                    return Err(
+                        "本账期已触发流量熔断停机，禁止通过换 IP 重启实例；请调高或关闭阈值并刷新"
+                            .into(),
+                    );
+                }
+
                 let rotated = runtime
                     .client
                     .rotate_ip(instance_key, &instance.region)
                     .await
                     .map_err(|e| e.short())?;
 
+                let now = now_ms();
                 let _ = db
                     .update_instance_ip(
                         *account_id,
                         instance_key,
                         rotated.new_ip.as_deref(),
-                        true,
-                        now_ms(),
+                        false,
+                        now,
+                    )
+                    .await;
+                let next_status = if rotated.new_ip.is_some() {
+                    crate::provider::InstanceStatus::Running
+                } else {
+                    crate::provider::InstanceStatus::Starting
+                };
+                let _ = db
+                    .set_instance_status(
+                        *account_id,
+                        instance_key,
+                        crate::db::status_key(&next_status),
+                        rotated.new_ip.is_none().then_some(now + 180_000),
+                        now,
                     )
                     .await;
 
-                // 换完 IP 立即同步 DDNS（如果拿到了新 IP），避免等待 5 分钟 Cron
+                // 换完动态 IPv4 立即同步 DDNS（A 记录切到新 IPv4，固定 IPv6 的 AAAA 保持不动零请求）
                 let mut dns_note = None;
                 if rotated.new_ip.is_some() && runtime.capabilities.dns_linkage {
                     let mut dns_report = crate::scheduler::CronReport::default();
@@ -415,13 +448,10 @@ pub async fn execute(
                 let mut summary = format!(
                     "已更换公网 IP：{} → {}",
                     rotated.old_ip.as_deref().unwrap_or("无"),
-                    rotated.new_ip.as_deref().unwrap_or("（实例刷新后可见）"),
+                    rotated.new_ip.as_deref().unwrap_or("（启动中，稍后自动刷新）"),
                 );
                 if let Some(note) = dns_note {
                     summary.push_str(&format!("；{note}"));
-                }
-                if let Some(warn) = &rotated.release_warning {
-                    summary.push_str(&format!("；⚠️ {warn}"));
                 }
 
                 let _ = db

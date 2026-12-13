@@ -34,7 +34,7 @@ use worker::{Headers, Method, Request, RequestInit};
 
 use super::{
     BillingPeriod, DiscoverOutcome, InstanceDescriptor, InstanceStatus, LedgerEntry, PowerAction,
-    ProviderError, QuotaScope, RotatedIp, StaticIp, UsageReading,
+    ProviderError, QuotaScope, RotatedIp, UsageReading,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -680,82 +680,36 @@ impl LightsailClient {
         }
     }
 
-    /// 读取区域内全部静态 IP（含未绑定的）。
+    /// 更换动态公网 IPv4：按 AWS Lightsail 官方机制「停机 → 等待停止 → 启动 → 读取新 IPv4」。
     ///
-    /// 配额统计必须算上未绑定的：它们照样占配额、照样计费。
-    async fn list_all_static_ips(&self, region: &str) -> Result<Vec<StaticIp>, ProviderError> {
-        let mut out = Vec::new();
-        let mut page_token: Option<String> = None;
-        for _ in 0..10 {
-            let body = match &page_token {
-                Some(token) => json!({ "pageToken": token }).to_string(),
-                None => "{}".to_string(),
-            };
-            let value = self.call(region, "GetStaticIps", &body).await?;
-            for item in value.get("staticIps").and_then(Value::as_array).into_iter().flatten() {
-                let Some(name) = item.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                if name.is_empty() {
-                    continue;
-                }
-                let attached = item.get("isAttached").and_then(Value::as_bool).unwrap_or(false);
-                out.push(StaticIp {
-                    name: name.to_string(),
-                    ip_address: item
-                        .get("ipAddress")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    attached_to: attached
-                        .then(|| item.get("attachedTo").and_then(Value::as_str))
-                        .flatten()
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string),
-                });
-            }
-            match value.get("nextPageToken").and_then(Value::as_str) {
-                Some(token) if !token.is_empty() && Some(token) != page_token.as_deref() => {
-                    page_token = Some(token.to_string());
-                }
-                _ => break,
-            }
-        }
-        Ok(out)
-    }
-
-    /// 更换公网 IP：分配新静态 IP → 解绑旧 → 绑定新 → 释放旧。
-    ///
-    /// **顺序不能变**：先分配再解绑，否则中间会出现实例没有公网 IP 的窗口。
-    ///
-    /// 失败必须回滚：新分配的静态 IP 不绑定也会**继续计费**，所以任何一步失败
-    /// 都要释放新 IP，并在旧静态 IP 已被解绑的情况下尝试重新绑回旧 IP。
-    /// 释放旧 IP 失败则只告警不中断，但必须通过 `release_warning` 告知用户。
+    /// * 已绑定静态 IP（`isStaticIp == true`）的实例停机重启不会换 IP，直接拒绝；
+    /// * Lightsail 实例的 IPv6 地址在停机/启动后保持不变，无需更换 AAAA 解析；
+    /// * 轮询间隔 `[100ms, 1s, 3s, 5s...]` 兼顾单测速度与 Cloudflare Free 50 子请求上限（最坏 29 次）。
     pub async fn rotate_ip(
         &self,
         instance_key: &str,
         region: &str,
     ) -> Result<RotatedIp, ProviderError> {
+        const POLL_DELAYS_MS: &[u64] = &[
+            100, 1_000, 3_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000,
+        ];
         // 发往 AWS 的一律是真实 instanceName；带区域前缀的 key 只用于本库主键
         let (_, instance_name) = split_key(instance_key);
+        let req_body = json!({ "instanceName": instance_name }).to_string();
 
-        // 旧静态 IP 的名称按需实时查；查询失败必须中止，避免盲目分配导致旧静态 IP 孤儿计费。
-        let old_static_ip_name = self
-            .list_all_static_ips(region)
-            .await?
-            .into_iter()
-            .find(|item| item.attached_to.as_deref() == Some(instance_name))
-            .map(|item| item.name);
-
-        // 读当前状态：过渡态或已终止实例不允许换 IP
-        let current = self
-            .call(
-                region,
-                "GetInstance",
-                &json!({ "instanceName": instance_name }).to_string(),
-            )
-            .await?;
+        let current = self.call(region, "GetInstance", &req_body).await?;
         let instance = current.get("instance").cloned().unwrap_or(Value::Null);
+        if instance
+            .get("isStaticIp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err(ProviderError::Api {
+                code: "StaticIpNotRotatable".into(),
+                message: "实例已绑定静态 IP，不支持通过停机重启更换公网 IP".into(),
+                http: 400,
+            });
+        }
         let state = instance
             .get("state")
             .and_then(|s| s.get("name"))
@@ -776,134 +730,59 @@ impl LightsailClient {
             .filter(|ip| !ip.is_empty())
             .map(str::to_string);
 
-        // 名称要唯一且合法（≤255 字符，不含冒号）
-        let ts = self.now() / 1000;
-        let suffix = format!("-sip-{ts}");
-        let max_prefix = 255usize.saturating_sub(suffix.len());
-        let prefix: String = instance_name.chars().take(max_prefix).collect();
-        let new_name = format!("{prefix}{suffix}");
-
-        // 分配失败时还没有任何资源被创建，无需回滚
-        self.call(region, "AllocateStaticIp", &json!({ "staticIpName": new_name }).to_string())
-            .await?;
-
-        let mut detached_old = false;
-        let result = self
-            .rotate_after_allocate(
-                region,
-                instance_name,
-                &new_name,
-                old_static_ip_name.as_deref(),
-                &mut detached_old,
-            )
-            .await;
-
-        if result.is_err() {
-            if let Err(cleanup) = self
-                .call(
-                    region,
-                    "ReleaseStaticIp",
-                    &json!({ "staticIpName": new_name }).to_string(),
-                )
-                .await
-            {
-                log_error!(
-                    "{}",
-                    json!({
-                        "event": "static_ip_rollback_failed",
-                        "static_ip_name": new_name,
-                        "error": cleanup.to_string(),
-                    })
-                );
+        // 1. 若仍在运行，先停机并等待彻底变为 stopped（否则 StartInstance 会报状态冲突）
+        if state != "stopped" {
+            self.call(region, "StopInstance", &req_body).await?;
+            let mut stopped = false;
+            for &delay_ms in POLL_DELAYS_MS {
+                crate::runtime::sleep(delay_ms).await;
+                if let Ok(resp) = self.call(region, "GetInstance", &req_body).await {
+                    let s = resp
+                        .get("instance")
+                        .and_then(|i| i.get("state"))
+                        .and_then(|st| st.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if s == "stopped" {
+                        stopped = true;
+                        break;
+                    }
+                }
             }
-            // 若旧静态 IP 已解绑但新 IP 绑定失败，尽力把旧 IP 绑回避免孤儿计费与断网
-            if detached_old
-                && let Some(old) = old_static_ip_name.as_deref().filter(|s| !s.is_empty())
-                && let Err(reattach) = self
-                    .call(
-                        region,
-                        "AttachStaticIp",
-                        &json!({ "staticIpName": old, "instanceName": instance_name }).to_string(),
-                    )
-                    .await
-            {
-                log_error!(
-                    "{}",
-                    json!({
-                        "event": "static_ip_reattach_rollback_failed",
-                        "static_ip_name": old,
-                        "instance": instance_name,
-                        "error": reattach.to_string(),
-                    })
-                );
+            if !stopped {
+                return Err(ProviderError::Busy(
+                    "停机等待超时，实例仍在停止中，请稍后手动启动或重试".into(),
+                ));
             }
         }
 
-        let (new_ip, release_warning) = result?;
-        Ok(RotatedIp {
-            old_ip,
-            new_ip,
-            static_ip_name: new_name,
-            release_warning,
-        })
-    }
-
-    /// 分配新 IP 之后的步骤。单独拆出来是为了让调用方统一做回滚。
-    async fn rotate_after_allocate(
-        &self,
-        region: &str,
-        instance_name: &str,
-        new_name: &str,
-        old_static_ip_name: Option<&str>,
-        detached_old: &mut bool,
-    ) -> Result<(Option<String>, Option<String>), ProviderError> {
-        if let Some(old) = old_static_ip_name.filter(|name| !name.is_empty()) {
-            self.call(region, "DetachStaticIp", &json!({ "staticIpName": old }).to_string())
-                .await?;
-            *detached_old = true;
-        }
-        self.call(
-            region,
-            "AttachStaticIp",
-            &json!({ "staticIpName": new_name, "instanceName": instance_name }).to_string(),
-        )
-        .await?;
-
-        // 释放旧 IP 失败不影响成败：实例已经用上新 IP，但必须显式提醒用户手动释放。
-        let mut release_warning = None;
-        if let Some(old) = old_static_ip_name.filter(|name| !name.is_empty())
-            && let Err(err) = self
-                .call(region, "ReleaseStaticIp", &json!({ "staticIpName": old }).to_string())
-                .await
-        {
-            let msg = err.short();
-            log_warn!(
-                "{}",
-                json!({
-                    "event": "static_ip_release_failed",
-                    "static_ip_name": old,
-                    "error": msg,
-                })
-            );
-            release_warning = Some(format!("旧静态 IP「{old}」释放失败，仍在计费，请手动处理（{msg}）"));
+        // 2. 重新启动以触发 Lightsail 分配新动态公网 IPv4（IPv6 保持不变）
+        self.call(region, "StartInstance", &req_body).await?;
+        let mut new_ip = None;
+        for &delay_ms in POLL_DELAYS_MS {
+            crate::runtime::sleep(delay_ms).await;
+            if let Ok(resp) = self.call(region, "GetInstance", &req_body).await {
+                let inst = resp.get("instance");
+                let s = inst
+                    .and_then(|i| i.get("state"))
+                    .and_then(|st| st.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let ip = inst
+                    .and_then(|i| i.get("publicIpAddress"))
+                    .and_then(Value::as_str)
+                    .filter(|ip| !ip.is_empty())
+                    .map(str::to_string);
+                if s == "running" && ip.is_some() {
+                    new_ip = ip;
+                    break;
+                }
+            }
         }
 
-        let refreshed = self
-            .call(
-                region,
-                "GetInstance",
-                &json!({ "instanceName": instance_name }).to_string(),
-            )
-            .await
-            .ok();
-        let new_ip = refreshed
-            .as_ref()
-            .and_then(|value| value.get("instance"))
-            .and_then(|instance| instance.get("publicIpAddress"))
-            .and_then(Value::as_str)
-            .filter(|ip| !ip.is_empty())
-            .map(str::to_string);
-        Ok((new_ip, release_warning))
+        Ok(RotatedIp { old_ip, new_ip })
     }
 
     /// 电源操作：开机 / 停机。
@@ -1278,8 +1157,7 @@ pub fn compose_key(region: &str, name: &str) -> String {
 ///
 /// 区域名与实例名本身都不含冒号（AWS 的区域标识是 `us-east-1` 这种形式，
 /// 实例名只允许字母数字与连字符），所以按第一个冒号切分是安全的。
-/// 传入不带区域前缀的裸名字时，区域返回 `None` —— 兼容历史数据与
-/// `monitored_instances` 里的旧写法。
+/// 传入不带区域前缀的裸名字时，区域返回 `None`。
 pub fn split_key(key: &str) -> (Option<&str>, &str) {
     match key.split_once(':') {
         Some((region, name)) if !region.is_empty() && !name.is_empty() => (Some(region), name),
@@ -1906,8 +1784,8 @@ mod tests {
         // 内置 bundle 表推导出额度
         assert_eq!(
             instance.monthly_quota_bytes,
-            Some(1_000_000_000_000),
-            "nano 套餐 1 TB"
+            Some(1_024_000_000_000),
+            "nano 套餐 1 TB = 1024 GB"
         );
     }
 
