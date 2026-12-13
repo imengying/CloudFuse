@@ -30,7 +30,7 @@ use crate::collector::{
 use std::collections::HashMap;
 
 use crate::db::Db;
-use crate::dns::{CloudflareDns, DesiredState, DnsGroup, DnsRecordState};
+use crate::dns::{CloudflareDns, DesiredState, DnsGroup, DnsRecordMode, DnsRecordState, RecordType};
 use crate::models::{
     self,
     AccountRow, DailyReportConfig, InstanceRow, QuotaRuleRow, UsageCurrentRow, now_ms,
@@ -684,7 +684,7 @@ async fn stop_for_rule(
     result
 }
 
-/// 阈值触发的 DNS 摘除。
+/// 阈值触发的 DNS 摘除（同时摘除该主体的 A 与 AAAA 记录）。
 async fn withdraw_dns(
     db: &Db,
     crypto: &crate::crypto::Crypto,
@@ -699,45 +699,46 @@ async fn withdraw_dns(
     };
     let token = decrypt_dns_token(crypto, &group)?;
     let name = group.record_name(&label);
-    let mut state = db
-        .get_dns_record(account_id, scope, subject)
-        .await
-        .map_err(|e| e.to_string())?
-        .unwrap_or_else(|| DnsRecordState::new(group.id, &group.zone_id, &name));
-
-    let removed = if let Some(record_id) = state.record_id.clone() {
-        let zone = if state.zone_id.is_empty() {
-            group.zone_id.as_str()
-        } else {
-            state.zone_id.as_str()
-        };
-        let client = CloudflareDns {
-            zone_id: zone,
-            token: &token,
-        };
-        client.delete(&record_id).await?;
-        state.record_id = None;
-        state.published_ip = None;
-        true
-    } else {
-        false
-    };
-    state.desired_state = DesiredState::Withdrawn;
-    state.pending_ip = None;
-    state.last_error = None;
-    state.updated_at = now_ms();
-    db.save_dns_record(account_id, scope, subject, &state)
+    let existing = db
+        .list_dns_records_for_subject(account_id, scope, subject)
         .await
         .map_err(|e| e.to_string())?;
 
-    Ok(if removed {
-        format!("已摘除 DNS 记录 {name}")
-    } else {
+    let mut removed_types: Vec<&'static str> = Vec::new();
+    let now = now_ms();
+    for (record_type, mut state) in existing {
+        if let Some(record_id) = state.record_id.clone() {
+            let zone = if state.zone_id.is_empty() {
+                group.zone_id.as_str()
+            } else {
+                state.zone_id.as_str()
+            };
+            let client = CloudflareDns {
+                zone_id: zone,
+                token: &token,
+            };
+            client.delete(&record_id).await?;
+            state.record_id = None;
+            state.published_ip = None;
+            removed_types.push(record_type.as_str());
+        }
+        state.desired_state = DesiredState::Withdrawn;
+        state.pending_ip = None;
+        state.last_error = None;
+        state.updated_at = now;
+        db.save_dns_record(account_id, scope, subject, record_type, &state)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(if removed_types.is_empty() {
         "DNS 记录本就不存在".to_string()
+    } else {
+        format!("已摘除 DNS 记录 {name}（{}）", removed_types.join(" / "))
     })
 }
 
-/// 删除账号前清理该账号下所有已发布的 Cloudflare A 记录。
+/// 删除账号前清理该账号下所有已发布的 Cloudflare A / AAAA 记录。
 pub async fn withdraw_all_account_dns_before_delete(
     db: &Db,
     crypto: &crate::crypto::Crypto,
@@ -748,7 +749,7 @@ pub async fn withdraw_all_account_dns_before_delete(
         .await
         .map_err(|e| e.to_string())?;
     let mut removed = 0usize;
-    for (scope, subject, mut state) in records {
+    for (scope, subject, record_type, mut state) in records {
         let Some(record_id) = state.record_id.clone() else {
             continue;
         };
@@ -779,7 +780,9 @@ pub async fn withdraw_all_account_dns_before_delete(
         state.desired_state = DesiredState::Withdrawn;
         state.last_error = None;
         state.updated_at = now_ms();
-        let _ = db.save_dns_record(account_id, scope, &subject, &state).await;
+        let _ = db
+            .save_dns_record(account_id, scope, &subject, record_type, &state)
+            .await;
         removed += 1;
     }
     Ok(removed)
@@ -881,12 +884,16 @@ pub fn dns_wants_published(
     let Some(rule) = rule else {
         return false;
     };
-    if !rule.dns_on() || instance.public_ip.is_none() {
+    let mode = rule.dns_mode();
+    let has_v4 = mode.includes(RecordType::A)
+        && instance.public_ip.as_deref().is_some_and(|ip| !ip.is_empty());
+    let has_v6 = mode.includes(RecordType::Aaaa)
+        && instance.public_ipv6.as_deref().is_some_and(|ip| !ip.is_empty());
+    if !rule.dns_on() || (!has_v4 && !has_v6) {
         return false;
     }
 
-    // 超限判定对所有厂商都生效：即使光帆现在支持停机，
-    // 「不关机、只把流量挡在门外」仍然是用户会选的一种策略。
+    // 超限判定对所有厂商都生效：「不关机、只摘除 DNS（A + AAAA）」是完整熔断手段。
     let over_limit = usage.is_some_and(|usage| {
         usage.threshold_fired_this_period()
             && rule.threshold_bytes > 0
@@ -896,8 +903,7 @@ pub fn dns_wants_published(
         return false;
     }
 
-    // 未超限时，只有「实例确实在跑」才发布记录 ——
-    // 光帆停机后 IPv4 会失效，指向它的 A 记录只会把流量打成黑洞。
+    // 未超限时，只有「实例确实在跑」才发布记录
     if caps.instance_power {
         instance.status_enum().is_running()
     } else {
@@ -905,29 +911,35 @@ pub fn dns_wants_published(
     }
 }
 
-/// 把 Cloudflare 侧收敛到期望状态。已收敛时**不产生任何调用**。
+/// 把单条记录类型（`A` 或 `AAAA`）在 Cloudflare 侧收敛到期望状态。
 ///
-/// 支持 `QuotaScope::Account`（阿里云 CDT）与 `QuotaScope::Instance`（AWS 光帆）两种粒度。
+/// 返回 `Ok(Some(说明))` 表示产生了实际变更，`Ok(None)` 表示已收敛无需调用。
 #[allow(clippy::too_many_arguments)]
-pub async fn reconcile_dns(
+async fn reconcile_dns_record(
     db: &Db,
     crypto: &crate::crypto::Crypto,
     account_id: i64,
     scope: QuotaScope,
     subject: &str,
-    instance: &InstanceRow,
-    want_published: bool,
+    record_type: RecordType,
+    target_ip: Option<&str>,
     group: &DnsGroup,
     label: &str,
     token: &str,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let expected_name = group.record_name(label);
+    let rtype = record_type.as_str();
     let now = now_ms();
 
     let existing = db
-        .get_dns_record(account_id, scope, subject)
+        .get_dns_record(account_id, scope, subject, record_type)
         .await
         .map_err(|e| e.to_string())?;
+
+    // 从未发布且当前也不需要该记录类型（例如纯 IPv4 实例的 AAAA 或纯 IPv6 实例的 A）：零调用零写入
+    if target_ip.is_none() && existing.as_ref().is_none_or(|s| s.record_id.is_none()) {
+        return Ok(None);
+    }
 
     // 换了分组、改了分组 Zone/后缀或改了记录名：必须先在**旧 Zone**里把旧记录删掉。
     let mut state = match existing {
@@ -969,123 +981,148 @@ pub async fn reconcile_dns(
         token,
     };
 
-    if !want_published {
+    let Some(ip) = target_ip else {
         if let Some(record_id) = state.record_id.clone() {
             match client.delete(&record_id).await {
                 Ok(()) => {
                     state.record_id = None;
                     state.published_ip = None;
+                    state.pending_ip = None;
                     state.desired_state = DesiredState::Withdrawn;
                     state.last_error = None;
                     state.updated_at = now;
-                    db.save_dns_record(account_id, scope, subject, &state)
+                    db.save_dns_record(account_id, scope, subject, record_type, &state)
                         .await
                         .map_err(|e| e.to_string())?;
-                    Ok("DNS 已摘除".into())
+                    return Ok(Some(format!("DNS {rtype} 已摘除")));
                 }
                 Err(err) => {
                     // 保留 record_id，否则下次会漏删
                     state.last_error = Some(err.clone());
                     state.updated_at = now;
-                    let _ = db.save_dns_record(account_id, scope, subject, &state).await;
+                    let _ = db
+                        .save_dns_record(account_id, scope, subject, record_type, &state)
+                        .await;
+                    return Err(err);
+                }
+            }
+        }
+        state.published_ip = None;
+        state.desired_state = DesiredState::Withdrawn;
+        state.last_error = None;
+        state.updated_at = now;
+        let _ = db
+            .save_dns_record(account_id, scope, subject, record_type, &state)
+            .await;
+        return Ok(None);
+    };
+
+    // 已发布且 IP 一致 → 无需调用
+    if state.record_id.is_some() && state.published_ip.as_deref() == Some(ip) {
+        state.desired_state = DesiredState::Published;
+        state.last_error = None;
+        state.updated_at = now;
+        let _ = db
+            .save_dns_record(account_id, scope, subject, record_type, &state)
+            .await;
+        return Ok(None);
+    }
+
+    match client.find_by_name(record_type, &state.name).await {
+        Ok(records) => {
+            // 优先认领 IP 完全一致的既有记录（IPv6 做大小写无关比较）
+            let exact: Vec<_> = records
+                .iter()
+                .filter(|r| r.content.eq_ignore_ascii_case(ip))
+                .collect();
+            if exact.len() > 1 {
+                let err = format!(
+                    "同一域名和 IP 存在多条 {rtype} 记录，请先在 Cloudflare 清理重复记录"
+                );
+                state.last_error = Some(err.clone());
+                state.updated_at = now;
+                let _ = db
+                    .save_dns_record(account_id, scope, subject, record_type, &state)
+                    .await;
+                return Err(err);
+            }
+            if let Some(record) = exact.first() {
+                state.record_id = Some(record.id.clone());
+                state.published_ip = Some(ip.to_string());
+                state.pending_ip = None;
+                state.last_error = None;
+                state.desired_state = DesiredState::Published;
+                state.updated_at = now;
+                if record.needs_update {
+                    client
+                        .normalize(record_type, &record.id, &state.name, ip)
+                        .await?;
+                }
+                let _ = db
+                    .save_dns_record(account_id, scope, subject, record_type, &state)
+                    .await;
+                return Ok(Some(format!("DNS {rtype} 已发布 {ip}")));
+            }
+
+            // 已有旧 IP 记录时直接原位 PATCH，避免重复 POST 出多条记录
+            let update_id = state.record_id.clone().or_else(|| {
+                (records.len() == 1).then(|| records[0].id.clone())
+            });
+            if update_id.is_none() && records.len() > 1 {
+                let err = format!(
+                    "该域名已存在多条不同 IP 的 {rtype} 记录，请先在 Cloudflare 清理或改用独立记录名"
+                );
+                state.last_error = Some(err.clone());
+                state.updated_at = now;
+                let _ = db
+                    .save_dns_record(account_id, scope, subject, record_type, &state)
+                    .await;
+                return Err(err);
+            }
+
+            state.pending_ip = Some(ip.to_string());
+            state.updated_at = now;
+            let _ = db
+                .save_dns_record(account_id, scope, subject, record_type, &state)
+                .await;
+            match client
+                .publish(record_type, update_id.as_deref(), &state.name, ip)
+                .await
+            {
+                Ok(id) => {
+                    state.record_id = Some(id);
+                    state.published_ip = Some(ip.to_string());
+                    state.pending_ip = None;
+                    state.desired_state = DesiredState::Published;
+                    state.last_error = None;
+                    state.updated_at = now_ms();
+                    let _ = db
+                        .save_dns_record(account_id, scope, subject, record_type, &state)
+                        .await;
+                    Ok(Some(format!("DNS {rtype} 已发布 {ip}")))
+                }
+                Err(err) => {
+                    state.last_error = Some(err.clone());
+                    state.updated_at = now_ms();
+                    let _ = db
+                        .save_dns_record(account_id, scope, subject, record_type, &state)
+                        .await;
                     Err(err)
                 }
             }
-        } else {
-            state.published_ip = None;
-            state.desired_state = DesiredState::Withdrawn;
-            state.last_error = None;
-            state.updated_at = now;
-            let _ = db.save_dns_record(account_id, scope, subject, &state).await;
-            Ok("DNS 已摘除".into())
         }
-    } else {
-        let Some(ip) = instance.public_ip.clone().filter(|ip| !ip.is_empty()) else {
-            state.last_error = Some("实例没有公网 IPv4".into());
+        Err(err) => {
+            state.last_error = Some(err.clone());
             state.updated_at = now;
-            let _ = db.save_dns_record(account_id, scope, subject, &state).await;
-            return Ok("实例没有公网 IPv4".into());
-        };
-
-        // 已发布且 IP 一致 → 无需调用
-        if state.record_id.is_some() && state.published_ip.as_deref() == Some(ip.as_str()) {
-            state.desired_state = DesiredState::Published;
-            state.last_error = None;
-            state.updated_at = now;
-            let _ = db.save_dns_record(account_id, scope, subject, &state).await;
-            return Ok("DNS 已是最新".into());
-        }
-
-        match client.find_by_name(&state.name).await {
-            Ok(records) => {
-                // 优先认领 IP 完全一致的既有记录
-                let exact: Vec<_> = records.iter().filter(|r| r.content == ip).collect();
-                if exact.len() > 1 {
-                    let err = "同一域名和 IP 存在多条 A 记录，请先在 Cloudflare 清理重复记录".to_string();
-                    state.last_error = Some(err.clone());
-                    state.updated_at = now;
-                    let _ = db.save_dns_record(account_id, scope, subject, &state).await;
-                    return Err(err);
-                }
-                if let Some(record) = exact.first() {
-                    state.record_id = Some(record.id.clone());
-                    state.published_ip = Some(ip.clone());
-                    state.pending_ip = None;
-                    state.last_error = None;
-                    state.desired_state = DesiredState::Published;
-                    state.updated_at = now;
-                    if record.needs_update {
-                        client.normalize(&record.id, &state.name, &ip).await?;
-                    }
-                    let _ = db.save_dns_record(account_id, scope, subject, &state).await;
-                    return Ok(format!("DNS 已发布 {ip}"));
-                }
-
-                // 已有旧 IP 记录时直接原位 PATCH，避免重复 POST 出多条 A 记录
-                let update_id = state.record_id.clone().or_else(|| {
-                    (records.len() == 1).then(|| records[0].id.clone())
-                });
-                if update_id.is_none() && records.len() > 1 {
-                    let err = "该域名已存在多条不同 IP 的 A 记录，请先在 Cloudflare 清理或改用独立记录名".to_string();
-                    state.last_error = Some(err.clone());
-                    state.updated_at = now;
-                    let _ = db.save_dns_record(account_id, scope, subject, &state).await;
-                    return Err(err);
-                }
-
-                state.pending_ip = Some(ip.clone());
-                state.updated_at = now;
-                let _ = db.save_dns_record(account_id, scope, subject, &state).await;
-                match client.publish(update_id.as_deref(), &state.name, &ip).await {
-                    Ok(id) => {
-                        state.record_id = Some(id);
-                        state.published_ip = Some(ip.clone());
-                        state.pending_ip = None;
-                        state.desired_state = DesiredState::Published;
-                        state.last_error = None;
-                        state.updated_at = now_ms();
-                        let _ = db.save_dns_record(account_id, scope, subject, &state).await;
-                        Ok(format!("DNS 已发布 {ip}"))
-                    }
-                    Err(err) => {
-                        state.last_error = Some(err.clone());
-                        state.updated_at = now_ms();
-                        let _ = db.save_dns_record(account_id, scope, subject, &state).await;
-                        Err(err)
-                    }
-                }
-            }
-            Err(err) => {
-                state.last_error = Some(err.clone());
-                state.updated_at = now;
-                let _ = db.save_dns_record(account_id, scope, subject, &state).await;
-                Err(err)
-            }
+            let _ = db
+                .save_dns_record(account_id, scope, subject, record_type, &state)
+                .await;
+            Err(err)
         }
     }
 }
 
-/// 若主体已关闭 DDNS 或解绑分组，但 `dns_records` 里仍有已发布记录，则自动摘除。
+/// 若主体已关闭 DDNS 或解绑分组，但 `dns_records` 里仍有已发布 A / AAAA 记录，则全部自动摘除。
 async fn withdraw_disabled_dns_if_any(
     db: &Db,
     crypto: &crate::crypto::Crypto,
@@ -1093,51 +1130,56 @@ async fn withdraw_disabled_dns_if_any(
     scope: QuotaScope,
     subject: &str,
 ) -> Result<Option<String>, String> {
-    let Some(mut state) = db
-        .get_dns_record(account_id, scope, subject)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
-    let Some(record_id) = state.record_id.clone() else {
-        return Ok(None);
-    };
-    let Some(group_id) = state.group_id else {
-        return Ok(None);
-    };
-    let Some(group) = db
-        .get_dns_group(group_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
-    let token = decrypt_dns_token(crypto, &group)?;
-    let zone = if state.zone_id.is_empty() {
-        group.zone_id.as_str()
-    } else {
-        state.zone_id.as_str()
-    };
-    let client = CloudflareDns {
-        zone_id: zone,
-        token: &token,
-    };
-    client.delete(&record_id).await?;
-    let name = state.name.clone();
-    state.record_id = None;
-    state.published_ip = None;
-    state.pending_ip = None;
-    state.desired_state = DesiredState::Withdrawn;
-    state.last_error = None;
-    state.updated_at = now_ms();
-    db.save_dns_record(account_id, scope, subject, &state)
+    let records = db
+        .list_dns_records_for_subject(account_id, scope, subject)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(Some(format!("DDNS 已关闭，已摘除旧记录 {name}")))
+    let mut removed: Vec<String> = Vec::new();
+    for (record_type, mut state) in records {
+        let Some(record_id) = state.record_id.clone() else {
+            continue;
+        };
+        let Some(group_id) = state.group_id else {
+            continue;
+        };
+        let Some(group) = db
+            .get_dns_group(group_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let token = decrypt_dns_token(crypto, &group)?;
+        let zone = if state.zone_id.is_empty() {
+            group.zone_id.as_str()
+        } else {
+            state.zone_id.as_str()
+        };
+        let client = CloudflareDns {
+            zone_id: zone,
+            token: &token,
+        };
+        client.delete(&record_id).await?;
+        let label = format!("{}({})", state.name, record_type.as_str());
+        state.record_id = None;
+        state.published_ip = None;
+        state.pending_ip = None;
+        state.desired_state = DesiredState::Withdrawn;
+        state.last_error = None;
+        state.updated_at = now_ms();
+        db.save_dns_record(account_id, scope, subject, record_type, &state)
+            .await
+            .map_err(|e| e.to_string())?;
+        removed.push(label);
+    }
+    if removed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(format!("已摘除旧记录 {}", removed.join("、"))))
+    }
 }
 
-/// 统一收敛一个账号下全部实例的 DDNS（Cron / 手动刷新 / DnsSync / 换 IP 共用）。
+/// 统一收敛一个账号下全部实例的 DDNS（A 与 AAAA 双栈；Cron / 手动刷新 / DnsSync / 换 IP 共用）。
 pub async fn reconcile_account_dns(
     db: &Db,
     crypto: &crate::crypto::Crypto,
@@ -1164,7 +1206,6 @@ pub async fn reconcile_account_dns(
         let Some((group, label)) =
             load_dns_binding(db, runtime.provider, account.id, scope, &subject).await
         else {
-            // DDNS 关闭或未选分组时，清理先前可能已发布的 A 记录，避免留孤儿记录
             match withdraw_disabled_dns_if_any(db, crypto, account.id, scope, &subject).await {
                 Ok(Some(msg)) => {
                     changed += 1;
@@ -1192,52 +1233,76 @@ pub async fn reconcile_account_dns(
             .iter()
             .find(|row| row.scope == scope.as_str() && row.subject == subject);
         let want = dns_wants_published(&runtime.capabilities, instance, row, rule);
-        match reconcile_dns(
-            db,
-            crypto,
-            account.id,
-            scope,
-            &subject,
-            instance,
-            want,
-            &group,
-            &label,
-            &token,
-        )
-        .await
-        {
-            Ok(message) => {
-                if message != "DNS 已是最新" {
+        let mode = rule.map(QuotaRuleRow::dns_mode).unwrap_or(DnsRecordMode::Auto);
+
+        for record_type in RecordType::ALL {
+            let target_ip = if want && mode.includes(record_type) {
+                match record_type {
+                    RecordType::A => instance.public_ip.as_deref().filter(|s| !s.is_empty()),
+                    RecordType::Aaaa => instance.public_ipv6.as_deref().filter(|s| !s.is_empty()),
+                }
+            } else {
+                None
+            };
+            match reconcile_dns_record(
+                db,
+                crypto,
+                account.id,
+                scope,
+                &subject,
+                record_type,
+                target_ip,
+                &group,
+                &label,
+                &token,
+            )
+            .await
+            {
+                Ok(Some(message)) => {
                     changed += 1;
                     report
                         .notes
                         .push(format!("{}：{message}", instance.instance_key));
                 }
-            }
-            Err(err) => {
-                report.retry_needed = true;
-                report
-                    .notes
-                    .push(format!("{}：DNS {err}", instance.instance_key));
+                Ok(None) => {}
+                Err(err) => {
+                    report.retry_needed = true;
+                    report.notes.push(format!(
+                        "{}：DNS {} {err}",
+                        instance.instance_key,
+                        record_type.as_str()
+                    ));
+                }
             }
         }
     }
 
     // 若实例在云控制台被删除（或被移出监控范围）并已被 prune_instances 清理，
-    // 自动摘除它在 Cloudflare 残留的 A 记录，避免孤儿解析指向失效 IP。
+    // 自动摘除它在 Cloudflare 残留的 A / AAAA 记录，避免孤儿解析指向失效 IP。
     if runtime.capabilities.quota_scope == QuotaScope::Instance
         && let Ok(existing_records) = db.list_dns_records_full(account.id).await
     {
         let active_keys: std::collections::HashSet<&str> =
             instances.iter().map(|i| i.instance_key.as_str()).collect();
-        for (scope, subject, state) in existing_records {
-            if scope != QuotaScope::Instance
-                || state.record_id.is_none()
-                || active_keys.contains(subject.as_str())
+        let mut stale_subjects: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (scope, subject, _, state) in existing_records {
+            if scope == QuotaScope::Instance
+                && state.record_id.is_some()
+                && !active_keys.contains(subject.as_str())
             {
-                continue;
+                stale_subjects.insert(subject);
             }
-            match withdraw_disabled_dns_if_any(db, crypto, account.id, scope, &subject).await {
+        }
+        for subject in stale_subjects {
+            match withdraw_disabled_dns_if_any(
+                db,
+                crypto,
+                account.id,
+                QuotaScope::Instance,
+                &subject,
+            )
+            .await
+            {
                 Ok(Some(msg)) => {
                     changed += 1;
                     report.notes.push(format!("{subject}：实例已不存在，{msg}"));
@@ -2003,6 +2068,7 @@ mod tests {
             dns_enabled: if dns_on { 1 } else { 0 },
             dns_group_id: Some(1),
             dns_label: String::new(),
+            dns_record_type: "auto".into(),
             created_at: 0,
             updated_at: 0,
         }
@@ -2169,6 +2235,20 @@ mod tests {
             !dns_wants_published(&caps, &running, Some(&usage_row(1000, true)), Some(&rule)),
             "超限后必须摘除 DNS"
         );
+    }
+
+    #[test]
+    fn ipv6_only_instance_wants_dns_published() {
+        let caps = ProviderId::AwsLightsail.capabilities();
+        let mut inst = instance(InstanceStatus::Running, None, None);
+        inst.public_ip = None;
+        inst.public_ipv6 = Some("2600:1f18::9".into());
+        assert!(dns_wants_published(&caps, &inst, None, Some(&rule(true, 100))));
+
+        // 若策略强制仅 A，纯 IPv6 实例不发布
+        let mut v4_only = rule(true, 100);
+        v4_only.dns_record_type = "a".into();
+        assert!(!dns_wants_published(&caps, &inst, None, Some(&v4_only)));
     }
 
     #[test]

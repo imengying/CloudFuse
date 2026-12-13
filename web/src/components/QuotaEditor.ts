@@ -78,7 +78,7 @@ export function openQuotaEditor(
 
   // ---- DDNS ----
   const dnsToggle = can(provider.capabilities, 'dns_linkage')
-    ? toggle('开启 DDNS（Cloudflare A 记录）', target.dns_enabled)
+    ? toggle('开启 DDNS（Cloudflare A / AAAA 记录）', target.dns_enabled)
     : null
   const groupOptions = settings.dns_groups
     .filter((group) => group.configured)
@@ -86,6 +86,14 @@ export function openQuotaEditor(
   const groupSelect = selectInput(
     [{ value: '', label: groupOptions.length ? '请选择分组' : '尚无可用分组' }, ...groupOptions],
     target.dns_group_id !== null ? String(target.dns_group_id) : '',
+  )
+  const recordTypeSelect = selectInput(
+    [
+      { value: 'auto', label: '自动双栈（有 IPv4 发 A，有 IPv6 发 AAAA）' },
+      { value: 'a', label: '仅 IPv4（A 记录）' },
+      { value: 'aaaa', label: '仅 IPv6（AAAA 记录）' },
+    ],
+    target.dns_record_type || 'auto',
   )
   const fallbackLabel = defaultDnsLabel(target.subject)
   const labelInput = textInput(target.dns_label, {
@@ -97,6 +105,7 @@ export function openQuotaEditor(
     const wanted = dnsToggle?.querySelector('input')?.checked ?? false
     const group = settings.dns_groups.find((item) => String(item.id) === groupSelect.value)
     groupSelect.disabled = !wanted
+    recordTypeSelect.disabled = !wanted
     labelInput.disabled = !wanted
     if (!wanted) {
       dnsHint.textContent = '关闭时不会发布任何记录；已有记录会在保存并巡检后自动摘除。'
@@ -109,10 +118,17 @@ export function openQuotaEditor(
       return
     }
     const label = labelInput.value.trim() || fallbackLabel
-    dnsHint.textContent = `将发布为 ${label}.${group.suffix}（仅 DNS，TTL 300）`
+    const typeText =
+      recordTypeSelect.value === 'a'
+        ? '仅 A'
+        : recordTypeSelect.value === 'aaaa'
+          ? '仅 AAAA'
+          : 'A / AAAA'
+    dnsHint.textContent = `将发布为 ${label}.${group.suffix}（${typeText}，仅 DNS，TTL 300）`
   }
   dnsToggle?.querySelector('input')?.addEventListener('change', syncDnsUI)
   groupSelect.addEventListener('change', syncDnsUI)
+  recordTypeSelect.addEventListener('change', syncDnsUI)
   labelInput.addEventListener('input', syncDnsUI)
 
   const body = el(
@@ -137,6 +153,7 @@ export function openQuotaEditor(
     alertToggle,
     dnsToggle,
     dnsToggle ? field('DDNS 分组', groupSelect, '只能选设置里已建好的分组') : null,
+    dnsToggle ? field('记录类型', recordTypeSelect) : null,
     dnsToggle ? field('记录名', labelInput, `留空则使用「${fallbackLabel}」；完整域名为 <记录名>.<分组后缀>`) : null,
     dnsToggle ? dnsHint : null,
   )
@@ -190,6 +207,7 @@ export function openQuotaEditor(
       dns_enabled: dnsEnabled,
       dns_group_id: dnsEnabled ? groupId : null,
       dns_label: labelInput.value.trim(),
+      dns_record_type: recordTypeSelect.value as 'auto' | 'a' | 'aaaa',
     }
   }
 

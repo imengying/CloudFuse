@@ -138,6 +138,7 @@ export interface DnsInfo {
   group_name: string
   name: string
   published_ip: string | null
+  published_ipv6: string | null
   desired_state: string
   last_error: string | null
 }
@@ -185,6 +186,8 @@ export interface QuotaInfo {
   dns_group_id: number | null
   /** 记录名（不含分组后缀）；空串 = 按实例名派生。 */
   dns_label: string
+  /** 记录类型策略：`auto`（双栈）/ `a`（仅 IPv4）/ `aaaa`（仅 IPv6）。 */
+  dns_record_type: 'auto' | 'a' | 'aaaa'
   /** 实际会发布的完整域名；未选分组时为 null。 */
   dns_record_name: string | null
   threshold_fired: boolean
@@ -542,6 +545,7 @@ export const api = {
       dns_enabled: boolean
       dns_group_id?: number | null
       dns_label?: string
+      dns_record_type?: 'auto' | 'a' | 'aaaa'
       /** 只接受 GB，换算与校验在服务端完成。 */
       threshold_gb: number
       quota_override_gb?: number | null

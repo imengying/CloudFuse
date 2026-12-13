@@ -136,6 +136,9 @@ CREATE TABLE quota_rules (
   dns_group_id        INTEGER REFERENCES dns_groups (id) ON DELETE SET NULL,
   -- 记录名（不含分组域名）。空串 = 用实例名派生。
   dns_label           TEXT    NOT NULL DEFAULT '',
+  -- DDNS 记录类型：auto（自动双栈：有 v4 发 A，有 v6 发 AAAA）/ a（仅 IPv4）/ aaaa（仅 IPv6）
+  dns_record_type     TEXT    NOT NULL DEFAULT 'auto'
+    CHECK (dns_record_type IN ('auto', 'a', 'aaaa')),
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
   PRIMARY KEY (account_id, scope, subject)
@@ -241,25 +244,26 @@ CREATE TABLE dns_groups (
 CREATE UNIQUE INDEX idx_dns_groups_name ON dns_groups (name);
 
 -- ---------------------------------------------------------------------------
--- dns_records：每个 quota subject 对应一条 Cloudflare A 记录的收敛状态
+-- dns_records：每个 quota subject 对应 Cloudflare A / AAAA 记录的收敛状态
 -- Zone / Token 来自 dns_groups（每个主体绑定一个分组）。
 -- ---------------------------------------------------------------------------
 CREATE TABLE dns_records (
-  account_id   INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
-  scope        TEXT    NOT NULL CHECK (scope IN ('account', 'instance')),
-  subject      TEXT    NOT NULL DEFAULT '',
-  group_id     INTEGER REFERENCES dns_groups (id) ON DELETE SET NULL,
-  zone_id      TEXT    NOT NULL DEFAULT '',
-  name         TEXT    NOT NULL DEFAULT '',
-  record_id    TEXT,
-  published_ip TEXT,
-  desired_state TEXT   NOT NULL DEFAULT 'unknown'
+  account_id    INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  scope         TEXT    NOT NULL CHECK (scope IN ('account', 'instance')),
+  subject       TEXT    NOT NULL DEFAULT '',
+  record_type   TEXT    NOT NULL DEFAULT 'A' CHECK (record_type IN ('A', 'AAAA')),
+  group_id      INTEGER REFERENCES dns_groups (id) ON DELETE SET NULL,
+  zone_id       TEXT    NOT NULL DEFAULT '',
+  name          TEXT    NOT NULL DEFAULT '',
+  record_id     TEXT,
+  published_ip  TEXT,
+  desired_state TEXT    NOT NULL DEFAULT 'unknown'
     CHECK (desired_state IN ('unknown', 'published', 'withdrawn')),
-  pending_ip   TEXT,
-  missing_once INTEGER NOT NULL DEFAULT 0,
-  last_error   TEXT,
-  updated_at   INTEGER NOT NULL,
-  PRIMARY KEY (account_id, scope, subject)
+  pending_ip    TEXT,
+  missing_once  INTEGER NOT NULL DEFAULT 0,
+  last_error    TEXT,
+  updated_at    INTEGER NOT NULL,
+  PRIMARY KEY (account_id, scope, subject, record_type)
 );
 
 -- ---------------------------------------------------------------------------

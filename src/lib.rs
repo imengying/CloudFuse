@@ -442,6 +442,8 @@ struct QuotaOut {
     dns_group_id: Option<i64>,
     /// 记录名（不含分组后缀）；空串表示按实例名派生。
     dns_label: String,
+    /// 记录类型策略：`auto`（双栈）/ `a`（仅 IPv4）/ `aaaa`（仅 IPv6）。
+    dns_record_type: String,
     /// 实际会发布的完整域名（未选分组时为 `None`）。
     dns_record_name: Option<String>,
     threshold_fired: bool,
@@ -457,6 +459,7 @@ struct DnsOut {
     group_name: String,
     name: String,
     published_ip: Option<String>,
+    published_ipv6: Option<String>,
     desired_state: String,
     last_error: Option<String>,
 }
@@ -947,9 +950,29 @@ fn build_quotas(
             dns_label.clone()
         };
         let dns_record_name = bound_group.map(|group| group.record_name(&label_for_record));
-        let record_state = dns_records
+        let subject_records: Vec<&db::DnsRecordView> = dns_records
             .iter()
-            .find(|record| record.scope == row.scope && record.subject == row.subject);
+            .filter(|record| record.scope == row.scope && record.subject == row.subject)
+            .collect();
+        let v4_record = subject_records.iter().find(|r| r.record_type == "A");
+        let v6_record = subject_records.iter().find(|r| r.record_type == "AAAA");
+        let merged_desired_state = if subject_records.iter().any(|r| r.desired_state == "published") {
+            "published".to_string()
+        } else if subject_records.iter().any(|r| r.desired_state == "withdrawn") {
+            "withdrawn".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        let merged_errors: Vec<String> = subject_records
+            .iter()
+            .filter_map(|r| {
+                r.last_error
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|err| format!("{}: {err}", r.record_type))
+            })
+            .collect();
+        let merged_last_error = (!merged_errors.is_empty()).then(|| merged_errors.join("；"));
 
         let percent = provider::quota::usage_percent(row.used_bytes, row.quota_bytes);
         let fired = row.threshold_fired_this_period();
@@ -994,17 +1017,19 @@ fn build_quotas(
             dns_enabled: rule.is_some_and(|rule| rule.dns_on()),
             dns_group_id: bound_group.map(|group| group.id),
             dns_label,
+            dns_record_type: rule
+                .map(|r| r.dns_mode().as_str().to_string())
+                .unwrap_or_else(|| "auto".into()),
             dns_record_name: dns_record_name.clone(),
             threshold_fired: fired,
             threshold_blocked: fired && action == OverLimitAction::StopAndNotify,
             dns: dns_record_name.map(|name| DnsOut {
                 group_name: bound_group.map(|group| group.name.clone()).unwrap_or_default(),
                 name,
-                published_ip: record_state.and_then(|r| r.published_ip.clone()),
-                desired_state: record_state
-                    .map(|r| r.desired_state.clone())
-                    .unwrap_or_else(|| "unknown".into()),
-                last_error: record_state.and_then(|r| r.last_error.clone()),
+                published_ip: v4_record.and_then(|r| r.published_ip.clone()),
+                published_ipv6: v6_record.and_then(|r| r.published_ip.clone()),
+                desired_state: merged_desired_state,
+                last_error: merged_last_error,
             }),
         });
     }
@@ -1517,6 +1542,9 @@ struct QuotaRuleInput {
     /// 记录名（不含后缀）。留空 = 用实例名派生。
     #[serde(default)]
     dns_label: String,
+    /// 记录类型策略：`auto`（双栈）/ `a`（仅 IPv4）/ `aaaa`（仅 IPv6）。
+    #[serde(default)]
+    dns_record_type: String,
 }
 
 async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request) -> worker::Result<Response> {
@@ -1609,6 +1637,9 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
             return error_response(400, "记录名只能包含字母、数字与连字符，且不超过 63 字符");
         }
     }
+    let Some(dns_mode) = dns::DnsRecordMode::parse(&input.dns_record_type) else {
+        return error_response(400, "DDNS 记录类型只支持 auto / a / aaaa");
+    };
     if input.dns_group_id.is_none() {
         dns_enabled = false;
     }
@@ -1673,6 +1704,7 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
             dns_enabled,
             input.dns_group_id,
             &dns_label,
+            dns_mode.as_str(),
             now,
         )
         .await?;

@@ -18,7 +18,7 @@ export interface FixtureState {
   /** Cloudflare DNS 调用。 */
   dnsCalls: number
   dnsDeletes: number
-  dnsRecords: { id: string; zoneId: string; name: string; content: string }[]
+  dnsRecords: { id: string; zoneId: string; type: string; name: string; content: string }[]
   /** 阿里云 CDT 采样值（GB）。 */
   cdtDomesticGb: number
   cdtOverseasGb: number
@@ -39,6 +39,8 @@ export interface FixtureState {
   ecsStatus: string
   /** 实例是否为抢占式（保活测试）。 */
   ecsSpot: boolean
+  /** 阿里云 ECS 公网 IPv6（用于双栈 DDNS 测试）。 */
+  ecsIpv6: string | null
   /** 权限不足的区域（模拟区域级失败）。 */
   deniedRegions: string[]
   /** 光帆调用日志（region:Action），用于断言区域轮询行为。 */

@@ -303,6 +303,9 @@ pub struct QuotaRuleRow {
     pub dns_group_id: Option<i64>,
     /// 记录名（不含分组后缀）。空串 = 用实例名派生。
     pub dns_label: String,
+    /// 记录类型策略：`auto` / `a` / `aaaa`。
+    #[serde(default)]
+    pub dns_record_type: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -322,6 +325,10 @@ impl QuotaRuleRow {
 
     pub fn dns_on(&self) -> bool {
         self.dns_enabled != 0
+    }
+
+    pub fn dns_mode(&self) -> crate::dns::DnsRecordMode {
+        crate::dns::DnsRecordMode::parse(&self.dns_record_type).unwrap_or_default()
     }
 
     /// 阈值是否配置且已达到。
@@ -934,6 +941,7 @@ mod tests {
             dns_enabled: 1,
             dns_group_id: Some(1),
             dns_label: String::new(),
+            dns_record_type: "auto".into(),
             created_at: 0,
             updated_at: 0,
         };

@@ -36,6 +36,7 @@ fn j_text(value: &str) -> JsValue {
 pub struct DnsRecordView {
     pub scope: String,
     pub subject: String,
+    pub record_type: String,
     pub published_ip: Option<String>,
     pub desired_state: String,
     pub last_error: Option<String>,
@@ -737,14 +738,15 @@ impl Db {
         dns_enabled: bool,
         dns_group_id: Option<i64>,
         dns_label: &str,
+        dns_record_type: &str,
         now: i64,
     ) -> worker::Result<()> {
         self.exec(
             "INSERT INTO quota_rules
                (account_id, scope, subject, label, quota_override_bytes, threshold_bytes,
                 over_limit_action, alert_enabled, dns_enabled, dns_group_id, dns_label,
-                created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                dns_record_type, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(account_id, scope, subject) DO UPDATE SET
                 label = excluded.label,
                 quota_override_bytes = excluded.quota_override_bytes,
@@ -754,6 +756,7 @@ impl Db {
                 dns_enabled = excluded.dns_enabled,
                 dns_group_id = excluded.dns_group_id,
                 dns_label = excluded.dns_label,
+                dns_record_type = excluded.dns_record_type,
                 updated_at = excluded.updated_at",
             &[
                 j_i64(account_id),
@@ -767,6 +770,7 @@ impl Db {
                 j_bool(dns_enabled),
                 j_opt_i64(dns_group_id),
                 j_text(dns_label),
+                j_text(dns_record_type),
                 j_i64(now),
                 j_i64(now),
             ],
@@ -1355,15 +1359,17 @@ impl Db {
         Ok(())
     }
 
-    /// 读取某账号全部 `dns_records` 完整状态（用于删号、关闭 DDNS 时摘除旧记录）。
+    /// 读取某账号全部 `dns_records` 完整状态（含 `record_type`，用于删号、关闭 DDNS 或清理失效实例）。
     pub async fn list_dns_records_full(
         &self,
         account_id: i64,
-    ) -> worker::Result<Vec<(QuotaScope, String, crate::dns::DnsRecordState)>> {
+    ) -> worker::Result<Vec<(QuotaScope, String, crate::dns::RecordType, crate::dns::DnsRecordState)>>
+    {
         #[derive(serde::Deserialize)]
         struct Row {
             scope: String,
             subject: String,
+            record_type: String,
             group_id: Option<i64>,
             zone_id: String,
             name: String,
@@ -1377,7 +1383,7 @@ impl Db {
         }
         let rows: Vec<Row> = self
             .query(
-                "SELECT scope, subject, group_id, zone_id, name, record_id, published_ip,
+                "SELECT scope, subject, record_type, group_id, zone_id, name, record_id, published_ip,
                         desired_state, pending_ip, missing_once, last_error, updated_at
                  FROM dns_records WHERE account_id = ?",
                 &[j_i64(account_id)],
@@ -1387,9 +1393,11 @@ impl Db {
             .into_iter()
             .filter_map(|row| {
                 let scope = QuotaScope::parse(&row.scope)?;
+                let record_type = crate::dns::RecordType::parse(&row.record_type)?;
                 Some((
                     scope,
                     row.subject,
+                    record_type,
                     crate::dns::DnsRecordState {
                         group_id: row.group_id,
                         zone_id: row.zone_id,
@@ -1434,13 +1442,14 @@ impl Db {
         struct Row {
             scope: String,
             subject: String,
+            record_type: String,
             published_ip: Option<String>,
             desired_state: String,
             last_error: Option<String>,
         }
         let rows: Vec<Row> = self
             .query(
-                "SELECT scope, subject, published_ip, desired_state, last_error
+                "SELECT scope, subject, record_type, published_ip, desired_state, last_error
                  FROM dns_records WHERE account_id = ?",
                 &[j_i64(account_id)],
             )
@@ -1450,6 +1459,7 @@ impl Db {
             .map(|row| DnsRecordView {
                 scope: row.scope,
                 subject: row.subject,
+                record_type: row.record_type,
                 published_ip: row.published_ip,
                 desired_state: row.desired_state,
                 last_error: row.last_error,
@@ -1462,6 +1472,7 @@ impl Db {
         account_id: i64,
         scope: QuotaScope,
         subject: &str,
+        record_type: crate::dns::RecordType,
     ) -> worker::Result<Option<crate::dns::DnsRecordState>> {
         #[derive(serde::Deserialize)]
         struct Row {
@@ -1480,8 +1491,14 @@ impl Db {
             .query_first::<Row>(
                 "SELECT group_id, zone_id, name, record_id, published_ip, desired_state,
                         pending_ip, missing_once, last_error, updated_at
-                 FROM dns_records WHERE account_id = ? AND scope = ? AND subject = ?",
-                &[j_i64(account_id), j_text(scope.as_str()), j_text(subject)],
+                 FROM dns_records
+                 WHERE account_id = ? AND scope = ? AND subject = ? AND record_type = ?",
+                &[
+                    j_i64(account_id),
+                    j_text(scope.as_str()),
+                    j_text(subject),
+                    j_text(record_type.as_str()),
+                ],
             )
             .await?
             .map(|row| crate::dns::DnsRecordState {
@@ -1498,19 +1515,34 @@ impl Db {
             }))
     }
 
+    pub async fn list_dns_records_for_subject(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+    ) -> worker::Result<Vec<(crate::dns::RecordType, crate::dns::DnsRecordState)>> {
+        let all = self.list_dns_records_full(account_id).await?;
+        Ok(all
+            .into_iter()
+            .filter(|(s, sub, _, _)| *s == scope && sub == subject)
+            .map(|(_, _, rt, state)| (rt, state))
+            .collect())
+    }
+
     pub async fn save_dns_record(
         &self,
         account_id: i64,
         scope: QuotaScope,
         subject: &str,
+        record_type: crate::dns::RecordType,
         state: &crate::dns::DnsRecordState,
     ) -> worker::Result<()> {
         self.exec(
             "INSERT INTO dns_records
-               (account_id, scope, subject, group_id, zone_id, name, record_id, published_ip,
-                desired_state, pending_ip, missing_once, last_error, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(account_id, scope, subject) DO UPDATE SET
+               (account_id, scope, subject, record_type, group_id, zone_id, name, record_id,
+                published_ip, desired_state, pending_ip, missing_once, last_error, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(account_id, scope, subject, record_type) DO UPDATE SET
                 group_id = excluded.group_id,
                 zone_id = excluded.zone_id,
                 name = excluded.name,
@@ -1525,6 +1557,7 @@ impl Db {
                 j_i64(account_id),
                 j_text(scope.as_str()),
                 j_text(subject),
+                j_text(record_type.as_str()),
                 state.group_id.map(j_i64).unwrap_or(JsValue::NULL),
                 j_text(&state.zone_id),
                 j_text(&state.name),

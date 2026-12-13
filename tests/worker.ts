@@ -49,6 +49,7 @@ const state: FixtureState = {
   balanceCalls: 0,
   ecsStatus: 'Running',
   ecsSpot: false,
+  ecsIpv6: null,
   deniedRegions: [],
   lightsailCallLog: [],
   stsCalls: 0,
@@ -117,6 +118,7 @@ function resetState(): void {
   state.balanceCalls = 0
   state.ecsStatus = 'Running'
   state.ecsSpot = false
+  state.ecsIpv6 = null
   state.deniedRegions = []
   state.lightsailCallLog = []
   state.stsCalls = 0
@@ -224,13 +226,15 @@ const mf = new Miniflare({
         return ok({ id: zoneId, name: 'example.com', status: 'active' })
       }
       if (request.method === 'GET') {
-        assert.equal(url.searchParams.get('type'), 'A')
+        const rtype = url.searchParams.get('type')
+        assert.ok(rtype === 'A' || rtype === 'AAAA', `只允许查询 A 或 AAAA 记录：${rtype}`)
         const name = url.searchParams.get('name')
         const content = url.searchParams.get('content')
         return ok(
           state.dnsRecords.filter(
             (record) =>
               record.zoneId === zoneId &&
+              record.type === rtype &&
               record.name === name &&
               (!content || record.content === content),
           ),
@@ -242,7 +246,8 @@ const mf = new Miniflare({
         if (index >= 0) state.dnsRecords.splice(index, 1)
         return ok({ id: recordId })
       }
-      const body = (await request.json()) as { name: string; content: string }
+      const body = (await request.json()) as { type: string; name: string; content: string }
+      assert.ok(body.type === 'A' || body.type === 'AAAA', `非法记录类型：${body.type}`)
       // 分组可以有不同的后缀，所以只断言「是完整域名」
       assert.ok(body.name.includes('.'), `记录名应是完整域名：${body.name}`)
       const record = { id: recordId ?? `record-${state.dnsCalls}`, zoneId, ...body }
@@ -541,6 +546,7 @@ const mf = new Miniflare({
                 ZoneId: 'cn-hongkong-b',
                 Status: state.ecsStatus,
                 EipAddress: { IpAddress: '47.0.0.9' },
+                ...(state.ecsIpv6 ? { Ipv6Address: [state.ecsIpv6] } : {}),
                 VpcAttributes: { PrivateIpAddress: ['10.0.0.9'] },
                 SpotStrategy: state.ecsSpot ? 'SpotAsPriceGo' : 'NoSpot',
               },
@@ -3037,6 +3043,207 @@ test('踢出其他设备保留当前会话', async () => {
   })
   assert.equal(otherCheck.status, 401)
   assert.equal(otherCheck.headers.get('x-auth-required'), '1')
+})
+
+test('DDNS：AWS 光帆双栈（A + AAAA）发布、类型切换、超限同时摘除与纯 IPv6 套餐支持', async () => {
+  resetState()
+  await clearAccounts()
+  const day = utcYesterday()
+  state.lightsailInstances = [
+    {
+      name: 'dual-1',
+      bundleId: 'nano_3_0',
+      state: 'running',
+      region: 'us-east-1',
+      ipv4: '54.10.0.1',
+      ipv6: '2600:1f18:100::1',
+    },
+    {
+      name: 'v6only-1',
+      bundleId: 'nano_ipv6_3_0',
+      state: 'running',
+      region: 'us-east-1',
+      ipv4: null,
+      ipv6: '2600:1f18:200::2',
+    },
+  ]
+  state.lightsailTraffic = { [day]: { inBytes: 5_000_000_000, outBytes: 5_000_000_000 } }
+  const accountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 双栈与纯 v6',
+    credentials: { access_key_id: 'AKIDDUAL1', secret_access_key: 'secret' },
+    config: { regions: ['us-east-1'] },
+    enabled: true,
+  })
+  const groupId = await createDnsGroup({ suffix: 'dual.example.com' })
+  await refreshAccount(accountId)
+
+  // 1. 双栈实例（默认 auto）+ 纯 IPv6 实例（默认 auto）
+  await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'us-east-1:dual-1',
+    label: 'dual-1',
+    threshold_gb: 200,
+    over_limit_action: 'withdraw_dns',
+    alert_enabled: false,
+    dns_enabled: true,
+    dns_group_id: groupId,
+    dns_label: 'dual-1',
+    dns_record_type: 'auto',
+  })
+  await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'us-east-1:v6only-1',
+    label: 'v6only-1',
+    threshold_gb: 200,
+    over_limit_action: 'withdraw_dns',
+    alert_enabled: false,
+    dns_enabled: true,
+    dns_group_id: groupId,
+    dns_label: 'v6only-1',
+    dns_record_type: 'auto',
+  })
+  await dnsSync(accountId)
+
+  assert.ok(
+    state.dnsRecords.some(
+      (r) => r.name === 'dual-1.dual.example.com' && r.type === 'A' && r.content === '54.10.0.1',
+    ),
+    '双栈实例应发布 A 记录',
+  )
+  assert.ok(
+    state.dnsRecords.some(
+      (r) =>
+        r.name === 'dual-1.dual.example.com' &&
+        r.type === 'AAAA' &&
+        r.content === '2600:1f18:100::1',
+    ),
+    '双栈实例应同时发布 AAAA 记录',
+  )
+  assert.ok(
+    state.dnsRecords.some(
+      (r) =>
+        r.name === 'v6only-1.dual.example.com' &&
+        r.type === 'AAAA' &&
+        r.content === '2600:1f18:200::2',
+    ),
+    '纯 IPv6 光帆实例应发布 AAAA 记录',
+  )
+  assert.equal(
+    state.dnsRecords.some((r) => r.name === 'v6only-1.dual.example.com' && r.type === 'A'),
+    false,
+    '纯 IPv6 实例不得发布 A 记录',
+  )
+
+  // 概览应同时下发 published_ip 与 published_ipv6
+  const overview = await json<{
+    accounts: {
+      id: number
+      quotas: {
+        subject: string
+        dns_record_type: string
+        dns: { published_ip: string | null; published_ipv6: string | null } | null
+      }[]
+    }[]
+  }>(await call('/api/v1/overview'))
+  const dualQuota = overview.accounts
+    .find((a) => a.id === accountId)
+    ?.quotas.find((q) => q.subject === 'us-east-1:dual-1')
+  assert.equal(dualQuota?.dns?.published_ip, '54.10.0.1')
+  assert.equal(dualQuota?.dns?.published_ipv6, '2600:1f18:100::1')
+
+  // 2. 双栈实例改为仅 IPv4（a）→ 自动摘除 AAAA，保留 A
+  await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'us-east-1:dual-1',
+    label: 'dual-1',
+    threshold_gb: 200,
+    over_limit_action: 'withdraw_dns',
+    alert_enabled: false,
+    dns_enabled: true,
+    dns_group_id: groupId,
+    dns_label: 'dual-1',
+    dns_record_type: 'a',
+  })
+  await dnsSync(accountId)
+  assert.equal(
+    state.dnsRecords.some((r) => r.name === 'dual-1.dual.example.com' && r.type === 'AAAA'),
+    false,
+    '切换为仅 IPv4 后应摘除既有 AAAA 记录',
+  )
+  assert.equal(
+    state.dnsRecords.some((r) => r.name === 'dual-1.dual.example.com' && r.type === 'A'),
+    true,
+  )
+
+  // 3. 恢复 auto 并把阈值降到 5 GB 触发超限熔断 → 同时摘除 A 与 AAAA
+  await setQuotaRule(accountId, {
+    scope: 'instance',
+    subject: 'us-east-1:dual-1',
+    label: 'dual-1',
+    threshold_gb: 5,
+    over_limit_action: 'withdraw_dns',
+    alert_enabled: false,
+    dns_enabled: true,
+    dns_group_id: groupId,
+    dns_label: 'dual-1',
+    dns_record_type: 'auto',
+  })
+  await runAccountCronOnce(accountId)
+  assert.equal(
+    state.dnsRecords.some((r) => r.name === 'dual-1.dual.example.com'),
+    false,
+    '超限摘 DNS 必须同时摘除 A 与 AAAA 记录，避免 IPv6 泄漏流量',
+  )
+  await enableAllAccounts()
+})
+
+test('DDNS：阿里云 CDT 双栈 ECS 同时发布 A + AAAA 且删号前全部摘除', async () => {
+  resetState()
+  await clearAccounts()
+  state.cdtDomesticGb = 1
+  state.cdtOverseasGb = 5
+  state.ecsIpv6 = '2408:4001:100::9'
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '阿里云双栈 DDNS',
+    credentials: { access_key_id: 'LTAIDUALV6', access_key_secret: 'secret' },
+    config: { region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+  const groupId = await createDnsGroup({ suffix: 'aliv6.example.com' })
+  await refreshAccount(accountId)
+
+  await setQuotaRule(accountId, {
+    scope: 'account',
+    subject: 'overseas',
+    label: '非中国内地流量池',
+    threshold_gb: 150,
+    over_limit_action: 'withdraw_dns',
+    alert_enabled: false,
+    dns_enabled: true,
+    dns_group_id: groupId,
+    dns_label: 'ecs-dual',
+    dns_record_type: 'auto',
+  })
+  await dnsSync(accountId)
+  assert.ok(
+    state.dnsRecords.some(
+      (r) => r.name === 'ecs-dual.aliv6.example.com' && r.type === 'A' && r.content === '47.0.0.9',
+    ),
+  )
+  assert.ok(
+    state.dnsRecords.some(
+      (r) =>
+        r.name === 'ecs-dual.aliv6.example.com' &&
+        r.type === 'AAAA' &&
+        r.content === '2408:4001:100::9',
+    ),
+  )
+
+  const delRes = await call(`/api/v1/accounts/${accountId}`, { method: 'DELETE' })
+  assert.equal(delRes.status, 200)
+  assert.equal(state.dnsRecords.length, 0, '删除账号应同时摘除 A 与 AAAA 记录')
 })
 
 // ===========================================================================

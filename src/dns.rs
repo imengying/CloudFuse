@@ -35,6 +35,73 @@ use worker::{Headers, Method, Request, RequestInit, wasm_bindgen::JsValue};
 /// 记录 TTL（秒）。Cloudflare 反代模式会忽略此值，因此固定走「仅 DNS」。
 pub const TTL: u32 = 300;
 
+/// Cloudflare DNS 记录类型（IPv4 `A` 或 IPv6 `AAAA`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RecordType {
+    A,
+    Aaaa,
+}
+
+impl RecordType {
+    pub const ALL: [RecordType; 2] = [RecordType::A, RecordType::Aaaa];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RecordType::A => "A",
+            RecordType::Aaaa => "AAAA",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "A" => Some(RecordType::A),
+            "AAAA" => Some(RecordType::Aaaa),
+            _ => None,
+        }
+    }
+}
+
+/// 规则级别的 DDNS 记录类型策略。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsRecordMode {
+    /// 自动双栈：实例有 IPv4 发布 A，有 IPv6 发布 AAAA。
+    #[default]
+    Auto,
+    /// 仅发布 IPv4 A 记录。
+    A,
+    /// 仅发布 IPv6 AAAA 记录。
+    Aaaa,
+}
+
+impl DnsRecordMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DnsRecordMode::Auto => "auto",
+            DnsRecordMode::A => "a",
+            DnsRecordMode::Aaaa => "aaaa",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(DnsRecordMode::Auto),
+            "a" | "v4" | "ipv4" => Some(DnsRecordMode::A),
+            "aaaa" | "v6" | "ipv6" => Some(DnsRecordMode::Aaaa),
+            _ => None,
+        }
+    }
+
+    pub const fn includes(self, rt: RecordType) -> bool {
+        matches!(
+            (self, rt),
+            (DnsRecordMode::Auto, _)
+                | (DnsRecordMode::A, RecordType::A)
+                | (DnsRecordMode::Aaaa, RecordType::Aaaa)
+        )
+    }
+}
+
 // ===========================================================================
 // 分组
 // ===========================================================================
@@ -407,10 +474,15 @@ impl CloudflareDns<'_> {
         Ok(value.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    /// 查找指定域名的全部 A 记录（不过滤 content，避免已有旧 IP 记录时重复 POST）。
-    pub async fn find_by_name(&self, name: &str) -> Result<Vec<DnsRecord>, String> {
+    /// 查找指定域名的全部 A 或 AAAA 记录（不过滤 content，避免已有旧 IP 记录时重复 POST）。
+    pub async fn find_by_name(
+        &self,
+        record_type: RecordType,
+        name: &str,
+    ) -> Result<Vec<DnsRecord>, String> {
+        let rtype = record_type.as_str();
         let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("type", "A")
+            .append_pair("type", rtype)
             .append_pair("name", name)
             .append_pair("per_page", "100")
             .finish();
@@ -420,7 +492,7 @@ impl CloudflareDns<'_> {
         };
         let mut out = Vec::new();
         for record in records {
-            if record["type"] != "A" {
+            if record["type"] != rtype {
                 continue;
             }
             let same_name = record["name"].as_str().is_some_and(|value| {
@@ -451,13 +523,19 @@ impl CloudflareDns<'_> {
             .map(|_| ())
     }
 
-    /// 创建或更新记录，返回记录 ID。
+    /// 创建或更新 A / AAAA 记录，返回记录 ID。
     ///
     /// 若指定了 `id` 但 Cloudflare 返回 404 / 81044（记录已在外部被手工删除），
     /// 自动回退为 `POST` 重建，避免卡死在 404 循环里。
-    pub async fn publish(&self, id: Option<&str>, name: &str, ip: &str) -> Result<String, String> {
+    pub async fn publish(
+        &self,
+        record_type: RecordType,
+        id: Option<&str>,
+        name: &str,
+        ip: &str,
+    ) -> Result<String, String> {
         let body = json!({
-            "type": "A",
+            "type": record_type.as_str(),
             "name": name,
             "content": ip,
             "ttl": TTL,
@@ -484,8 +562,16 @@ impl CloudflareDns<'_> {
     }
 
     /// 修正已存在记录的 TTL / 代理设置（内容一致时）。
-    pub async fn normalize(&self, id: &str, name: &str, ip: &str) -> Result<(), String> {
-        self.publish(Some(id), name, ip).await.map(|_| ())
+    pub async fn normalize(
+        &self,
+        record_type: RecordType,
+        id: &str,
+        name: &str,
+        ip: &str,
+    ) -> Result<(), String> {
+        self.publish(record_type, Some(id), name, ip)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -649,6 +735,26 @@ mod tests {
                 .normalize()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn record_type_and_mode_semantics() {
+        assert_eq!(RecordType::parse("a"), Some(RecordType::A));
+        assert_eq!(RecordType::parse("AAAA"), Some(RecordType::Aaaa));
+        assert_eq!(RecordType::parse("CNAME"), None);
+
+        assert_eq!(DnsRecordMode::parse(""), Some(DnsRecordMode::Auto));
+        assert_eq!(DnsRecordMode::parse("auto"), Some(DnsRecordMode::Auto));
+        assert_eq!(DnsRecordMode::parse("a"), Some(DnsRecordMode::A));
+        assert_eq!(DnsRecordMode::parse("aaaa"), Some(DnsRecordMode::Aaaa));
+        assert_eq!(DnsRecordMode::parse("mx"), None);
+
+        assert!(DnsRecordMode::Auto.includes(RecordType::A));
+        assert!(DnsRecordMode::Auto.includes(RecordType::Aaaa));
+        assert!(DnsRecordMode::A.includes(RecordType::A));
+        assert!(!DnsRecordMode::A.includes(RecordType::Aaaa));
+        assert!(!DnsRecordMode::Aaaa.includes(RecordType::A));
+        assert!(DnsRecordMode::Aaaa.includes(RecordType::Aaaa));
     }
 
 }

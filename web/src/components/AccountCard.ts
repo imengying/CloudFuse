@@ -269,9 +269,13 @@ function quotaRow(
       const name = quota.dns?.name ?? quota.dns_record_name ?? ''
       const group = quota.dns?.group_name
       const tipParts: string[] = []
-      if (quota.dns?.published_ip) tipParts.push(`已发布：${quota.dns.published_ip}`)
-      else if (quota.dns?.desired_state === 'withdrawn') tipParts.push('当前已从 Cloudflare 摘除')
-      else tipParts.push('尚未同步到 Cloudflare')
+      if (quota.dns?.published_ip) tipParts.push(`A：${quota.dns.published_ip}`)
+      if (quota.dns?.published_ipv6) tipParts.push(`AAAA：${quota.dns.published_ipv6}`)
+      if (tipParts.length === 0) {
+        tipParts.push(
+          quota.dns?.desired_state === 'withdrawn' ? '当前已从 Cloudflare 摘除' : '尚未同步到 Cloudflare',
+        )
+      }
       badges.push(
         el('span', {
           class: 'badge',
