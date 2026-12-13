@@ -86,8 +86,8 @@ impl DnsRecordMode {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Some(DnsRecordMode::Auto),
-            "a" | "v4" | "ipv4" => Some(DnsRecordMode::A),
-            "aaaa" | "v6" | "ipv6" => Some(DnsRecordMode::Aaaa),
+            "a" => Some(DnsRecordMode::A),
+            "aaaa" => Some(DnsRecordMode::Aaaa),
             _ => None,
         }
     }
@@ -320,8 +320,6 @@ pub struct DnsRecordState {
     pub desired_state: DesiredState,
     /// 创建结果未知时记录目标 IP，下轮先核实，避免重复创建。
     pub pending_ip: Option<String>,
-    /// 已连续一次查询不到实例（两次才摘除，防抖）。
-    pub missing_once: bool,
     pub last_error: Option<String>,
     pub updated_at: i64,
 }
@@ -339,24 +337,11 @@ impl DnsRecordState {
     /// 当前状态是否还对应这个分组、Zone 与记录名。
     ///
     /// 换了分组、改了分组 Zone/后缀或改了记录名，旧记录必须先在**旧 Zone** 里删掉，
-    /// 否则会留下一条永远没人回收的 A 记录。
+    /// 否则会留下一条永远没人回收的记录。
     pub fn matches(&self, group_id: i64, zone_id: &str, name: &str) -> bool {
         self.group_id == Some(group_id)
             && self.zone_id.eq_ignore_ascii_case(zone_id)
             && self.name.eq_ignore_ascii_case(name)
-    }
-
-    /// 当前是否已经处于期望状态（无需任何调用）。
-    ///
-    /// 收敛判断保留为纯函数：调度器当前用「已发布且 IP 一致」的快捷路径，
-    /// 这个更完整的形式留给将来的状态机重写与单测使用。
-    #[allow(dead_code)]
-    pub fn converged(&self) -> bool {
-        match self.desired_state {
-            DesiredState::Published => self.record_id.is_some() && self.pending_ip.is_none(),
-            DesiredState::Withdrawn => self.record_id.is_none(),
-            DesiredState::Unknown => false,
-        }
     }
 }
 
@@ -621,27 +606,6 @@ mod tests {
         }
         assert_eq!(DesiredState::parse("bogus"), DesiredState::Unknown);
         assert_eq!(DesiredState::default(), DesiredState::Unknown);
-    }
-
-    #[test]
-    fn convergence_semantics() {
-        // 期望发布但没有记录 → 未收敛
-        let mut state = DnsRecordState::new(1, "z", "a.example.com");
-        state.desired_state = DesiredState::Published;
-        assert!(!state.converged());
-
-        // 有记录且无待核实 IP → 已收敛
-        state.record_id = Some("r1".into());
-        assert!(state.converged());
-
-        // 待核实 IP → 仍需核实
-        state.pending_ip = Some("1.2.3.4".into());
-        assert!(!state.converged());
-
-        // 期望摘除且已无记录 → 已收敛
-        state.desired_state = DesiredState::Withdrawn;
-        state.record_id = None;
-        assert!(state.converged());
     }
 
     #[test]

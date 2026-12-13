@@ -48,16 +48,6 @@ impl Level {
             _ => Level::Error,
         }
     }
-
-    #[allow(dead_code)]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Level::Error => "error",
-            Level::Warn => "warn",
-            Level::Info => "info",
-            Level::Debug => "debug",
-        }
-    }
 }
 
 thread_local! {
@@ -147,12 +137,5 @@ mod tests {
         // error 级别不应打开 warn
         assert!(Level::Error < Level::Warn);
         assert!(Level::Warn < Level::Info);
-    }
-
-    #[test]
-    fn as_str_roundtrip() {
-        for level in [Level::Error, Level::Warn, Level::Info, Level::Debug] {
-            assert_eq!(Level::parse(level.as_str()), level);
-        }
     }
 }

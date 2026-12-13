@@ -189,13 +189,7 @@ function renderHistory(
   )
 
   if (data.hourly.length === 0 && data.daily.length === 0) {
-    container.replaceChildren(
-      head,
-      el('p', {
-        class: 'empty-hint',
-        text: '还没有足够的采样点。巡检每 5 分钟一次，稍后再看。',
-      }),
-    )
+    container.replaceChildren(head, el('p', { class: 'empty-hint', text: '暂无采样数据' }))
     return
   }
 

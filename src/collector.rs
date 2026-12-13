@@ -17,7 +17,7 @@ use crate::db::Db;
 use crate::models::{UsageUpdate, now_ms};
 use crate::provider::{
     AccountContext, Balance, BillingPeriod, Capabilities, InstanceDescriptor, ProviderClient,
-    ProviderError, ProviderId, QuotaScope, Subject, UsageReading,
+    ProviderError, ProviderId, QuotaScope, UsageReading,
 };
 
 /// 余额刷新间隔：30 分钟。
@@ -52,12 +52,6 @@ pub struct SubjectUsage {
     pub label: String,
     pub period: String,
     pub used_bytes: i64,
-    /// 入 / 出向拆分：仅 `usage_split_in_out` 的厂商有意义。
-    /// 概览 DTO 直接读表而非读它，因此这里只保留给测试与将来的日报明细。
-    #[allow(dead_code)]
-    pub in_bytes: i64,
-    #[allow(dead_code)]
-    pub out_bytes: i64,
     pub quota_bytes: Option<i64>,
 }
 
@@ -220,8 +214,6 @@ pub async fn collect_account(
                                 label,
                                 period: period.key.clone(),
                                 used_bytes: in_bytes + out_bytes,
-                                in_bytes,
-                                out_bytes,
                                 quota_bytes: quota,
                             });
                         }
@@ -252,8 +244,6 @@ pub async fn collect_account(
                     label,
                     period: period.key.clone(),
                     used_bytes: reading.used_bytes(),
-                    in_bytes: reading.in_bytes,
-                    out_bytes: reading.out_bytes,
                     quota_bytes: quota,
                 });
             }
@@ -549,21 +539,6 @@ fn instance_row_to_descriptor(row: crate::models::InstanceRow) -> InstanceDescri
     }
 }
 
-/// 构造配额主体列表。
-///
-/// 配额粒度决定主体结构：账号级只有一个共享池，实例级每个实例一个。
-/// 调度器目前直接遍历表，这里保留一份纯函数实现，方便对照与测试。
-#[allow(dead_code)]
-pub fn subjects_for(caps: Capabilities, instances: &[InstanceDescriptor]) -> Vec<Subject> {
-    match caps.quota_scope {
-        QuotaScope::Account => vec![Subject::account("账号共享配额")],
-        QuotaScope::Instance => instances
-            .iter()
-            .map(|instance| Subject::instance(instance.key.clone(), instance_label(instance)))
-            .collect(),
-    }
-}
-
 /// 阈值告警的去重键（每账期每主体一次）。
 pub fn threshold_dedupe_key(
     account_id: i64,
@@ -701,20 +676,6 @@ mod tests {
     }
 
     #[test]
-    fn subjects_follow_quota_scope() {
-        let account_caps = ProviderId::AliyunCdt.capabilities();
-        assert_eq!(subjects_for(account_caps, &[]).len(), 1);
-
-        let instance_caps = ProviderId::AwsLightsail.capabilities();
-        let subjects = subjects_for(
-            instance_caps,
-            &[descriptor("a", "us-east-1"), descriptor("b", "eu-west-1")],
-        );
-        assert_eq!(subjects.len(), 2);
-        assert_eq!(subjects[0].scope, QuotaScope::Instance);
-    }
-
-    #[test]
     fn outcome_summary_reads_naturally() {
         let empty = CollectOutcome::default();
         assert_eq!(empty.summary(), "采集失败");
@@ -727,8 +688,6 @@ mod tests {
                 label: "a".into(),
                 period: "2026-12".into(),
                 used_bytes: 1_500_000_000,
-                in_bytes: 0,
-                out_bytes: 1_500_000_000,
                 quota_bytes: None,
             }],
             ..CollectOutcome::default()

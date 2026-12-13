@@ -556,7 +556,7 @@ fn build_tags(
             tags.push(TagOut {
                 text: format!("DDNS {dns_on} 项"),
                 tone: "info",
-                tip: "运行中自动同步到 Cloudflare A 记录".into(),
+                tip: "自动同步 Cloudflare A / AAAA 记录".into(),
             });
         }
     }
@@ -750,10 +750,10 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
                     ProviderId::AwsLightsail => vec![
                         ConfigField {
                             key: "regions",
-                            label: "需要监控的区域",
+                            label: "监控区域",
                             kind: "multi_select",
                             max: Some(provider::lightsail::MAX_REGIONS),
-                            hint: Some("逐区域轮询会消耗 Workers 子请求配额（最多 8 个）"),
+                            hint: Some("最多 8 个区域"),
                             options: provider::lightsail::KNOWN_REGIONS
                                 .iter()
                                 .map(|(value, label)| SelectOption { value, label })
@@ -764,15 +764,15 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
                             label: "新实例默认阈值（GB）",
                             kind: "number",
                             max: None,
-                            hint: Some("十进制 GB，0 表示不自动设置阈值"),
+                            hint: Some("十进制 GB，0 = 关闭"),
                             options: Vec::new(),
                         },
                         ConfigField {
                             key: "monitored_instances",
-                            label: "只监控这些实例",
+                            label: "监控实例白名单",
                             kind: "list",
                             max: None,
-                            hint: Some("留空 = 监控所选区域内的全部实例；每行一个实例名"),
+                            hint: Some("留空 = 全部；每行一个实例名"),
                             options: Vec::new(),
                         },
                     ],
@@ -2613,10 +2613,7 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
             let trimmed = site_key.trim();
             config.site_key = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
-        if let Some(secret) = value
-            .get("secret")
-            .or_else(|| value.get("secret_key"))
-            .and_then(|v| v.as_str())
+        if let Some(secret) = value.get("secret").and_then(|v| v.as_str())
             && !secret.trim().is_empty()
         {
             config.secret_enc = Some(

@@ -4,18 +4,12 @@
 //! 因此字段总是「读多写少」——部分列（`created_at` / `updated_at` /
 //! `raw_json` 等）只用于排序或排障，当前代码路径并不读取。
 //! 保留完整列映射比精挑字段更安全：schema 变化时类型检查会立刻报错。
-#![allow(dead_code)]
-//!
-//! 这里放三样东西：
-//! 1. **纯函数工具**：时间、时区、字节换算、百分比 —— 全部可单测，不依赖 Worker 运行时。
-//! 2. **数据库行结构**：与 `migrations/0001_init.sql` 的列一一对应。
+//! 2. **数据库行结构**：与 `migrations/init_001.sql` 的列一一对应。
 //! 3. **API DTO**：下发给前端的形状（含能力矩阵）。
 
 use serde::{Deserialize, Serialize};
 
-use crate::provider::{
-    Capabilities, InstanceStatus, OverLimitAction, ProviderId, QuotaScope,
-};
+use crate::provider::{InstanceStatus, OverLimitAction, ProviderId, QuotaScope};
 
 // ===========================================================================
 // 时间
@@ -81,18 +75,10 @@ pub fn local_date(ms: i64, tz: &str) -> String {
 }
 
 /// 某时刻在指定时区下的「当天 00:00」。
-#[allow(dead_code)]
 pub fn local_day_start_ms(ms: i64, tz: &str) -> i64 {
     let offset_ms = utc_offset_minutes(tz) as i64 * 60_000;
     let local = ms + offset_ms;
     (local.div_euclid(86_400_000) * 86_400_000) - offset_ms
-}
-
-/// 某时刻在指定时区下的本地小时（0..=23）。
-#[allow(dead_code)]
-pub fn local_hour(ms: i64, tz: &str) -> i64 {
-    let offset_ms = utc_offset_minutes(tz) as i64 * 60_000;
-    (ms + offset_ms).rem_euclid(86_400_000) / 3_600_000
 }
 
 /// 返回补偿窗口内最近一次 `HH:MM` 的时间戳（按 `tz` 本地时间解释）。
@@ -117,12 +103,6 @@ pub fn parse_hhmm(value: &str) -> Option<u32> {
     let hours: u32 = h.parse().ok()?;
     let minutes: u32 = m.parse().ok()?;
     (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
-}
-
-/// 当天分钟数 → `HH:MM`。
-#[allow(dead_code)]
-pub fn minutes_to_hhmm(minutes: u32) -> String {
-    format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
 }
 
 /// 某时刻在指定时区下的当天分钟数。
@@ -152,7 +132,6 @@ pub fn human_bytes(bytes: i64) -> String {
 }
 
 /// 金额展示。
-#[allow(dead_code)]
 pub fn human_amount(amount: f64, currency: Option<&str>) -> String {
     let symbol = match currency.unwrap_or("").to_ascii_uppercase().as_str() {
         "CNY" => "¥",
@@ -168,7 +147,6 @@ pub fn human_amount(amount: f64, currency: Option<&str>) -> String {
 
 /// `settings` 表里约定的键。
 pub mod setting_key {
-    pub const SCHEMA_VERSION: &str = "schema_version";
     pub const TIMEZONE: &str = "timezone";
     pub const DAILY_REPORT: &str = "daily_report";
     pub const ADVANCED: &str = "advanced";
@@ -178,6 +156,7 @@ pub mod setting_key {
 }
 
 /// `accounts` 行。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct AccountRow {
     pub id: i64,
@@ -199,16 +178,13 @@ impl AccountRow {
         ProviderId::parse(&self.provider)
     }
 
-    pub fn capabilities(&self) -> Option<Capabilities> {
-        self.provider_id().map(|p| p.capabilities())
-    }
-
     pub fn is_enabled(&self) -> bool {
         self.enabled != 0
     }
 }
 
 /// `instances` 行。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstanceRow {
     pub account_id: i64,
@@ -280,14 +256,10 @@ impl InstanceRow {
             || self.schedule_start_cron.is_some()
             || self.schedule_stop_cron.is_some()
     }
-
-    /// 过渡态是否已过期（超过预计时间就该重新核实状态）。
-    pub fn transition_expired(&self, now: i64) -> bool {
-        self.transition_until.is_none_or(|until| until <= now)
-    }
 }
 
 /// `quota_rules` 行。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuotaRuleRow {
     pub account_id: i64,
@@ -338,6 +310,7 @@ impl QuotaRuleRow {
 }
 
 /// `usage_current` 行。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct UsageCurrentRow {
     pub account_id: i64,
@@ -357,10 +330,6 @@ pub struct UsageCurrentRow {
 }
 
 impl UsageCurrentRow {
-    pub fn is_stale(&self) -> bool {
-        self.sample_status != "ok"
-    }
-
     pub fn threshold_fired_this_period(&self) -> bool {
         self.threshold_fired_period.as_deref() == Some(self.period.as_str())
     }
@@ -453,20 +422,6 @@ impl JobStatus {
             "failed" => JobStatus::Failed,
             _ => JobStatus::Unknown,
         }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            JobStatus::Pending => "pending",
-            JobStatus::Running => "running",
-            JobStatus::Success => "success",
-            JobStatus::Failed => "failed",
-            JobStatus::Unknown => "unknown",
-        }
-    }
-
-    pub fn is_terminal(self) -> bool {
-        matches!(self, JobStatus::Success | JobStatus::Failed)
     }
 }
 
@@ -593,7 +548,7 @@ pub enum PushLevel {
 impl PushLevel {
     pub fn parse(raw: &str) -> Self {
         match raw {
-            "timeSensitive" | "time_sensitive" => PushLevel::TimeSensitive,
+            "timeSensitive" => PushLevel::TimeSensitive,
             "critical" => PushLevel::Critical,
             _ => PushLevel::Active,
         }
@@ -866,23 +821,13 @@ mod tests {
     }
 
     #[test]
-    fn local_hour_wraps_correctly() {
-        // 2026-12-10T16:30:00Z → 北京时间次日 00:30
-        let ms = 1_796_920_200_000;
-        assert_eq!(local_hour(ms, "UTC+8"), 0);
-        assert_eq!(local_hour(ms, "UTC"), 16);
-    }
-
-    #[test]
-    fn hhmm_roundtrip() {
+    fn hhmm_parsing() {
         assert_eq!(parse_hhmm("09:30"), Some(570));
         assert_eq!(parse_hhmm("00:00"), Some(0));
         assert_eq!(parse_hhmm("23:59"), Some(1439));
         assert_eq!(parse_hhmm("24:00"), None);
         assert_eq!(parse_hhmm("09:60"), None);
         assert_eq!(parse_hhmm("bad"), None);
-        assert_eq!(minutes_to_hhmm(570), "09:30");
-        assert_eq!(minutes_to_hhmm(0), "00:00");
     }
 
     #[test]
@@ -977,7 +922,6 @@ mod tests {
             updated_at: 1,
         };
         assert!(row.threshold_fired_this_period());
-        assert!(!row.is_stale());
 
         let next_month = UsageCurrentRow {
             period: "2027-01".into(),
@@ -1004,14 +948,6 @@ mod tests {
             assert_eq!(JobType::parse(kind.as_str()), kind);
         }
         assert_eq!(JobType::parse("nonsense"), JobType::Unknown);
-    }
-
-    #[test]
-    fn job_status_terminality() {
-        assert!(JobStatus::Success.is_terminal());
-        assert!(JobStatus::Failed.is_terminal());
-        assert!(!JobStatus::Pending.is_terminal());
-        assert!(!JobStatus::Running.is_terminal());
     }
 
     #[test]
@@ -1058,13 +994,5 @@ mod tests {
         };
         assert_eq!(row.status_enum(), InstanceStatus::Running);
         assert!(!row.is_spot());
-        assert!(row.transition_expired(1000), "未设置过渡态视为已过期");
-
-        let transitional = InstanceRow {
-            transition_until: Some(2000),
-            ..row
-        };
-        assert!(!transitional.transition_expired(1000));
-        assert!(transitional.transition_expired(2000));
     }
 }

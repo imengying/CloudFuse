@@ -89,7 +89,7 @@ export function openScheduleEditor(
     'div',
     { class: 'form-section' },
     field('每日开机时间', startTime),
-    field('每日关机时间', stopTime, '留空表示不自动开机 / 关机'),
+    field('每日关机时间', stopTime, '留空 = 不启用'),
   )
 
   const presetRow = el(
@@ -132,12 +132,12 @@ export function openScheduleEditor(
 
   const supportsKeepAlive = can(account.capabilities, 'spot_keep_alive')
   const keepAlive = supportsKeepAlive
-    ? toggle('抢占式实例保活（被回收后自动拉起）', instance.keep_alive ?? false)
+    ? toggle('抢占式保活（回收后自动拉起）', instance.keep_alive ?? false)
     : null
   const stopMode = selectInput(
     [
-      { value: 'StopCharging', label: '节省停机（不收计算资源费）' },
-      { value: 'KeepCharging', label: '普通停机（保留资源继续计费）' },
+      { value: 'StopCharging', label: '节省停机（StopCharging）' },
+      { value: 'KeepCharging', label: '普通停机（KeepCharging）' },
     ],
     instance.stop_mode ?? 'StopCharging',
   )
@@ -209,12 +209,12 @@ export function openScheduleEditor(
     'div',
     {},
     el('h3', { class: 'form-title', text: instance.name || instance.key }),
-    el('p', { class: 'field-hint', text: `时区：${timezone}（在设置里修改）` }),
+    el('p', { class: 'field-hint', text: `时区：${timezone}` }),
     field('定时模式', modeSelect),
     simpleFields,
     simplePreview,
     advancedFields,
-    field('停机模式', stopMode, '仅对按量付费 / 抢占式实例生效'),
+    field('停机模式', stopMode, '仅按量 / 抢占式生效'),
     keepAlive,
   )
 

@@ -310,9 +310,7 @@ export class App {
     const overview = state.overview
     if (!overview) {
       if (!state.overviewLoading) {
-        this.grid.replaceChildren(
-          el('p', { class: 'empty-hint', text: '还没有云账号。点击右下角按钮开始。' }),
-        )
+        this.grid.replaceChildren(el('p', { class: 'empty-hint', text: '暂无云账号，点击右下角 + 添加' }))
       }
       return
     }
@@ -322,9 +320,7 @@ export class App {
     if (!overviewDataChanged) return
 
     if (overview.accounts.length === 0) {
-      this.grid.replaceChildren(
-        el('p', { class: 'empty-hint', text: '还没有云账号。点击右下角「+」添加第一个账号。' }),
-      )
+      this.grid.replaceChildren(el('p', { class: 'empty-hint', text: '暂无云账号，点击右下角 + 添加' }))
       return
     }
     this.grid.replaceChildren(
@@ -385,7 +381,7 @@ export class App {
   }
 
   private async deleteAccount(account: AccountOverview): Promise<void> {
-    if (!window.confirm(`确定删除账号「${account.name}」？用量历史与会话记录会一并清除。`)) return
+    if (!window.confirm(`删除账号「${account.name}」？关联历史、规则与已发布 DNS 记录将一并清理。`)) return
     try {
       await api.deleteAccount(account.id)
       toast('已删除', 'ok')
@@ -419,12 +415,9 @@ export class App {
     const instance = account.instances.find((item) => item.key === instanceKey)
     const name = instance?.name || instanceKey
     const detail = instance?.static_ip
-      ? '会分配一个新的静态 IP，并释放当前地址。'
-      : '会为这台实例分配并绑定一个静态 IP（之后停机再开机地址不变）。'
-    const confirmed = window.confirm(
-      `确定要更换「${name}」的公网 IP 吗？\n\n${detail}\n\n` +
-        '换完后当前地址立即失效，依赖它的白名单、SSH 配置与 DNS 记录都需要更新。',
-    )
+      ? '将分配新静态 IP 并释放旧地址。'
+      : '将分配并绑定静态 IP（后续停机不释放）。'
+    const confirmed = window.confirm(`更换「${name}」公网 IP？\n${detail}旧地址立即失效。`)
     if (!confirmed) return
     try {
       const submitted = await api.rotateIp(account.id, instanceKey)
@@ -462,8 +455,8 @@ function metricCells(summary: OverviewSummary, loading: boolean): HTMLElement[] 
       sub: loading
         ? ''
         : disabled > 0
-          ? `${disabled} 个已停用`
-          : `共 ${summary.accounts_total} 个，全部启用`,
+          ? `${disabled} 个停用`
+          : `共 ${summary.accounts_total} 个`,
     }),
     cell({
       icon: icons.power,
@@ -491,7 +484,7 @@ function metricCells(summary: OverviewSummary, loading: boolean): HTMLElement[] 
       label: '阈值告警',
       value: dash(String(summary.threshold_fired)),
       suffix: loading ? '' : '项',
-      sub: loading ? '' : summary.threshold_fired > 0 ? '本账期已触发' : '一切正常',
+      sub: loading ? '' : summary.threshold_fired > 0 ? '本账期已触发' : '正常',
     }),
   ]
 }

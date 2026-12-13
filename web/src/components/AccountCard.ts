@@ -164,14 +164,14 @@ function quotaSection(account: AccountOverview, handlers: AccountCardHandlers): 
     return el(
       'div',
       { class: 'empty-hint' },
-      el('p', { text: '尚无采样数据。点击右上角「刷新」开始采集。' }),
+      el('p', { text: '暂无采样数据，点击刷新开始采集' }),
     )
   }
 
   const body = el('div', { class: 'quota-list' })
 
   if (quotas.length === 0) {
-    body.append(el('p', { class: 'field-hint', text: '暂未采到流量用量，以下为已发现的实例：' }))
+    body.append(el('p', { class: 'field-hint', text: '暂无流量采样' }))
   } else {
     for (const quota of quotas) {
       body.append(quotaRow(account, quota, handlers))
@@ -240,7 +240,7 @@ function quotaRow(
   const details = [
     quota.percent_text
       ? el('span', { text: quota.percent_text })
-      : el('span', { class: 'text-warn', text: '配额未知（请手动填写）' }),
+      : el('span', { class: 'text-warn', text: '配额未知' }),
     quota.threshold_human
       ? el('span', { text: `阈值 ${quota.threshold_human}` })
       : el('span', { class: 'text-muted', text: '未设阈值' }),
@@ -251,7 +251,7 @@ function quotaRow(
 
   const badges: Node[] = []
   if (quota.sample_status !== 'ok') {
-    badges.push(el('span', { class: 'badge badge--warn', text: '数据可能过期' }))
+    badges.push(el('span', { class: 'badge badge--warn', text: '数据过期' }))
   }
   if (quota.threshold_fired) {
     badges.push(
@@ -272,9 +272,7 @@ function quotaRow(
       if (quota.dns?.published_ip) tipParts.push(`A：${quota.dns.published_ip}`)
       if (quota.dns?.published_ipv6) tipParts.push(`AAAA：${quota.dns.published_ipv6}`)
       if (tipParts.length === 0) {
-        tipParts.push(
-          quota.dns?.desired_state === 'withdrawn' ? '当前已从 Cloudflare 摘除' : '尚未同步到 Cloudflare',
-        )
+        tipParts.push(quota.dns?.desired_state === 'withdrawn' ? '已摘除' : '未同步')
       }
       badges.push(
         el('span', {
@@ -386,9 +384,7 @@ function instanceRow(
         class: 'button button--small',
         type: 'button',
         text: '停止',
-        'data-tip': keepAliveBlocked
-          ? '已开启保活，请先在定时设置中关闭保活再手动停机'
-          : undefined,
+        'data-tip': keepAliveBlocked ? '保活开启中，需先关闭保活' : undefined,
         on: {
           click: () => {
             if (keepAliveBlocked) return
@@ -419,9 +415,7 @@ function instanceRow(
         class: 'button button--small',
         type: 'button',
         text: '启动',
-        'data-tip': thresholdBlocked
-          ? '本账期已触发超限停机熔断，调高阈值后方可开机'
-          : undefined,
+        'data-tip': thresholdBlocked ? '已熔断停机，调高阈值后可开机' : undefined,
         on: {
           click: () => {
             if (!thresholdBlocked) handlers.onPower(account, instance.key, 'start')
@@ -440,10 +434,10 @@ function instanceRow(
       type: 'button',
       text: '换 IP',
       'data-tip': transitional
-        ? `实例当前「${instance.status_label}」，暂不可换 IP`
+        ? `${instance.status_label}，暂不可换 IP`
         : instance.static_ip
-          ? '分配新的静态 IP 并释放旧地址'
-          : '为这台实例分配并绑定一个静态 IP',
+          ? '换新静态 IP 并释放旧地址'
+          : '分配并绑定静态 IP',
       on: { click: () => handlers.onRotateIp(account, instance.key) },
     }) as HTMLButtonElement
     rotateBtn.disabled = transitional
@@ -468,11 +462,7 @@ function instanceRow(
   // 仅带动态/静态公网 IPv4 切换模型（ip_rotate）的厂商在停机后才释放动态 IPv4
   let ipNotice: HTMLElement | null = null
   if (can(caps, 'instance_power') && can(caps, 'ip_rotate') && !running && !transitional) {
-    const text = instance.static_ip
-      ? '已停机，静态 IP 保留，开机后地址不变'
-      : instance.public_ip
-        ? '开机后会分配新的 IPv4（IPv6 不变）'
-        : '已停机，开机后分配新的 IPv4'
+    const text = instance.static_ip ? '静态 IP 保留，开机不变' : '开机后会分配新的 IPv4'
     ipNotice = el('span', { class: 'instance-hint', 'data-cap': 'power', text })
   }
 
@@ -494,7 +484,7 @@ function instanceRow(
         ? el('span', {
             class: 'badge badge--muted',
             'data-cap': 'static_ip',
-            'data-tip': '静态 IP：停机期间保留，开机后地址不变',
+            'data-tip': '停机保留',
             text: '静态 IP',
           })
         : null,
@@ -584,7 +574,7 @@ async function copyText(text: string, successMessage: string): Promise<void> {
   area.select()
   const ok = document.execCommand('copy')
   area.remove()
-  toast(ok ? successMessage : '复制失败，请手动选中', ok ? 'ok' : 'warn')
+  toast(ok ? successMessage : '复制失败', ok ? 'ok' : 'warn')
 }
 
 // ---------------------------------------------------------------------------

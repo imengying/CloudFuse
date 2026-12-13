@@ -5,8 +5,8 @@
 //!
 //! ## 能力边界
 //!
-//! 本模块实现：查实例、查流量、开机 / 停机、阈值自动停机、换静态 IP、
-//! 删除实例并释放静态 IP，以及 DNS 联动所需的地址信息。
+//! 本模块实现：查实例、查流量、开机 / 停机、阈值自动停机、换静态 IP，
+//! 以及 DNS A / AAAA 联动所需的地址信息。
 //!
 //! **不实现**：定时开关机（光帆没有可靠的定时语义）、账户余额查询
 //! （光帆不提供）、抢占式保活（光帆没有抢占式实例）。这些在
@@ -433,8 +433,6 @@ pub struct LightsailClient {
     secret_access_key: String,
     session_token: Option<String>,
     config: LightsailConfig,
-    /// 可注入的「当前时间」，便于测试固定签名与时间窗。
-    now_ms: Option<i64>,
 }
 
 impl std::fmt::Debug for LightsailClient {
@@ -454,7 +452,6 @@ impl LightsailClient {
             secret_access_key: credentials.secret_access_key,
             session_token: credentials.session_token.filter(|t| !t.trim().is_empty()),
             config: config.normalized(),
-            now_ms: None,
         }
     }
 
@@ -474,17 +471,8 @@ impl LightsailClient {
         )
     }
 
-    pub fn with_now(mut self, now_ms: i64) -> Self {
-        self.now_ms = Some(now_ms);
-        self
-    }
-
     fn now(&self) -> i64 {
-        self.now_ms.unwrap_or_else(crate::models::now_ms)
-    }
-
-    pub fn config(&self) -> &LightsailConfig {
-        &self.config
+        crate::models::now_ms()
     }
 
     // -----------------------------------------------------------------------

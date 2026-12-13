@@ -260,7 +260,6 @@ CREATE TABLE dns_records (
   desired_state TEXT    NOT NULL DEFAULT 'unknown'
     CHECK (desired_state IN ('unknown', 'published', 'withdrawn')),
   pending_ip    TEXT,
-  missing_once  INTEGER NOT NULL DEFAULT 0,
   last_error    TEXT,
   updated_at    INTEGER NOT NULL,
   PRIMARY KEY (account_id, scope, subject, record_type)

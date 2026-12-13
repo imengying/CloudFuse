@@ -1377,14 +1377,13 @@ impl Db {
             published_ip: Option<String>,
             desired_state: String,
             pending_ip: Option<String>,
-            missing_once: i64,
             last_error: Option<String>,
             updated_at: i64,
         }
         let rows: Vec<Row> = self
             .query(
                 "SELECT scope, subject, record_type, group_id, zone_id, name, record_id, published_ip,
-                        desired_state, pending_ip, missing_once, last_error, updated_at
+                        desired_state, pending_ip, last_error, updated_at
                  FROM dns_records WHERE account_id = ?",
                 &[j_i64(account_id)],
             )
@@ -1406,7 +1405,6 @@ impl Db {
                         published_ip: row.published_ip,
                         desired_state: crate::dns::DesiredState::parse(&row.desired_state),
                         pending_ip: row.pending_ip,
-                        missing_once: row.missing_once != 0,
                         last_error: row.last_error,
                         updated_at: row.updated_at,
                     },
@@ -1483,14 +1481,13 @@ impl Db {
             published_ip: Option<String>,
             desired_state: String,
             pending_ip: Option<String>,
-            missing_once: i64,
             last_error: Option<String>,
             updated_at: i64,
         }
         Ok(self
             .query_first::<Row>(
                 "SELECT group_id, zone_id, name, record_id, published_ip, desired_state,
-                        pending_ip, missing_once, last_error, updated_at
+                        pending_ip, last_error, updated_at
                  FROM dns_records
                  WHERE account_id = ? AND scope = ? AND subject = ? AND record_type = ?",
                 &[
@@ -1509,7 +1506,6 @@ impl Db {
                 published_ip: row.published_ip,
                 desired_state: crate::dns::DesiredState::parse(&row.desired_state),
                 pending_ip: row.pending_ip,
-                missing_once: row.missing_once != 0,
                 last_error: row.last_error,
                 updated_at: row.updated_at,
             }))
@@ -1540,8 +1536,8 @@ impl Db {
         self.exec(
             "INSERT INTO dns_records
                (account_id, scope, subject, record_type, group_id, zone_id, name, record_id,
-                published_ip, desired_state, pending_ip, missing_once, last_error, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                published_ip, desired_state, pending_ip, last_error, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(account_id, scope, subject, record_type) DO UPDATE SET
                 group_id = excluded.group_id,
                 zone_id = excluded.zone_id,
@@ -1550,7 +1546,6 @@ impl Db {
                 published_ip = excluded.published_ip,
                 desired_state = excluded.desired_state,
                 pending_ip = excluded.pending_ip,
-                missing_once = excluded.missing_once,
                 last_error = excluded.last_error,
                 updated_at = excluded.updated_at",
             &[
@@ -1565,7 +1560,6 @@ impl Db {
                 j_opt_text(state.published_ip.as_deref()),
                 j_text(state.desired_state.as_str()),
                 j_opt_text(state.pending_ip.as_deref()),
-                j_bool(state.missing_once),
                 j_opt_text(state.last_error.as_deref()),
                 j_i64(state.updated_at),
             ],

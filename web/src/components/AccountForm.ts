@@ -94,18 +94,14 @@ function renderForm(
       ...provider.credential_fields.map((item) => {
         const input = textInput('', {
           type: item.secret ? 'password' : 'text',
-          placeholder: isEdit ? '留空表示不修改' : item.label,
+          placeholder: isEdit ? '留空不变' : item.label,
           autocomplete: 'off',
         })
         input.addEventListener('input', () => {
           credentialValues[item.key] = input.value
         })
         const labelText = !isEdit && item.required ? `${item.label} *` : item.label
-        return field(
-          labelText,
-          input,
-          isEdit ? '留空则沿用已保存的值；填写后会自动重新校验凭据' : undefined,
-        )
+        return field(labelText, input, isEdit ? '留空不变；修改后自动重新校验' : undefined)
       }),
     )
 
@@ -355,39 +351,23 @@ function renderForm(
   }
 }
 
-/** 能力说明：把这家云支持 / 不支持什么明确写出来。 */
 function capabilityNotes(provider: ProviderMeta): HTMLElement[] {
   const caps = provider.capabilities
   const unsupported: string[] = []
 
-  if (!can(caps, 'instance_power')) unsupported.push('不支持开机 / 停机')
-  if (!can(caps, 'scheduled_power')) unsupported.push('不支持定时开关机')
-  if (!can(caps, 'threshold_stop')) unsupported.push('不支持阈值自动停机')
-  if (!can(caps, 'balance_query')) unsupported.push('不提供账户余额查询')
-  if (!can(caps, 'spot_keep_alive')) unsupported.push('不支持抢占式实例保活')
-  if (!can(caps, 'ip_rotate')) unsupported.push('不支持一键换 IP')
+  if (!can(caps, 'instance_power')) unsupported.push('启停')
+  if (!can(caps, 'scheduled_power')) unsupported.push('定时')
+  if (!can(caps, 'threshold_stop')) unsupported.push('超限停机')
+  if (!can(caps, 'balance_query')) unsupported.push('余额')
+  if (!can(caps, 'spot_keep_alive')) unsupported.push('保活')
+  if (!can(caps, 'ip_rotate')) unsupported.push('换 IP')
 
-  const nodes: HTMLElement[] = []
-  if (unsupported.length === 0) {
-    nodes.push(
-      el('h3', { class: 'form-title', text: '能力' }),
-      el('p', { class: 'capability-ok', text: '支持全部自动化能力。' }),
-    )
-  } else {
-    nodes.push(
-      el('h3', { class: 'form-title', text: '本厂商不支持' }),
-      el(
-        'ul',
-        { class: 'capability-list' },
-        ...unsupported.map((note) => el('li', { text: note })),
-      ),
-    )
-  }
-  nodes.push(
+  const scope = caps.quota_scope === 'account' ? '账号级' : '实例级'
+  const extra = unsupported.length ? ` · 不支持：${unsupported.join(' / ')}` : ''
+  return [
     el('p', {
       class: 'field-hint',
-      text: `配额口径：${caps.quota_scope === 'account' ? '账号级共享' : '实例级套餐'} · ${caps.period_label}`,
+      text: `配额：${scope} · ${caps.period_label}${extra}`,
     }),
-  )
-  return nodes
+  ]
 }

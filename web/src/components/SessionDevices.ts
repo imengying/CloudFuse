@@ -29,7 +29,7 @@ export function openDevices(): void {
   void reload()
 
   async function kickOthers(): Promise<void> {
-    if (!window.confirm('确定将其他所有登录设备下线？当前设备不受影响。')) return
+    if (!window.confirm('踢出除当前外的所有登录设备？')) return
     try {
       const { removed } = await api.revokeOtherSessions()
       toast(removed > 0 ? `已下线 ${removed} 台其他设备` : '没有其他在线设备', 'ok')
@@ -66,7 +66,7 @@ export function openDevices(): void {
                   text: '退出',
                   on: {
                     click: () => {
-                      if (!window.confirm(`确定踢出设备「${session.device || '未知设备'}」？`)) return
+                      if (!window.confirm(`踢出「${session.device || '未知设备'}」？`)) return
                       void api
                         .revokeSession(session.sid)
                         .then(() => {

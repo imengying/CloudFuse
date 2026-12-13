@@ -1040,22 +1040,6 @@ p {
   margin-bottom: 8px;
 }
 
-.capability-list {
-  margin: 0;
-  padding-left: 18px;
-  font-size: 12.5px;
-  color: var(--text-muted);
-}
-
-.capability-list li {
-  margin-bottom: 2px;
-}
-
-.capability-ok {
-  font-size: 12.5px;
-  color: var(--ok);
-}
-
 .form-error {
   color: var(--danger);
   font-size: 12.5px;

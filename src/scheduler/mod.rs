@@ -115,14 +115,12 @@ impl NotifyGate {
         Self { channels }
     }
 
-    /// 空闸门：测试与「明确不发通知」的路径使用。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn disabled() -> Self {
         Self::default()
     }
 
-    /// 是否配置了至少一个渠道（供日报摘要与测试断言）。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn has_channels(&self) -> bool {
         !self.channels.is_empty()
     }
@@ -252,10 +250,6 @@ pub async fn channels_from_env(env: &worker::Env) -> worker::Result<Channels> {
 
 /// 已解密的账号运行上下文。
 pub struct AccountRuntime {
-    /// 供将来「按账号」的运行时状态（指标、追踪）使用；
-    /// 目前调用方都直接持有 `account`，因此仅保留不读。
-    #[allow(dead_code)]
-    pub account_id: i64,
     pub provider: ProviderId,
     pub capabilities: Capabilities,
     pub ctx: AccountContext,
@@ -281,7 +275,6 @@ pub fn build_runtime(
         crate::provider::decrypt_credentials(crypto, provider, &account.credentials_enc)?;
     let client = ProviderClient::new(&ctx, credentials)?;
     Ok(AccountRuntime {
-        account_id: account.id,
         provider,
         capabilities: provider.capabilities(),
         ctx,

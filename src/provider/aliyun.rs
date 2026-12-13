@@ -74,29 +74,6 @@ pub enum SiteType {
     Intl,
 }
 
-impl SiteType {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            SiteType::China => "china",
-            SiteType::Intl => "intl",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            SiteType::China => "中国站",
-            SiteType::Intl => "国际站",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Self {
-        match raw.trim() {
-            "intl" => SiteType::Intl,
-            _ => SiteType::China,
-        }
-    }
-}
-
 /// 停机模式：节省停机（不收计算资源费）/ 普通停机（保留资源继续计费）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -110,13 +87,6 @@ impl StopMode {
         match self {
             StopMode::StopCharging => "StopCharging",
             StopMode::KeepCharging => "KeepCharging",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            StopMode::StopCharging => "节省停机",
-            StopMode::KeepCharging => "普通停机",
         }
     }
 
@@ -380,22 +350,6 @@ impl AliyunClient {
             config,
             endpoints,
         }
-    }
-
-    /// 仅供「能力闸门」单测使用：不持有真实凭据。
-    #[cfg(test)]
-    pub fn for_test() -> Self {
-        Self::new(
-            AliyunCredentials {
-                access_key_id: "test".into(),
-                access_key_secret: "test".into(),
-            },
-            AliyunConfig::default(),
-        )
-    }
-
-    pub fn config(&self) -> &AliyunConfig {
-        &self.config
     }
 
     // -----------------------------------------------------------------------

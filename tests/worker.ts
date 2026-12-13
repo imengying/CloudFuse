@@ -608,7 +608,7 @@ const db = await mf.getD1Database('DB')
 const base = 'https://cloudfuse.test'
 
 async function applyMigrations(): Promise<void> {
-  const sql = await readFile('migrations/0001_init.sql', 'utf8')
+  const sql = await readFile('migrations/init_001.sql', 'utf8')
   const statements = sql
     .split(';')
     .map((statement) => statement.trim())

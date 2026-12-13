@@ -18,11 +18,6 @@
 //! 堆分配 —— 对 Wasm 体积和 CPU 都不划算，而实现只有两个。
 //! 因此 [`ProviderClient`] 用 enum + `match` 分发，零成本且编译期可穷举。
 
-// Provider 层对外暴露的契约型 API（`Subject`、`PowerAction::as_str`、
-// `ProviderClient::id/capabilities` 等）是「多云扩展接口」的一部分：
-// 当前只有部分被路由调用，但删掉会让扩展厂商时必须重新设计。
-#![allow(dead_code)]
-
 pub mod aliyun;
 pub mod lightsail;
 pub mod quota;
@@ -246,51 +241,6 @@ impl OverLimitAction {
 pub enum PowerAction {
     Start,
     Stop,
-}
-
-impl PowerAction {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            PowerAction::Start => "start",
-            PowerAction::Stop => "stop",
-        }
-    }
-}
-
-/// 配额主体：`(scope, subject)`。数据库主键的一部分。
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Subject {
-    pub scope: QuotaScope,
-    /// 账号级为配额池名，实例级为实例 ID。账号级单池时为空串。
-    pub subject: String,
-    /// 面板展示名，例如「中国内地流量池」「web-1（新加坡）」。
-    pub label: String,
-}
-
-impl Subject {
-    pub fn account(label: impl Into<String>) -> Self {
-        Self {
-            scope: QuotaScope::Account,
-            subject: String::new(),
-            label: label.into(),
-        }
-    }
-
-    pub fn pool(pool: impl Into<String>, label: impl Into<String>) -> Self {
-        Self {
-            scope: QuotaScope::Account,
-            subject: pool.into(),
-            label: label.into(),
-        }
-    }
-
-    pub fn instance(key: impl Into<String>, label: impl Into<String>) -> Self {
-        Self {
-            scope: QuotaScope::Instance,
-            subject: key.into(),
-            label: label.into(),
-        }
-    }
 }
 
 // ===========================================================================
@@ -569,14 +519,6 @@ impl ProviderConfig {
             )),
         }
     }
-
-    pub fn to_json(&self) -> String {
-        match self {
-            ProviderConfig::Aliyun(c) => serde_json::to_string(c),
-            ProviderConfig::Lightsail(c) => serde_json::to_string(c),
-        }
-        .unwrap_or_else(|_| "{}".to_string())
-    }
 }
 
 // ===========================================================================
@@ -619,17 +561,6 @@ impl ProviderClient {
                 "凭据类型与 Provider 不匹配（密文可能来自其它厂商）".into(),
             )),
         }
-    }
-
-    pub fn id(&self) -> ProviderId {
-        match self {
-            ProviderClient::Aliyun(_) => ProviderId::AliyunCdt,
-            ProviderClient::Lightsail(_) => ProviderId::AwsLightsail,
-        }
-    }
-
-    pub fn capabilities(&self) -> Capabilities {
-        self.id().capabilities()
     }
 
     /// 账期标签与边界（纯函数，无 I/O）。
@@ -757,6 +688,7 @@ pub struct BillingPeriod {
 }
 
 impl BillingPeriod {
+    #[cfg(test)]
     pub fn contains(&self, at_ms: i64) -> bool {
         (self.start_ms..self.end_ms).contains(&at_ms)
     }
@@ -1010,21 +942,6 @@ mod tests {
             Poll::Ready(value) => value,
             Poll::Pending => panic!("Unsupported 分支必须立即返回，不得发起网络请求"),
         }
-    }
-
-    #[test]
-    fn subject_constructors() {
-        let account = Subject::account("账号共享配额");
-        assert_eq!(account.scope, QuotaScope::Account);
-        assert_eq!(account.subject, "");
-
-        let pool = Subject::pool("domestic", "中国内地");
-        assert_eq!(pool.scope, QuotaScope::Account);
-        assert_eq!(pool.subject, "domestic");
-
-        let instance = Subject::instance("web-1", "web-1（新加坡）");
-        assert_eq!(instance.scope, QuotaScope::Instance);
-        assert_eq!(instance.subject, "web-1");
     }
 
     #[test]

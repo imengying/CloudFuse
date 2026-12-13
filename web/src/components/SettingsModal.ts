@@ -21,9 +21,9 @@ import {
 } from '@/components/Modal'
 
 const BARK_LEVELS = [
-  { value: 'active', label: '默认（亮屏提示）' },
-  { value: 'timeSensitive', label: '时效性通知（穿透专注模式）' },
-  { value: 'critical', label: '重要警告（忽略静音）' },
+  { value: 'active', label: '默认（active）' },
+  { value: 'timeSensitive', label: '时效性（timeSensitive）' },
+  { value: 'critical', label: '重要警告（critical）' },
 ]
 
 export function openSettings(
@@ -70,7 +70,7 @@ export function openSettings(
   })
   const turnstileSecretKey = textInput('', {
     type: 'password',
-    placeholder: settings.turnstile.configured ? '留空表示不修改' : 'Turnstile Secret Key',
+    placeholder: settings.turnstile.configured ? '留空不变' : 'Secret Key',
   })
 
   // ---- 通知 ----
@@ -80,14 +80,14 @@ export function openSettings(
   })
   const telegramToken = textInput('', {
     type: 'password',
-    placeholder: settings.telegram.configured ? '留空表示不修改' : 'Bot Token',
+    placeholder: settings.telegram.configured ? '留空不变' : 'Bot Token',
   })
 
   const barkEnabled = toggle('启用 Bark', settings.bark.enabled)
   const barkUrl = textInput(settings.bark.server_url, { placeholder: 'https://api.day.app' })
   const barkKey = textInput('', {
     type: 'password',
-    placeholder: settings.bark.configured ? '留空表示不修改' : 'Device Key',
+    placeholder: settings.bark.configured ? '留空不变' : 'Device Key',
   })
   const barkNormalLevel = selectInput(BARK_LEVELS, settings.bark.normal_level || 'active')
   const barkAlertLevel = selectInput(BARK_LEVELS, settings.bark.alert_level || 'timeSensitive')
@@ -99,12 +99,7 @@ export function openSettings(
   function renderGroups(): void {
     dnsGroupHost.replaceChildren()
     if (dnsGroups.length === 0) {
-      dnsGroupHost.append(
-        el('p', {
-          class: 'hint',
-          text: '还没有 DDNS 分组。新建一个后，实例卡片上就能开启 DDNS 并选择它。',
-        }),
-      )
+      dnsGroupHost.append(el('p', { class: 'hint', text: '暂无 DDNS 分组' }))
     }
     for (const group of dnsGroups) {
       const usage = group.usage ?? 0
@@ -139,7 +134,7 @@ export function openSettings(
     const suffix = textInput(group?.suffix ?? '', { placeholder: 'lightsail.example.com' })
     const token = textInput('', {
       type: 'password',
-      placeholder: group?.token_configured ? '留空表示不修改' : 'API Token（需 DNS 编辑权限）',
+      placeholder: group?.token_configured ? '留空不变' : 'Zone DNS Edit Token',
     })
     const result = el('p', { class: 'hint', text: '' })
 
@@ -202,10 +197,10 @@ export function openSettings(
       el(
         'div',
         {},
-        field('分组名称', name, '实例侧的选择框里会显示这个名字'),
+        field('分组名称', name),
         field('Zone ID', zone),
-        field('域名后缀', suffix, '实例记录会成为 <记录名>.<此后缀>'),
-        field('API Token', token, '仅存密文；留空表示沿用原 Token'),
+        field('域名后缀', suffix, '<记录名>.<后缀>'),
+        field('API Token', token, '留空不变'),
         result,
       ),
       el(
@@ -221,11 +216,8 @@ export function openSettings(
 
   async function removeGroup(group: DnsGroup): Promise<void> {
     const usage = group.usage ?? 0
-    const hint =
-      usage > 0
-        ? `该分组正被 ${usage} 项规则使用，删除后这些规则的 DDNS 会被关闭。`
-        : '删除后无法恢复。'
-    if (!confirm(`删除分组「${group.name}」？\n${hint}`)) return
+    const hint = usage > 0 ? `\n将解绑 ${usage} 项规则的 DDNS。` : ''
+    if (!confirm(`删除分组「${group.name}」？${hint}`)) return
     try {
       const res = await api.deleteDnsGroup(group.id)
       await reloadGroups()
@@ -272,12 +264,12 @@ export function openSettings(
   body.append(
     section('通用', [
       field('外观', themeSelect),
-      field('时区', timezoneSelect, '定时开关机与日报按此时区执行'),
+      field('时区', timezoneSelect, '定时任务与日报时区'),
     ]),
     section('登录安全', [
       turnstileEnabled,
       field('Turnstile Site Key', turnstileSiteKey),
-      field('Turnstile Secret Key', turnstileSecretKey, '同时配置 Site Key 与 Secret Key 后生效'),
+      field('Turnstile Secret Key', turnstileSecretKey),
     ]),
     section('通知', [
       telegramEnabled,
@@ -299,10 +291,6 @@ export function openSettings(
     section('DDNS 分组', [
       dnsGroupHost,
       el('div', { class: 'button-row' }, ghostButton('新建分组', () => openGroupEditor())),
-      el('p', {
-        class: 'hint',
-        text: '配额规则里开启 DDNS 后，从这些分组里选一个即可；记录名默认取实例名。',
-      }),
     ]),
     section('每日推送', [
       reportEnabled,
@@ -318,7 +306,7 @@ export function openSettings(
     ]),
     section('高级', [
       field('日志级别', logLevel),
-      field('任务互斥锁超时（分钟）', lockMinutes, '防止异常中断的任务长期占锁（1–30 分钟）'),
+      field('任务互斥锁超时（分钟）', lockMinutes, '1–30 分钟'),
     ]),
     section('能力矩阵', [capabilityTable(settings)]),
   )

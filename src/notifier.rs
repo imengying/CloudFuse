@@ -104,17 +104,6 @@ impl Message {
         self
     }
 
-    /// 纯文本渲染（供日志与排障用；Telegram 走 HTML 模式）。
-    #[allow(dead_code)]
-    pub fn plain_text(&self) -> String {
-        let mut out = format!("【{}】\n{}", self.title, self.body);
-        for detail in &self.details {
-            out.push_str("\n• ");
-            out.push_str(detail);
-        }
-        out
-    }
-
     /// Bark 的 body（标题已单独传，避免重复）。
     pub fn bark_body(&self) -> String {
         let mut out = self.body.clone();
@@ -698,17 +687,6 @@ mod tests {
         };
         assert!(!empty.any_success());
         assert_eq!(empty.summary(), "未配置任何通知渠道");
-    }
-
-    #[test]
-    fn plain_text_rendering() {
-        let message = Message::alert("超限", "已使用 120%")
-            .with_detail("实例 i-1 已停机")
-            .with_detail("实例 i-2 停机失败");
-        let text = message.plain_text();
-        assert!(text.contains("【超限】"));
-        assert!(text.contains("• 实例 i-1 已停机"));
-        assert!(text.contains("• 实例 i-2 停机失败"));
     }
 
     #[test]
