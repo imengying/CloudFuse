@@ -1,11 +1,8 @@
 /**
- * Toast 容器
- * ============================================================================
- * 固定右上角，最多同时显示 4 条。用 `role="status"` 让读屏软件播报。
+ * Toast 容器（对齐 CDT-Monitor 卡片质感，配合 Popover API 浮于 <dialog> 之上）
  */
 
 import { el, iconSvg } from '@/lib/dom'
-
 import { icons } from '@/lib/icons'
 import { dismissToast, type Toast } from '@/lib/store'
 
@@ -14,22 +11,21 @@ export function renderToasts(root: HTMLElement, toasts: Toast[]): void {
   root.replaceChildren(
     ...visible.map((toast) => {
       const closeBtn = el('button', {
-        class: 'icon-button',
+        class: 'toast-close',
         type: 'button',
         'aria-label': '关闭提示',
         on: { click: () => dismissToast(toast.id) },
       })
-      closeBtn.append(iconSvg(icons.close, 14))
+      closeBtn.append(iconSvg(icons.close, 13))
       return el(
         'div',
         { class: `toast toast--${toast.tone}`, role: 'status' },
-        iconSvg(toast.tone === 'ok' ? icons.check : icons.alert, 14),
-        el('span', { class: 'toast-text', text: toast.text }),
+        iconSvg(toast.tone === 'ok' ? icons.check : icons.alert, 18),
+        el('span', { text: toast.text }),
         closeBtn,
       )
     }),
   )
-  // Popover API 把 Toast 容器提升到 Top Layer 顶部，避免被 <dialog>::backdrop 遮挡
   const pop = root as HTMLElement & {
     showPopover?: () => void
     hidePopover?: () => void
@@ -38,7 +34,7 @@ export function renderToasts(root: HTMLElement, toasts: Toast[]): void {
     try {
       pop.hidePopover()
     } catch {
-      // 尚未处于打开状态时忽略
+      // 未打开时忽略
     }
     if (visible.length > 0 && root.isConnected) {
       try {

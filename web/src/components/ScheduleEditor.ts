@@ -207,7 +207,7 @@ export function openScheduleEditor(
 
   const body = el(
     'div',
-    {},
+    { class: 'form-stack' },
     el('h3', { class: 'form-title', text: instance.name || instance.key }),
     el('p', { class: 'field-hint', text: `时区：${timezone}` }),
     field('定时模式', modeSelect),

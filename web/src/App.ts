@@ -1,17 +1,5 @@
 /**
- * 主控制台外壳
- * ============================================================================
- * 结构：
- *
- *   app-shell
- *   ├ topbar        品牌 · 刷新/设置/日志/设备/退出
- *   ├ metric-strip  汇总（账号数 / 运行实例 / 本账期用量 / 超限数）
- *   ├ error-banner  概览失败提示
- *   └ account-grid  账号卡片
- *
- * 渲染策略：外壳构建一次，各区块按 `updateShell(state)` 增量刷新，
- * 且仅在概览数据/加载/错误状态变化时重建卡片，避免 Toast 提示打断用户
- * 正在展开的 IP 或按钮焦点。
+ * 主控制台外壳（对齐 CDT-Monitor 视觉与交互结构）
  */
 
 import {
@@ -49,17 +37,31 @@ import { closeAllModals } from '@/components/Modal'
 
 const POLL_MS = 60_000
 
+function brandLockup(centered = false): HTMLElement {
+  return el(
+    'div',
+    { class: `brand-lockup${centered ? ' brand-lockup--center' : ''}` },
+    el('span', { class: 'brand-mark', 'aria-hidden': 'true' }, iconSvg(icons.cloud, 22)),
+    el('div', {}, el('b', { text: 'CloudFuse' }), el('span', { class: 'brand-sub', text: '多云流量监控' })),
+  )
+}
+
 export class App {
   private readonly root: HTMLElement
   private readonly toastRoot: HTMLElement
   private grid: HTMLElement | null = null
+  private emptyCard: HTMLButtonElement | null = null
   private metricStrip: HTMLElement | null = null
   private errorBanner: HTMLElement | null = null
   private refreshButton: HTMLButtonElement | null = null
+  private mobileMenuButton: HTMLButtonElement | null = null
+  private actionsBox: HTMLElement | null = null
   private pollTimer: number | null = null
   private logoutConfirmTimer: number | null = null
   private cleanupThemeListener: (() => void) | null = null
+  private cleanupMenuListeners: (() => void) | null = null
   private cleanupLogin: (() => void) | null = null
+  private menuOpen = false
   private lastPhase: AppState['phase'] | null = null
   private lastLoginSiteKey = ''
   private lastOverview: OverviewResponse | null = null
@@ -123,10 +125,6 @@ export class App {
     this.schedulePoll()
   }
 
-  // -------------------------------------------------------------------------
-  // 状态分发
-  // -------------------------------------------------------------------------
-
   private onStateChange(state: Readonly<AppState>): void {
     if (state.phase !== this.lastPhase) {
       this.lastPhase = state.phase
@@ -145,7 +143,14 @@ export class App {
   private switchPhase(state: Readonly<AppState>): void {
     this.teardown()
     if (state.phase === 'booting') {
-      this.root.replaceChildren(el('div', { class: 'boot-screen' }, el('p', { text: '正在加载…' })))
+      this.root.replaceChildren(
+        el(
+          'div',
+          { class: 'center-stage center-stage--loading' },
+          brandLockup(true),
+          iconSvg(icons.spinner, 26, 'loading-glyph spin'),
+        ),
+      )
       return
     }
     if (state.phase === 'unauthenticated') {
@@ -157,31 +162,41 @@ export class App {
     this.schedulePoll()
   }
 
-  // -------------------------------------------------------------------------
-  // 外壳
-  // -------------------------------------------------------------------------
+  private closeMenu(): void {
+    if (!this.menuOpen) return
+    this.menuOpen = false
+    this.actionsBox?.classList.remove('open')
+    this.mobileMenuButton?.setAttribute('aria-expanded', 'false')
+  }
 
   private renderShell(state: Readonly<AppState>): void {
     const refreshButton = iconButton({
       label: '刷新全部',
       icon: icons.refresh,
-      onClick: () => void refreshAll(),
+      onClick: () => {
+        this.closeMenu()
+        void refreshAll()
+      },
     })
     this.refreshButton = refreshButton
 
     const themeButton = iconButton({
-      label: '切换主题',
+      label: currentTheme() === 'dark' ? '切换到浅色' : '切换到深色',
       icon: currentTheme() === 'dark' ? icons.sun : icons.moon,
       onClick: () => {
+        this.closeMenu()
         const next = toggleTheme()
-        const icon = themeButton.querySelector('svg')
-        if (icon) icon.replaceWith(iconSvg(next === 'dark' ? icons.sun : icons.moon, 18))
+        paintTheme(next)
       },
     })
-    const onThemeChange = (): void => {
+    const paintTheme = (theme = currentTheme()): void => {
       const icon = themeButton.querySelector('svg')
-      if (icon) icon.replaceWith(iconSvg(currentTheme() === 'dark' ? icons.sun : icons.moon, 18))
+      if (icon) icon.replaceWith(iconSvg(theme === 'dark' ? icons.sun : icons.moon, 18))
+      const tip = theme === 'dark' ? '切换到浅色' : '切换到深色'
+      themeButton.dataset.tip = tip
+      themeButton.setAttribute('aria-label', tip)
     }
+    const onThemeChange = (): void => paintTheme()
     window.addEventListener(THEME_EVENT, onThemeChange)
     this.cleanupThemeListener = () => window.removeEventListener(THEME_EVENT, onThemeChange)
 
@@ -192,86 +207,129 @@ export class App {
       onClick: () => {
         if (!armedLogout) {
           armedLogout = true
-          logoutButton.classList.add('icon-button--danger')
+          logoutButton.classList.add('icon-button--danger', 'is-armed')
           logoutButton.setAttribute('data-tip', '再次点击确认退出')
           logoutButton.setAttribute('aria-label', '再次点击确认退出')
           if (this.logoutConfirmTimer !== null) window.clearTimeout(this.logoutConfirmTimer)
           this.logoutConfirmTimer = window.setTimeout(() => {
             armedLogout = false
-            logoutButton.classList.remove('icon-button--danger')
+            logoutButton.classList.remove('icon-button--danger', 'is-armed')
             logoutButton.setAttribute('data-tip', '退出登录')
             logoutButton.setAttribute('aria-label', '退出登录')
             this.logoutConfirmTimer = null
-          }, 4000)
+          }, 3500)
           return
         }
         if (this.logoutConfirmTimer !== null) window.clearTimeout(this.logoutConfirmTimer)
         this.logoutConfirmTimer = null
         armedLogout = false
+        this.closeMenu()
         void logout()
       },
     })
 
-    const metrics = el('div', { class: 'metric-strip' })
-    const banner = el('div', { class: 'error-banner' })
+    const actions = el(
+      'div',
+      { class: 'topbar-actions', id: 'dashboard-actions' },
+      iconButton({
+        label: '添加云账号',
+        icon: icons.plus,
+        onClick: () => {
+          this.closeMenu()
+          this.createAccount()
+        },
+      }),
+      refreshButton,
+      themeButton,
+      iconButton({
+        label: '日志',
+        icon: icons.activity,
+        onClick: () => {
+          this.closeMenu()
+          openLogs()
+        },
+      }),
+      iconButton({
+        label: '登录设备',
+        icon: icons.devices,
+        onClick: () => {
+          this.closeMenu()
+          openDevices()
+        },
+      }),
+      iconButton({
+        label: '设置',
+        icon: icons.settings,
+        onClick: () => {
+          this.closeMenu()
+          this.openSettings()
+        },
+      }),
+      logoutButton,
+    )
+    this.actionsBox = actions
+
+    const mobileBtn = iconButton({
+      label: '菜单',
+      icon: icons.menu,
+      className: 'mobile-menu',
+      onClick: () => {
+        this.menuOpen = !this.menuOpen
+        actions.classList.toggle('open', this.menuOpen)
+        mobileBtn.setAttribute('aria-expanded', String(this.menuOpen))
+      },
+    })
+    mobileBtn.setAttribute('aria-expanded', 'false')
+    mobileBtn.setAttribute('aria-controls', 'dashboard-actions')
+    this.mobileMenuButton = mobileBtn
+
+    const header = el('header', { class: 'topbar' }, brandLockup(), actions, mobileBtn)
+    const onDocDown = (event: PointerEvent): void => {
+      if (this.menuOpen && event.target instanceof Node && !header.contains(event.target)) {
+        this.closeMenu()
+      }
+    }
+    const onDocKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && this.menuOpen) this.closeMenu()
+    }
+    document.addEventListener('pointerdown', onDocDown)
+    document.addEventListener('keydown', onDocKey)
+    this.cleanupMenuListeners = () => {
+      document.removeEventListener('pointerdown', onDocDown)
+      document.removeEventListener('keydown', onDocKey)
+    }
+
+    const metrics = el('section', { class: 'metric-strip' })
+    const banner = el('div', { class: 'error-banner', role: 'alert' })
     banner.hidden = true
     const grid = el('div', { class: 'account-grid' })
+
+    const emptyCard = el(
+      'button',
+      {
+        class: 'empty-state',
+        type: 'button',
+        on: { click: () => this.createAccount() },
+      },
+      iconSvg(icons.cloud, 35),
+      el('h3', { text: '添加第一个云账号' }),
+      el('p', { text: '支持阿里云 CDT 与 AWS 光帆多区域流量监控与熔断' }),
+      el('span', {}, el('span', { text: '添加云账号' }), iconSvg(icons.chevronRight, 16)),
+    ) as HTMLButtonElement
+    emptyCard.hidden = true
+
     this.metricStrip = metrics
     this.errorBanner = banner
     this.grid = grid
+    this.emptyCard = emptyCard
 
-    const shell = el(
-      'div',
-      { class: 'app-shell' },
-      el(
-        'header',
-        { class: 'topbar' },
-        el(
-          'div',
-          { class: 'brand' },
-          el('img', {
-            class: 'brand-mark',
-            src: '/favicon.svg',
-            alt: '',
-            width: '26',
-            height: '26',
-            'aria-hidden': 'true',
-          }),
-          el('h1', { text: 'CloudFuse' }),
-          el('span', { class: 'brand-sub', text: '多云流量监控' }),
-        ),
-        el(
-          'div',
-          { class: 'topbar-actions' },
-          refreshButton,
-          iconButton({ label: '设置', icon: icons.settings, onClick: () => this.openSettings() }),
-          iconButton({ label: '日志', icon: icons.activity, onClick: openLogs }),
-          iconButton({ label: '登录设备', icon: icons.devices, onClick: openDevices }),
-          themeButton,
-          logoutButton,
-        ),
-      ),
-      metrics,
-      banner,
-      grid,
-      el(
-        'button',
-        {
-          class: 'fab',
-          type: 'button',
-          'aria-label': '添加账号',
-          'data-tip': '添加云账号',
-          on: { click: () => this.createAccount() },
-        },
-        iconSvg(icons.plus, 20),
-      ),
-    )
+    const shell = el('main', { class: 'app-shell' }, header, banner, metrics, grid, emptyCard)
     this.root.replaceChildren(shell)
     this.updateShell(state, true)
   }
 
   private updateShell(state: Readonly<AppState>, force = false): void {
-    if (!this.grid || !this.metricStrip || !this.errorBanner) return
+    if (!this.grid || !this.metricStrip || !this.errorBanner || !this.emptyCard) return
 
     if (this.refreshButton) {
       const busy = state.refreshingAll || state.overviewLoading
@@ -295,9 +353,10 @@ export class App {
     if (state.overviewError) {
       this.errorBanner.hidden = false
       this.errorBanner.replaceChildren(
+        iconSvg(icons.alert, 16),
         el('span', { text: `加载失败：${state.overviewError}` }),
         el('button', {
-          class: 'button button--ghost button--small',
+          class: 'button button--secondary button--small',
           type: 'button',
           text: '重试',
           on: { click: () => void loadOverview() },
@@ -309,9 +368,9 @@ export class App {
 
     const overview = state.overview
     if (!overview) {
-      if (!state.overviewLoading) {
-        this.grid.replaceChildren(el('p', { class: 'empty-hint', text: '暂无云账号，点击右下角 + 添加' }))
-      }
+      this.metricStrip.replaceChildren(...metricCells(null, true))
+      this.emptyCard.hidden = state.overviewLoading
+      this.grid.hidden = true
       return
     }
 
@@ -320,9 +379,13 @@ export class App {
     if (!overviewDataChanged) return
 
     if (overview.accounts.length === 0) {
-      this.grid.replaceChildren(el('p', { class: 'empty-hint', text: '暂无云账号，点击右下角 + 添加' }))
+      this.grid.replaceChildren()
+      this.grid.hidden = true
+      this.emptyCard.hidden = false
       return
     }
+    this.emptyCard.hidden = true
+    this.grid.hidden = false
     this.grid.replaceChildren(
       ...overview.accounts.map((account) => accountCard(account, this.handlers)),
     )
@@ -336,21 +399,23 @@ export class App {
     this.logoutConfirmTimer = null
     this.cleanupThemeListener?.()
     this.cleanupThemeListener = null
+    this.cleanupMenuListeners?.()
+    this.cleanupMenuListeners = null
     this.cleanupLogin?.()
     this.cleanupLogin = null
     this.grid = null
+    this.emptyCard = null
     this.metricStrip = null
     this.errorBanner = null
     this.refreshButton = null
+    this.mobileMenuButton = null
+    this.actionsBox = null
+    this.menuOpen = false
     this.lastOverview = null
     this.lastOverviewLoading = false
     this.lastOverviewError = ''
     this.root.replaceChildren()
   }
-
-  // -------------------------------------------------------------------------
-  // 操作
-  // -------------------------------------------------------------------------
 
   private requireSettings() {
     const settings = store.get().settings
@@ -381,7 +446,9 @@ export class App {
   }
 
   private async deleteAccount(account: AccountOverview): Promise<void> {
-    if (!window.confirm(`删除账号「${account.name}」？关联历史、规则与已发布 DNS 记录将一并清理。`)) return
+    if (!window.confirm(`删除账号「${account.name}」？关联历史、规则与已发布 DNS 记录将一并清理。`)) {
+      return
+    }
     try {
       await api.deleteAccount(account.id)
       toast('已删除', 'ok')
@@ -398,30 +465,23 @@ export class App {
   ): Promise<void> {
     try {
       const submitted = await api.power(account.id, instanceKey, action)
-      toast(action === 'start' ? '已提交开机，请稍候…' : '已提交停机，请稍候…', 'ok')
+      toast(action === 'start' ? '已提交开机…' : '已提交停机…', 'ok')
       await runJob(submitted, action === 'start' ? '开机成功' : '停机成功')
     } catch (error) {
       reportError(error, '操作失败')
     }
   }
 
-  /**
-   * 更换实例公网 IP。
-   *
-   * 这是**破坏性**操作（实例地址会变，白名单 / DNS 都要跟着改），
-   * 所以必须让用户确认，而不是点一下就发出去。
-   */
   private async rotateIp(account: AccountOverview, instanceKey: string): Promise<void> {
     const instance = account.instances.find((item) => item.key === instanceKey)
     const name = instance?.name || instanceKey
     const detail = instance?.static_ip
       ? '将分配新静态 IP 并释放旧地址。'
       : '将分配并绑定静态 IP（后续停机不释放）。'
-    const confirmed = window.confirm(`更换「${name}」公网 IP？\n${detail}旧地址立即失效。`)
-    if (!confirmed) return
+    if (!window.confirm(`更换「${name}」公网 IP？\n${detail}旧地址立即失效。`)) return
     try {
       const submitted = await api.rotateIp(account.id, instanceKey)
-      toast('已提交换 IP，正在操作…', 'ok')
+      toast('已提交换 IP…', 'ok')
       await runJob(submitted, '换 IP 完成')
     } catch (error) {
       reportError(error, '换 IP 失败')
@@ -435,56 +495,52 @@ export class App {
   }
 }
 
-/**
- * 顶栏四格汇总。
- *
- * 所有数值（含「占用最高的一项」与单位换算）都由后端 `summary` 给出 ——
- * 前端不排序、不比较、不做 toFixed。
- */
-function metricCells(summary: OverviewSummary, loading: boolean): HTMLElement[] {
-  const dash = (value: string): string => (loading ? '—' : value)
-  const disabled = summary.accounts_total - summary.accounts_enabled
+function metricCells(summary: OverviewSummary | null, loading: boolean): HTMLElement[] {
+  const dash = (value: string): string => (loading || !summary ? '—' : value)
+  const disabled = summary ? summary.accounts_total - summary.accounts_enabled : 0
 
   return [
     cell({
       icon: icons.server,
       tone: 'blue',
-      label: '账号',
-      value: dash(String(summary.accounts_enabled)),
+      label: '云账号',
+      value: dash(String(summary?.accounts_enabled ?? 0)),
       suffix: loading ? '' : '个',
-      sub: loading
-        ? ''
-        : disabled > 0
-          ? `${disabled} 个停用`
-          : `共 ${summary.accounts_total} 个`,
+      sub:
+        loading || !summary
+          ? ''
+          : disabled > 0
+            ? `${disabled} 个停用`
+            : `共 ${summary.accounts_total} 个`,
     }),
     cell({
-      icon: icons.power,
-      tone: summary.instances_running > 0 ? 'green' : 'muted',
-      label: '运行中实例',
-      value: dash(String(summary.instances_running)),
+      icon: icons.activity,
+      tone: (summary?.instances_running ?? 0) > 0 ? 'green' : 'blue',
+      label: '运行中',
+      value: dash(String(summary?.instances_running ?? 0)),
       suffix: loading ? '' : '台',
-      sub: loading ? '' : `共 ${summary.instances_total} 台`,
+      sub: loading || !summary ? '' : `共 ${summary.instances_total} 台`,
     }),
     cell({
       icon: icons.chart,
       tone: 'cyan',
-      label: '本账期用量',
-      value: dash(summary.used_human),
+      label: '累计流量',
+      value: dash(summary?.used_human ?? '0 B'),
       suffix: '',
-      sub: loading
-        ? ''
-        : summary.worst_subject
-          ? `最高 ${summary.worst_percent_text}：${summary.worst_subject}`
-          : '暂无采样',
+      sub:
+        loading || !summary
+          ? ''
+          : summary.worst_subject
+            ? `最高 ${summary.worst_percent_text} · ${summary.worst_subject}`
+            : '暂无采样',
     }),
     cell({
       icon: icons.alert,
-      tone: summary.threshold_fired > 0 ? 'red' : 'amber',
+      tone: (summary?.threshold_fired ?? 0) > 0 ? 'red' : 'amber',
       label: '阈值告警',
-      value: dash(String(summary.threshold_fired)),
+      value: dash(String(summary?.threshold_fired ?? 0)),
       suffix: loading ? '' : '项',
-      sub: loading ? '' : summary.threshold_fired > 0 ? '本账期已触发' : '正常',
+      sub: loading || !summary ? '' : summary.threshold_fired > 0 ? '本账期已触发' : '正常',
     }),
   ]
 }
@@ -504,10 +560,10 @@ function cell(options: {
     el(
       'div',
       { class: 'metric-body' },
-      el('span', { class: 'metric-label', text: options.label }),
+      el('label', { text: options.label }),
       el(
         'strong',
-        { class: 'metric-value' },
+        {},
         options.value,
         options.suffix ? el('small', { text: options.suffix }) : null,
       ),

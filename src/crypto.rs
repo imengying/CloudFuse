@@ -448,12 +448,14 @@ impl<'a> SessionToken<'a> {
 // ===========================================================================
 
 /// 构造 `Set-Cookie` 值。`max_age_seconds <= 0` 表示立即删除。
-pub fn session_cookie(value: &str, max_age_seconds: i64) -> String {
+/// 仅在 HTTPS 请求下附加 `Secure`，避免本地纯 HTTP 局域网/IP 访问时浏览器静默拒收 Cookie。
+pub fn session_cookie(value: &str, max_age_seconds: i64, secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
     if max_age_seconds <= 0 {
-        format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict")
+        format!("{SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly{secure_attr}; SameSite=Strict")
     } else {
         format!(
-            "{SESSION_COOKIE}={value}; Path=/; Max-Age={max_age_seconds}; HttpOnly; Secure; SameSite=Strict"
+            "{SESSION_COOKIE}={value}; Path=/; Max-Age={max_age_seconds}; HttpOnly{secure_attr}; SameSite=Strict"
         )
     }
 }
@@ -619,12 +621,15 @@ mod tests {
 
     #[test]
     fn cookie_helpers() {
-        let cookie = session_cookie("abc", 3600);
+        let cookie = session_cookie("abc", 3600, true);
         assert!(cookie.contains("cloudfuse_session=abc"));
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("Secure"));
         assert!(cookie.contains("SameSite=Strict"));
-        assert!(session_cookie("", 0).contains("Max-Age=0"));
+        let http_cookie = session_cookie("abc", 3600, false);
+        assert!(!http_cookie.contains("Secure"));
+        assert!(http_cookie.contains("HttpOnly"));
+        assert!(session_cookie("", 0, true).contains("Max-Age=0"));
 
         assert_eq!(
             session_token_from_cookie(Some("foo=1; cloudfuse_session=xyz; bar=2")),

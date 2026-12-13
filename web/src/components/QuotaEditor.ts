@@ -130,7 +130,7 @@ export function openQuotaEditor(
 
   const body = el(
     'div',
-    {},
+    { class: 'form-stack' },
     el('h3', { class: 'form-title', text: target.label }),
     el('p', {
       class: 'field-hint',

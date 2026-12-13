@@ -133,6 +133,8 @@ export function openHistory(target: HistoryTarget): void {
   }
 
   openModal('历史用量', body, undefined, {
+    className: 'modal--chart',
+    eyebrow: 'TRAFFIC HISTORY',
     onClose: () => {
       disposed = true
       disposeChart()

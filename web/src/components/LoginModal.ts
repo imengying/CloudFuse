@@ -1,15 +1,13 @@
 /**
- * 登录页
- * ============================================================================
- * Turnstile 只在后端下发了 site key 时才加载脚本 —— 默认不启用，
- * 因此绝大多数部署不会请求 challenges.cloudflare.com。
+ * 登录页（对齐 CDT-Monitor 视觉：居中 glass-card + 带图标凹槽输入框 + 实心主按钮）
  */
 
 import { login } from '@/lib/actions'
 import { ApiError } from '@/api/client'
-import { el, passwordToggleButton } from '@/lib/dom'
+import { el, iconSvg, passwordToggleButton } from '@/lib/dom'
+import { icons } from '@/lib/icons'
 import { toast } from '@/lib/store'
-import { field, textInput } from '@/components/Modal'
+import { field, inputShell } from '@/components/Modal'
 
 interface TurnstileApi {
   render: (
@@ -36,38 +34,48 @@ declare global {
 const TURNSTILE_SCRIPT_ID = 'cloudfuse-turnstile-script'
 
 export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''): () => void {
-  const username = textInput('', { placeholder: '管理员用户名', autocomplete: 'username' })
-  const password = textInput('', {
+  const username = el('input', {
+    type: 'text',
+    placeholder: '管理员用户名',
+    autocomplete: 'username',
+    spellcheck: 'false',
+  }) as HTMLInputElement
+  const password = el('input', {
     type: 'password',
-    placeholder: '密码',
+    placeholder: '请输入管理员密码',
     autocomplete: 'current-password',
-  })
-  const passwordRow = el('div', { class: 'password-wrap' }, password, passwordToggleButton(password))
+  }) as HTMLInputElement
 
   let turnstileToken = ''
   let submitting = false
   let widgetId: string | undefined
   let disposed = false
 
-  const errorBox = el('p', { class: 'form-error', role: 'alert' })
-  const errorNode = el('div', { class: 'login-error' }, errorBox)
+  const errorBox = el('div', { class: 'inline-error', role: 'alert' })
+  const showError = (message: string): void => {
+    errorBox.hidden = false
+    errorBox.replaceChildren(iconSvg(icons.alert, 16), el('span', { text: message }))
+  }
   if (bootError) {
-    errorBox.textContent = bootError
-    errorNode.hidden = false
+    showError(bootError)
   } else {
-    errorNode.hidden = true
+    errorBox.hidden = true
   }
 
-  function showError(message: string): void {
-    errorBox.textContent = message
-    errorNode.hidden = false
-  }
+  const submit = el(
+    'button',
+    { class: 'button button--primary button--full', type: 'submit' },
+    el('span', { text: '登录' }),
+  ) as HTMLButtonElement
 
-  const submit = el('button', {
-    class: 'button button--primary',
-    type: 'submit',
-    text: '登录',
-  }) as HTMLButtonElement
+  const syncSubmit = (): void => {
+    submit.disabled = submitting
+    submit.replaceChildren(
+      ...(submitting
+        ? [iconSvg(icons.spinner, 18, 'spin'), el('span', { text: '验证中…' })]
+        : [el('span', { text: '登录' })]),
+    )
+  }
 
   const host = turnstileHost(
     siteKey,
@@ -89,7 +97,7 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
   const form = el(
     'form',
     {
-      class: 'login-card',
+      class: 'glass-card auth-card',
       on: {
         submit: (event) => {
           event.preventDefault()
@@ -97,24 +105,36 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
         },
       },
     },
-    el('h1', { text: 'CloudFuse' }),
-    el('p', { class: 'login-sub', text: '多云流量监控与熔断' }),
-    field('用户名', username),
-    field('密码', passwordRow),
-    host,
-    errorNode,
+    el('p', { class: 'eyebrow', text: 'CLOUDFUSE · ADMIN ACCESS' }),
+    el('h1', { text: '欢迎回来' }),
+    el('p', { class: 'muted', text: '使用管理员凭据进入多云流量控制台' }),
+    el(
+      'div',
+      { class: 'form-stack' },
+      field('管理员用户名', inputShell({ icon: icons.user, input: username })),
+      field(
+        '管理员密码',
+        inputShell({ icon: icons.key, input: password, trailing: passwordToggleButton(password) }),
+      ),
+      host,
+    ),
+    errorBox,
     submit,
   )
 
   async function submitForm(): Promise<void> {
     if (submitting) return
+    if (!username.value.trim() || !password.value) {
+      showError('请填写用户名与密码')
+      return
+    }
     if (siteKey && !turnstileToken) {
       showError('请先完成人机校验')
       return
     }
     submitting = true
-    submit.disabled = true
-    errorNode.hidden = true
+    errorBox.hidden = true
+    syncSubmit()
     try {
       await login(username.value.trim(), password.value, turnstileToken)
     } catch (error) {
@@ -129,11 +149,13 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
       }
     } finally {
       submitting = false
-      submit.disabled = false
+      syncSubmit()
     }
   }
 
-  root.replaceChildren(el('div', { class: 'login-shell' }, form))
+  root.replaceChildren(
+    el('main', { class: 'login-shell' }, el('div', { class: 'login-card-stack' }, form)),
+  )
   username.focus()
 
   return () => {
@@ -142,14 +164,13 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
       try {
         window.turnstile?.remove?.(widgetId)
       } catch {
-        // 忽略已卸载节点的错误
+        // 忽略已卸载节点
       }
       widgetId = undefined
     }
   }
 }
 
-/** 装载 Turnstile。空 site key 时返回 null（不加载脚本）。 */
 function turnstileHost(
   siteKey: string,
   onToken: (token: string) => void,
@@ -157,7 +178,7 @@ function turnstileHost(
   onMounted: (widgetId: string) => void,
 ): HTMLElement | null {
   if (!siteKey) return null
-  const host = el('div', { class: 'turnstile-host' })
+  const host = el('div', { class: 'cf-turnstile' })
 
   const mount = (): void => {
     if (!window.turnstile || !host.isConnected) return

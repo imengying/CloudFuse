@@ -270,7 +270,7 @@ function renderForm(
     saveButton,
   )
 
-  const formBody = el('div')
+  const formBody = el('div', { class: 'form-stack' })
   if (providerSelect) formBody.append(field('云厂商', providerSelect))
   formBody.append(field('账号名称 *', nameInput), credentialBox, configBox, capabilityBox)
   formBody.append(el('div', { class: 'form-section' }, enabledToggle))

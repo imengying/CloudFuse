@@ -1066,6 +1066,21 @@ async fn handle_session(app: &AppCtx, req: &Request) -> worker::Result<Response>
     })
 }
 
+fn request_is_https(req: &Request) -> bool {
+    if let Ok(Some(proto)) = req.headers().get("X-Forwarded-Proto") {
+        let first = proto.split(',').next().unwrap_or("").trim();
+        if first.eq_ignore_ascii_case("https") {
+            return true;
+        }
+        if first.eq_ignore_ascii_case("http") {
+            return false;
+        }
+    }
+    req.url()
+        .map(|u| u.scheme().eq_ignore_ascii_case("https"))
+        .unwrap_or(true)
+}
+
 async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
     if !same_origin_ok(&req) {
         return error_with_code(403, "跨站请求被拒绝", "cross_origin");
@@ -1167,6 +1182,7 @@ async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response
         Some(session_cookie(
             &token,
             app.advanced.session_ttl_ms / 1000,
+            request_is_https(&req),
         )),
     )
 }
@@ -1220,7 +1236,7 @@ async fn handle_logout(app: &AppCtx, req: &Request) -> worker::Result<Response> 
     json_response(
         &serde_json::json!({ "authenticated": false }),
         200,
-        Some(session_cookie("", 0)),
+        Some(session_cookie("", 0, request_is_https(req))),
     )
 }
 

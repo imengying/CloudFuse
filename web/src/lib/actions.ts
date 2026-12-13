@@ -37,6 +37,9 @@ export async function login(
 ): Promise<void> {
   await api.login(username, password, turnstileToken)
   await bootstrap()
+  if (store.get().phase !== 'ready') {
+    throw new ApiError('登录会话未生效，请检查浏览器 Cookie 设置', 0)
+  }
 }
 
 export async function logout(): Promise<void> {

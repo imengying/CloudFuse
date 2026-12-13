@@ -1,12 +1,11 @@
 /**
- * 设置
- * ============================================================================
- * 六个分区：外观/时区、人机校验、通知、DDNS 分组、日报、高级 + 能力矩阵。
+ * 设置弹窗（对齐 CDT-Monitor：顶部 .settings-tabs 标签页 + 2 列 .form-grid + 底部保存）
  */
 
 import { api, type DnsGroup, type SettingsResponse } from '@/api/client'
 import { can } from '@/lib/capabilities'
-import { el } from '@/lib/dom'
+import { el, iconSvg } from '@/lib/dom'
+import { icons, type IconNode } from '@/lib/icons'
 import { loadSettings, reportError, runJob } from '@/lib/actions'
 import { currentMode, setThemeMode, type ThemeMode } from '@/lib/theme'
 import { toast } from '@/lib/store'
@@ -20,6 +19,8 @@ import {
   toggle,
 } from '@/components/Modal'
 
+type SettingsTab = 'general' | 'notify' | 'ddns' | 'report' | 'system'
+
 const BARK_LEVELS = [
   { value: 'active', label: '默认（active）' },
   { value: 'timeSensitive', label: '时效性（timeSensitive）' },
@@ -32,8 +33,7 @@ export function openSettings(
   onOpenDevices: () => void,
   onOpenLogs: () => void,
 ): void {
-  const body = el('div', { class: 'settings' })
-  const saveButton = primaryButton('保存', () => void save())
+  const saveButton = primaryButton('保存变更', () => void save())
   const footer = el(
     'div',
     { class: 'modal-actions' },
@@ -43,9 +43,8 @@ export function openSettings(
     ghostButton('取消', () => modal.close()),
     saveButton,
   )
-  const modal = openModal('设置', body, footer)
 
-  // ---- 通用 / 外观 ----
+  // ---- 通用 & 安全 ----
   const themeSelect = selectInput(
     [
       { value: 'system', label: '跟随系统' },
@@ -54,17 +53,14 @@ export function openSettings(
     ],
     currentMode(),
   )
-  themeSelect.addEventListener('change', () => {
-    setThemeMode(themeSelect.value as ThemeMode)
-  })
+  themeSelect.addEventListener('change', () => setThemeMode(themeSelect.value as ThemeMode))
 
   const timezoneSelect = selectInput(
     settings.timezone_options.map(([value, label]) => ({ value, label })),
     settings.timezone,
   )
 
-  // ---- 登录人机校验（Turnstile） ----
-  const turnstileEnabled = toggle('登录启用 Cloudflare Turnstile', settings.turnstile.enabled)
+  const turnstileEnabled = toggle('启用 Cloudflare Turnstile', settings.turnstile.enabled)
   const turnstileSiteKey = textInput(settings.turnstile.site_key ?? '', {
     placeholder: '0x4AAAAAAA...',
   })
@@ -99,29 +95,31 @@ export function openSettings(
   function renderGroups(): void {
     dnsGroupHost.replaceChildren()
     if (dnsGroups.length === 0) {
-      dnsGroupHost.append(el('p', { class: 'hint', text: '暂无 DDNS 分组' }))
+      dnsGroupHost.append(el('p', { class: 'empty-hint', text: '暂无 DDNS 分组' }))
     }
     for (const group of dnsGroups) {
       const usage = group.usage ?? 0
       dnsGroupHost.append(
         el(
           'div',
-          { class: 'dns-group-row' },
+          { class: 'account-editor account-editor--row' },
           el(
             'div',
-            { class: 'dns-group-main' },
-            el('span', { class: 'dns-group-name', text: group.name }),
-            el('span', { class: 'dns-group-suffix', text: `*.${group.suffix}` }),
-            usage > 0 ? el('span', { class: 'badge badge--muted', text: `${usage} 项` }) : null,
-            !group.configured
-              ? el('span', { class: 'badge badge--warn', text: '配置不完整' })
-              : null,
-          ),
-          el(
-            'div',
-            { class: 'instance-actions' },
-            ghostButton('编辑', () => openGroupEditor(group)),
-            ghostButton('删除', () => void removeGroup(group)),
+            { class: 'account-editor__head' },
+            el(
+              'div',
+              {},
+              el('b', { text: group.name }),
+              el('small', {
+                text: `*.${group.suffix}${usage > 0 ? ` · ${usage} 项` : ''}${!group.configured ? ' · 配置不完整' : ''}`,
+              }),
+            ),
+            el(
+              'div',
+              { class: 'account-editor__actions' },
+              ghostButton('编辑', () => openGroupEditor(group)),
+              ghostButton('删除', () => void removeGroup(group)),
+            ),
           ),
         ),
       )
@@ -129,14 +127,14 @@ export function openSettings(
   }
 
   function openGroupEditor(group?: DnsGroup): void {
-    const name = textInput(group?.name ?? '', { placeholder: '例如：主站 / 博客 / 测试' })
+    const name = textInput(group?.name ?? '', { placeholder: '主站 / 节点' })
     const zone = textInput(group?.zone_id ?? '', { placeholder: '32 位十六进制 Zone ID' })
-    const suffix = textInput(group?.suffix ?? '', { placeholder: 'lightsail.example.com' })
+    const suffix = textInput(group?.suffix ?? '', { placeholder: 'nodes.example.com' })
     const token = textInput('', {
       type: 'password',
       placeholder: group?.token_configured ? '留空不变' : 'Zone DNS Edit Token',
     })
-    const result = el('p', { class: 'hint', text: '' })
+    const result = el('p', { class: 'field-hint', text: '' })
 
     let savingGroup = false
     const saveGroupBtn = primaryButton('保存', () => void saveGroup())
@@ -183,10 +181,10 @@ export function openSettings(
           api_token: token.value,
         })
         result.textContent = `连接成功：Zone「${res.zone_name}」可写入`
-        result.className = 'hint hint--ok'
+        result.className = 'field-hint text-ok'
       } catch (error) {
         result.textContent = error instanceof Error ? error.message : '校验失败'
-        result.className = 'hint hint--error'
+        result.className = 'field-hint text-danger'
       } finally {
         testGroupBtn.disabled = false
       }
@@ -196,7 +194,7 @@ export function openSettings(
       group ? '编辑 DDNS 分组' : '新建 DDNS 分组',
       el(
         'div',
-        {},
+        { class: 'form-stack' },
         field('分组名称', name),
         field('Zone ID', zone),
         field('域名后缀', suffix, '<记录名>.<后缀>'),
@@ -232,7 +230,6 @@ export function openSettings(
     const data = await api.listDnsGroups()
     dnsGroups = data.groups
     renderGroups()
-    // 同步全局 store，使配额编辑器立刻拿到最新分组
     await loadSettings()
   }
 
@@ -261,55 +258,115 @@ export function openSettings(
     { type: 'number', min: '1', max: '30', step: '1' },
   )
 
-  body.append(
-    section('通用', [
-      field('外观', themeSelect),
-      field('时区', timezoneSelect, '定时任务与日报时区'),
-    ]),
-    section('登录安全', [
+  // ---- 分页内容 ----
+  const panels: Record<SettingsTab, HTMLElement> = {
+    general: el(
+      'div',
+      { class: 'settings-section form-stack' },
+      el('div', { class: 'form-grid' }, field('外观', themeSelect), field('时区', timezoneSelect, '定时与日报时区')),
+      el('div', { class: 'divider' }),
       turnstileEnabled,
-      field('Turnstile Site Key', turnstileSiteKey),
-      field('Turnstile Secret Key', turnstileSecretKey),
-    ]),
-    section('通知', [
+      el(
+        'div',
+        { class: 'form-grid' },
+        field('Turnstile Site Key', turnstileSiteKey),
+        field('Turnstile Secret Key', turnstileSecretKey),
+      ),
+    ),
+    notify: el(
+      'div',
+      { class: 'settings-section form-stack' },
       telegramEnabled,
-      field('Telegram Chat ID', telegramChatId),
-      field('Telegram Bot Token', telegramToken),
+      el('div', { class: 'form-grid' }, field('Telegram Chat ID', telegramChatId), field('Telegram Bot Token', telegramToken)),
       el('div', { class: 'divider' }),
       barkEnabled,
-      field('Bark 服务器', barkUrl),
-      field('Bark Device Key', barkKey),
-      field('普通通知级别', barkNormalLevel),
-      field('告警通知级别', barkAlertLevel),
+      el('div', { class: 'form-grid' }, field('Bark 服务器', barkUrl), field('Bark Device Key', barkKey)),
+      el('div', { class: 'form-grid' }, field('普通通知级别', barkNormalLevel), field('告警通知级别', barkAlertLevel)),
       el(
         'div',
         { class: 'button-row' },
         ghostButton('测试 Telegram', () => void testNotify('telegram')),
         ghostButton('测试 Bark', () => void testNotify('bark')),
       ),
-    ]),
-    section('DDNS 分组', [
-      dnsGroupHost,
+    ),
+    ddns: el(
+      'div',
+      { class: 'settings-section account-settings' },
       el('div', { class: 'button-row' }, ghostButton('新建分组', () => openGroupEditor())),
-    ]),
-    section('每日推送', [
+      dnsGroupHost,
+    ),
+    report: el(
+      'div',
+      { class: 'settings-section form-stack' },
       reportEnabled,
-      field('推送时间', reportTime),
-      field('时区', reportTz),
+      el('div', { class: 'form-grid' }, field('推送时间', reportTime), field('时区', reportTz)),
       settings.daily_report.last_sent_date
-        ? el('p', {
-            class: 'hint',
-            text: `上次已发送：${settings.daily_report.last_sent_date}`,
-          })
+        ? el('p', { class: 'field-hint', text: `上次已发送：${settings.daily_report.last_sent_date}` })
         : null,
       el('div', { class: 'button-row' }, ghostButton('立即推送日报', () => void sendReportNow())),
-    ]),
-    section('高级', [
-      field('日志级别', logLevel),
-      field('任务互斥锁超时（分钟）', lockMinutes, '1–30 分钟'),
-    ]),
-    section('能力矩阵', [capabilityTable(settings)]),
+    ),
+    system: el(
+      'div',
+      { class: 'settings-section form-stack' },
+      el(
+        'div',
+        { class: 'form-grid' },
+        field('日志级别', logLevel),
+        field('任务锁超时（分钟）', lockMinutes, '1–30 分钟'),
+      ),
+      el('div', { class: 'divider' }),
+      el('p', { class: 'eyebrow', text: 'PROVIDER CAPABILITIES' }),
+      capabilityTable(settings),
+    ),
+  }
+
+  const tabs: [SettingsTab, string, IconNode][] = [
+    ['general', '通用与安全', icons.shield],
+    ['notify', '通知渠道', icons.bell],
+    ['ddns', 'DDNS 分组', icons.globe],
+    ['report', '每日推送', icons.clock],
+    ['system', '高级与能力', icons.sliders],
+  ]
+
+  let activeTab: SettingsTab = 'general'
+  const tabButtons = new Map<SettingsTab, HTMLButtonElement>()
+  const tabBar = el(
+    'nav',
+    { class: 'settings-tabs', role: 'tablist' },
+    ...tabs.map(([key, label, icon]) => {
+      const btn = el(
+        'button',
+        {
+          type: 'button',
+          role: 'tab',
+          on: { click: () => switchTab(key) },
+        },
+        iconSvg(icon, 16),
+        el('span', { text: label }),
+      ) as HTMLButtonElement
+      tabButtons.set(key, btn)
+      return btn
+    }),
   )
+
+  const contentHost = el('div', { class: 'settings-panels' }, ...Object.values(panels))
+
+  function switchTab(next: SettingsTab): void {
+    activeTab = next
+    for (const [key] of tabs) {
+      const active = key === activeTab
+      tabButtons.get(key)?.classList.toggle('active', active)
+      tabButtons.get(key)?.setAttribute('aria-selected', String(active))
+      panels[key].hidden = !active
+    }
+  }
+  switchTab('general')
+
+  const body = el('div', { class: 'settings-shell' }, tabBar, contentHost)
+  const modal = openModal('控制台设置', body, footer, {
+    className: 'modal--settings',
+    eyebrow: 'SYSTEM PREFERENCES',
+  })
 
   async function testNotify(channel: string): Promise<void> {
     try {
@@ -334,7 +391,7 @@ export function openSettings(
     if (saving) return
     const lockMin = Number(lockMinutes.value || 5)
     if (!Number.isFinite(lockMin) || lockMin < 1 || lockMin > 30) {
-      toast('任务互斥锁超时需在 1–30 分钟之间', 'warn')
+      toast('任务锁超时需在 1–30 分钟之间', 'warn')
       return
     }
     saving = true
@@ -384,16 +441,6 @@ export function openSettings(
   }
 }
 
-function section(title: string, children: (Node | null)[]): HTMLElement {
-  return el(
-    'section',
-    { class: 'settings-section' },
-    el('h3', { class: 'settings-title', text: title }),
-    ...children.filter((node): node is Node => node !== null),
-  )
-}
-
-/** 能力矩阵总览：把支持与不支持明确展示出来。 */
 function capabilityTable(settings: SettingsResponse): HTMLElement {
   const table = el('table', { class: 'capability-table' })
   const rows: [string, (caps: SettingsResponse['providers'][number]['capabilities']) => string][] = [

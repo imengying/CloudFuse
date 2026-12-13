@@ -1,16 +1,10 @@
 /**
- * 账号卡片：**能力驱动渲染的唯一入口**
+ * 账号卡片（能力驱动 + CDT-Monitor 玻璃卡设计语言）
  * ============================================================================
- * 规则（整个文件只有这一条）：
- *
- * * 判断「要不要渲染某个控件」一律用 `can(caps, 'xxx')`；
- * * 不允许出现任何云厂商 ID 字符串比较。
- *
- * 于是任何厂商不支持的能力，对应的 DOM 根本不会被创建（而不是被 CSS 隐藏）。
+ * 规则：判断控件显隐一律用 `can(caps, 'xxx')`，不允许厂商 ID 字符串分支。
  */
 
 import { el, iconButton, iconSvg } from '@/lib/dom'
-
 import type { AccountOverview, QuotaInfo } from '@/api/client'
 import { formatTime, relativeTime } from '@/api/client'
 import { can } from '@/lib/capabilities'
@@ -30,29 +24,43 @@ export interface AccountCardHandlers {
 
 const TRANSITIONAL_STATUSES = new Set(['pending', 'starting', 'stopping', 'shutting-down'])
 
-/** 渲染一张账号卡片。 */
+function cardTone(account: AccountOverview): { tone: string; label: string } {
+  if (!account.enabled) return { tone: 'negative', label: '已停用' }
+  const instances = account.instances
+  if (instances.length === 0) return { tone: 'neutral', label: account.verified_at ? '已连接' : '待同步' }
+  const running = instances.filter((i) => i.status === 'running').length
+  if (instances.some((i) => TRANSITIONAL_STATUSES.has(i.status))) {
+    return { tone: 'warning', label: '变更中' }
+  }
+  if (running > 0) {
+    return {
+      tone: 'positive',
+      label: instances.length === 1 ? '运行中' : `${running}/${instances.length} 运行中`,
+    }
+  }
+  return { tone: 'negative', label: '已停止' }
+}
+
 export function accountCard(
   account: AccountOverview,
   handlers: AccountCardHandlers,
 ): HTMLElement {
-  const caps = account.capabilities
+  const hasAlert = account.quotas.some((q) => q.threshold_fired)
 
   return el(
     'article',
-    { class: 'card account-card', 'data-provider': account.provider },
-    header(account, handlers),
+    {
+      class: `glass-card account-card${hasAlert ? ' account-card--alert' : ''}`,
+      'data-provider': account.provider,
+    },
+    header(account),
     tagsRow(account),
-    can(caps, 'balance_query') ? balanceStrip(account) : null,
     quotaSection(account, handlers),
     warnings(account),
     footer(account, handlers),
   )
 }
 
-/**
- * 策略标签行：把「开了哪些自动化」集中在一处。
- * 文案与色阶由后端给出。
- */
 function tagsRow(account: AccountOverview): HTMLElement | null {
   const tags = account.tags ?? []
   if (tags.length === 0) return null
@@ -69,107 +77,64 @@ function tagsRow(account: AccountOverview): HTMLElement | null {
   )
 }
 
-// ---------------------------------------------------------------------------
-// 头部
-// ---------------------------------------------------------------------------
-
-function header(account: AccountOverview, handlers: AccountCardHandlers): HTMLElement {
+function header(account: AccountOverview): HTMLElement {
   const caps = account.capabilities
-  const statusDot = el('span', {
-    class: `status-dot ${account.enabled ? 'is-on' : 'is-off'}`,
-    'aria-hidden': 'true',
-  })
+  const { tone, label } = cardTone(account)
 
-  const meta = [account.provider_name, caps.period_label]
-  const singleQuota = account.quotas.length === 1 ? account.quotas[0] : null
-  const refreshBtn = topIcon('刷新', icons.refresh, () => {
-    if (refreshBtn.disabled) return
-    refreshBtn.disabled = true
-    refreshBtn.classList.add('is-spinning')
-    void refreshAccount(account.id).finally(() => {
-      refreshBtn.disabled = false
-      refreshBtn.classList.remove('is-spinning')
-    })
-  })
-
-  return el(
-    'header',
-    { class: 'card-head' },
-    el(
-      'div',
-      { class: 'card-title' },
-      el('h2', { text: account.name }),
+  const billing = el('div', { class: 'account-billing' })
+  if (can(caps, 'balance_query')) {
+    const balance = account.balance
+    const parts: string[] = []
+    if (balance?.cash_display) parts.push(`现金 ${balance.cash_display}`)
+    if (balance?.credit_display) parts.push(`信用 ${balance.credit_display}`)
+    const tip = parts.join(' · ')
+    billing.append(
       el(
         'div',
-        { class: 'card-meta' },
-        statusDot,
-        el('span', { text: meta.join(' · ') }),
-        account.enabled ? null : el('span', { class: 'badge badge--muted', text: '已停用' }),
+        { 'data-cap': 'balance' },
+        el('span', { text: '账户余额' }),
+        balance && tip
+          ? el('button', {
+              class: 'balance-trigger',
+              type: 'button',
+              text: balance.display,
+              'data-tip': tip,
+              'data-cap': 'balance_detail',
+              on: { click: () => toast(`余额明细：${tip}`, 'ok') },
+            })
+          : el('b', { text: balance ? balance.display : '未采样' }),
       ),
-    ),
-    el(
-      'div',
-      { class: 'card-actions' },
-      refreshBtn,
-      singleQuota
-        ? topIcon('配额与阈值', icons.settings, () => handlers.onQuotaEdit(account, singleQuota))
-        : null,
-      topIcon('编辑', icons.pencil, () => handlers.onEdit(account)),
-      topIcon('删除', icons.trash, () => handlers.onDelete(account), 'danger'),
-    ),
-  )
-}
-
-/**
- * 余额条：只有 `balance_query` 为真时才会被调用。
- * 现金 / 信用分放在悬浮提示里，平时不制造视觉噪音。
- */
-function balanceStrip(account: AccountOverview): HTMLElement {
-  const balance = account.balance
-  if (!balance) {
-    return el(
-      'div',
-      { class: 'balance-strip', 'data-cap': 'balance' },
-      el('span', { class: 'balance-label', text: '账户余额' }),
-      el('strong', { class: 'balance-value', text: '未采样' }),
     )
   }
 
-  const parts: string[] = []
-  if (balance.cash_display !== null) parts.push(`现金 ${balance.cash_display}`)
-  if (balance.credit_display !== null) parts.push(`信用 ${balance.credit_display}`)
-  const tip = parts.length > 0 ? parts.join('\n') : ''
-
   return el(
-    'div',
-    { class: 'balance-strip', 'data-cap': 'balance' },
-    el('span', { class: 'balance-label', text: '账户余额' }),
-    el('strong', {
-      class: 'balance-value',
-      ...(tip ? { 'data-tip': tip, 'data-cap': 'balance_detail' } : {}),
-      text: balance.display,
-    }),
+    'header',
+    { class: 'account-card__header' },
+    el('div', { class: `status-icon ${tone}` }, iconSvg(icons.server, 20)),
+    el(
+      'div',
+      { class: 'account-title' },
+      el('h3', { text: account.name }),
+      el('span', { text: `${account.provider_name} · ${caps.period_label}` }),
+    ),
+    el(
+      'div',
+      { class: 'account-card__side' },
+      el('div', { class: `status-pill ${tone}` }, el('i', {}), el('span', { text: label })),
+      can(caps, 'balance_query') ? billing : null,
+    ),
   )
 }
-
-// ---------------------------------------------------------------------------
-// 配额与实例
-// ---------------------------------------------------------------------------
 
 function quotaSection(account: AccountOverview, handlers: AccountCardHandlers): HTMLElement {
   const caps = account.capabilities
   const quotas = account.quotas
 
   if (quotas.length === 0 && account.instances.length === 0) {
-    return el(
-      'div',
-      { class: 'empty-hint' },
-      el('p', { text: '暂无采样数据，点击刷新开始采集' }),
-    )
+    return el('div', { class: 'empty-hint' }, el('p', { text: '暂无采样数据，点击刷新开始采集' }))
   }
 
   const body = el('div', { class: 'quota-list' })
-
   if (quotas.length === 0) {
     body.append(el('p', { class: 'field-hint', text: '暂无流量采样' }))
   } else {
@@ -206,23 +171,27 @@ function quotaRow(
 ): HTMLElement {
   const caps = account.capabilities
 
+  const fillTone =
+    quota.tone === 'danger' ? 'danger' : quota.tone === 'warn' ? 'warning' : ''
+
   const bar = el(
     'div',
     {
-      class: 'meter',
+      class: 'progress-track',
       role: 'progressbar',
       'aria-label': `${quota.label} 配额占用`,
       'aria-valuemin': '0',
       'aria-valuemax': '100',
       'aria-valuenow': String(Math.round(quota.bar_width)),
     },
-    el('div', {
-      class: `meter-fill tone-${quota.tone}`,
-      style: `width:${quota.bar_width}%`,
-    }),
+    el(
+      'span',
+      { class: 'progress-track__clip' },
+      el('i', { class: fillTone, style: `width:${quota.bar_width}%` }),
+    ),
     quota.threshold_tick !== null
       ? el('span', {
-          class: 'meter-tick',
+          class: 'progress-threshold',
           'data-cap': 'threshold_tick',
           'data-tip': `告警阈值 ${quota.threshold_human ?? ''}`,
           style: `left:${quota.threshold_tick}%`,
@@ -230,16 +199,50 @@ function quotaRow(
       : null,
   )
 
+  const historyBtn = el(
+    'button',
+    {
+      class: 'mini-icon',
+      type: 'button',
+      'aria-label': '历史流量',
+      'data-tip': '历史流量',
+      on: {
+        click: () =>
+          openHistory({ accountId: account.id, scope: quota.scope, subject: quota.subject }),
+        pointerenter: () => preloadHistoryChart(),
+        focus: () => preloadHistoryChart(),
+      },
+    },
+    iconSvg(icons.chart, 16),
+  )
+
+  const thresholdBtn = el(
+    'button',
+    {
+      class: 'mini-icon',
+      type: 'button',
+      'aria-label': '阈值与 DDNS',
+      'data-tip': '阈值与 DDNS',
+      on: { click: () => handlers.onQuotaEdit(account, quota) },
+    },
+    iconSvg(icons.sliders, 16),
+  )
+
   const headline = el(
     'div',
-    { class: 'quota-value' },
-    el('strong', { text: quota.used_human }),
-    quota.quota_human ? el('small', { text: ` / ${quota.quota_human}` }) : null,
+    { class: 'traffic-value' },
+    el(
+      'div',
+      {},
+      el('strong', { text: quota.used_human }),
+      quota.quota_human ? el('small', { text: ` / ${quota.quota_human}` }) : null,
+    ),
+    el('div', { class: 'control-group' }, historyBtn, thresholdBtn),
   )
 
   const details = [
     quota.percent_text
-      ? el('span', { text: quota.percent_text })
+      ? el('span', { text: `${quota.percent_text} 已使用` })
       : el('span', { class: 'text-warn', text: '配额未知' }),
     quota.threshold_human
       ? el('span', { text: `阈值 ${quota.threshold_human}` })
@@ -251,7 +254,7 @@ function quotaRow(
 
   const badges: Node[] = []
   if (quota.sample_status !== 'ok') {
-    badges.push(el('span', { class: 'badge badge--warn', text: '数据过期' }))
+    badges.push(el('span', { class: 'strategy-pill strategy-pill--warn', text: '数据过期' }))
   }
   if (quota.threshold_fired) {
     badges.push(
@@ -264,7 +267,7 @@ function quotaRow(
   }
   if (quota.dns_enabled) {
     if (!quota.dns_group_id) {
-      badges.push(el('span', { class: 'badge badge--warn', text: 'DDNS 未选分组' }))
+      badges.push(el('span', { class: 'strategy-pill strategy-pill--warn', text: 'DDNS 未选分组' }))
     } else {
       const name = quota.dns?.name ?? quota.dns_record_name ?? ''
       const group = quota.dns?.group_name
@@ -276,19 +279,19 @@ function quotaRow(
       }
       badges.push(
         el('span', {
-          class: 'badge',
+          class: 'strategy-pill strategy-pill--info',
           'data-cap': 'dns_record',
           'data-tip': tipParts.join('\n'),
           text: group ? `${group} · ${name}` : name,
         }),
       )
       if (quota.dns?.desired_state === 'withdrawn') {
-        badges.push(el('span', { class: 'badge badge--warn', text: 'DNS 已摘除' }))
+        badges.push(el('span', { class: 'strategy-pill strategy-pill--warn', text: 'DNS 已摘除' }))
       }
       if (quota.dns?.last_error) {
         badges.push(
           el('span', {
-            class: 'badge badge--danger',
+            class: 'strategy-pill strategy-pill--danger',
             'data-tip': quota.dns.last_error,
             text: 'DDNS 异常',
           }),
@@ -308,41 +311,13 @@ function quotaRow(
     ),
     headline,
     bar,
-    el('div', { class: 'quota-detail' }, ...details),
+    el('div', { class: 'progress-meta' }, ...details),
     badges.length > 0 ? el('div', { class: 'badge-row' }, ...badges) : null,
     quota.sample_error ? el('p', { class: 'quota-error', text: quota.sample_error }) : null,
-    el(
-      'div',
-      { class: 'quota-actions' },
-      el('button', {
-        class: 'button button--ghost button--small',
-        type: 'button',
-        text: '历史',
-        on: {
-          click: () =>
-            openHistory({ accountId: account.id, scope: quota.scope, subject: quota.subject }),
-          pointerenter: () => preloadHistoryChart(),
-          focus: () => preloadHistoryChart(),
-        },
-      }),
-      el('button', {
-        class: 'button button--ghost button--small',
-        type: 'button',
-        text: '阈值',
-        on: { click: () => handlers.onQuotaEdit(account, quota) },
-      }),
-    ),
   )
 }
 
-// ---------------------------------------------------------------------------
-// 实例行（能力驱动）
-// ---------------------------------------------------------------------------
-
-function isInstanceThresholdBlocked(
-  account: AccountOverview,
-  instanceKey: string,
-): boolean {
+function isInstanceThresholdBlocked(account: AccountOverview, instanceKey: string): boolean {
   if (account.capabilities.quota_scope === 'instance') {
     return account.quotas.some((q) => q.subject === instanceKey && q.threshold_blocked)
   }
@@ -367,11 +342,10 @@ function instanceRow(
   const keepAliveBlocked = running && can(caps, 'spot_keep_alive') && Boolean(instance.keep_alive)
   const actions: Node[] = []
 
-  // 电源操作：仅 instance_power
   if (can(caps, 'instance_power')) {
     if (transitional) {
       const btn = el('button', {
-        class: 'button button--small',
+        class: 'button button--secondary button--small',
         type: 'button',
         text: instance.status_label,
       }) as HTMLButtonElement
@@ -381,7 +355,7 @@ function instanceRow(
       let armed = false
       let timer: number | null = null
       const btn = el('button', {
-        class: 'button button--small',
+        class: 'button button--secondary button--small',
         type: 'button',
         text: '停止',
         'data-tip': keepAliveBlocked ? '保活开启中，需先关闭保活' : undefined,
@@ -391,11 +365,13 @@ function instanceRow(
             if (!armed) {
               armed = true
               btn.textContent = '确认停止'
+              btn.classList.remove('button--secondary')
               btn.classList.add('button--danger')
               timer = window.setTimeout(() => {
                 armed = false
                 btn.textContent = '停止'
                 btn.classList.remove('button--danger')
+                btn.classList.add('button--secondary')
                 timer = null
               }, 4000)
               return
@@ -404,6 +380,7 @@ function instanceRow(
             armed = false
             btn.textContent = '停止'
             btn.classList.remove('button--danger')
+            btn.classList.add('button--secondary')
             handlers.onPower(account, instance.key, 'stop')
           },
         },
@@ -412,7 +389,7 @@ function instanceRow(
       actions.push(btn)
     } else {
       const btn = el('button', {
-        class: 'button button--small',
+        class: 'button button--secondary button--small',
         type: 'button',
         text: '启动',
         'data-tip': thresholdBlocked ? '已熔断停机，调高阈值后可开机' : undefined,
@@ -427,10 +404,9 @@ function instanceRow(
     }
   }
 
-  // 换 IP：仅 ip_rotate
   if (can(caps, 'ip_rotate')) {
     const rotateBtn = el('button', {
-      class: 'button button--ghost button--small',
+      class: 'button button--secondary button--small',
       type: 'button',
       text: '换 IP',
       'data-tip': transitional
@@ -444,11 +420,10 @@ function instanceRow(
     actions.push(rotateBtn)
   }
 
-  // 定时：仅 scheduled_power
   if (can(caps, 'scheduled_power')) {
     actions.push(
       el('button', {
-        class: 'button button--ghost button--small',
+        class: 'button button--secondary button--small',
         type: 'button',
         text: hasScheduleConfigured(instance) ? '定时' : '设定时',
         on: { click: () => handlers.onSchedule(account, instance.key) },
@@ -459,7 +434,6 @@ function instanceRow(
   const meta: string[] = [instance.region]
   if (instance.bundle_id) meta.push(instance.bundle_id)
 
-  // 仅带动态/静态公网 IPv4 切换模型（ip_rotate）的厂商在停机后才释放动态 IPv4
   let ipNotice: HTMLElement | null = null
   if (can(caps, 'instance_power') && can(caps, 'ip_rotate') && !running && !transitional) {
     const text = instance.static_ip ? '静态 IP 保留，开机不变' : '开机后会分配新的 IPv4'
@@ -478,11 +452,11 @@ function instanceRow(
       el('span', { class: 'instance-meta', text: meta.join(' · ') }),
       addressLine(instance),
       can(caps, 'spot_keep_alive') && instance.spot
-        ? el('span', { class: 'badge badge--muted', text: '抢占式' })
+        ? el('span', { class: 'strategy-pill strategy-pill--neutral', text: '抢占式' })
         : null,
       instance.static_ip
         ? el('span', {
-            class: 'badge badge--muted',
+            class: 'strategy-pill strategy-pill--neutral',
             'data-cap': 'static_ip',
             'data-tip': '停机保留',
             text: '静态 IP',
@@ -494,10 +468,7 @@ function instanceRow(
   )
 }
 
-/**
- * 公网地址行：默认显示遮罩后的地址，点眼睛展开，点地址复制完整值。
- */
-function addressLine(instance: AccountOverview['instances'][number]): HTMLElement | null {
+function addressLine(instance: AccountOverview['instances'][number]): HTMLElement {
   const addresses = [
     { label: 'v4', full: instance.public_ip, masked: instance.public_ip_masked, fixed: false },
     { label: 'v6', full: instance.public_ipv6, masked: instance.public_ipv6_masked, fixed: true },
@@ -507,23 +478,23 @@ function addressLine(instance: AccountOverview['instances'][number]): HTMLElemen
   )
 
   if (addresses.length === 0) {
-    return el('span', { class: 'instance-address instance-address--empty', text: '未分配公网地址' })
+    return el('span', { class: 'account-address account-address--empty', text: '未分配公网地址' })
   }
 
   let visible = false
   const buttons = addresses.map((address) =>
     el('button', {
-      class: 'instance-address__value',
+      class: 'account-address__value',
       type: 'button',
       'data-cap': 'address',
-      'data-tip': '点击复制完整地址',
+      'data-tip': '复制完整 IP',
       'aria-label': `复制完整 IPv${address.label.slice(1)} 地址`,
       on: { click: () => void copyText(address.full, '已复制公网 IP') },
     }),
   )
 
   const toggleBtn = el('button', {
-    class: 'instance-address__toggle',
+    class: 'account-address__toggle',
     type: 'button',
     on: {
       click: () => {
@@ -547,7 +518,7 @@ function addressLine(instance: AccountOverview['instances'][number]): HTMLElemen
 
   return el(
     'span',
-    { class: 'instance-address' },
+    { class: 'account-address' },
     ...buttons,
     addresses.some((address) => address.fixed)
       ? el('span', { class: 'instance-address__tag', text: 'v6 固定' })
@@ -556,14 +527,13 @@ function addressLine(instance: AccountOverview['instances'][number]): HTMLElemen
   )
 }
 
-/** 复制文本；失败时给出可执行的提示。 */
 async function copyText(text: string, successMessage: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(text)
     toast(successMessage, 'ok')
     return
   } catch {
-    // 非安全上下文（http）或权限被拒时退回 execCommand
+    // 非安全上下文退回 execCommand
   }
   const area = document.createElement('textarea')
   area.value = text
@@ -576,10 +546,6 @@ async function copyText(text: string, successMessage: string): Promise<void> {
   area.remove()
   toast(ok ? successMessage : '复制失败', ok ? 'ok' : 'warn')
 }
-
-// ---------------------------------------------------------------------------
-// 警告与页脚
-// ---------------------------------------------------------------------------
 
 function warnings(account: AccountOverview): HTMLElement | null {
   const quotaErrors = account.quotas.filter((quota) => quota.sample_error)
@@ -603,42 +569,45 @@ function footer(account: AccountOverview, handlers: AccountCardHandlers): HTMLEl
     .map((quota) => quota.sampled_at)
     .filter((value): value is number => value !== null)
     .sort((a, b) => b - a)[0]
-  const singleQuota = account.quotas.length === 1 ? account.quotas[0] : null
+  const hasError = Boolean(account.last_error || account.quotas.some((q) => q.sample_status !== 'ok'))
+
+  const refreshBtn = actionIcon('刷新账号', icons.refresh, () => {
+    if (refreshBtn.disabled) return
+    refreshBtn.disabled = true
+    refreshBtn.classList.add('is-spinning')
+    void refreshAccount(account.id).finally(() => {
+      refreshBtn.disabled = false
+      refreshBtn.classList.remove('is-spinning')
+    })
+  })
 
   return el(
     'footer',
-    { class: 'card-foot' },
-    el('span', { text: sampled ? `采样于 ${relativeTime(sampled)}` : '尚未采样' }),
-    account.verified_at
-      ? el('span', { class: 'text-muted', text: `凭据校验 ${formatTime(account.verified_at)}` })
-      : null,
-    el('span', { class: 'spacer' }),
-    singleQuota
-      ? el('button', {
-          class: 'button button--ghost button--small',
-          type: 'button',
-          text: '管理配额',
-          on: { click: () => handlers.onQuotaEdit(account, singleQuota) },
-        })
-      : null,
+    { class: 'account-card__footer' },
+    el(
+      'span',
+      {
+        class: hasError ? 'stale' : '',
+        'data-tip': account.verified_at ? `凭据校验 ${formatTime(account.verified_at)}` : undefined,
+      },
+      iconSvg(icons.clock, 14),
+      el('span', { text: sampled ? relativeTime(sampled) : '等待首次同步' }),
+    ),
+    el(
+      'div',
+      { class: 'control-group' },
+      refreshBtn,
+      actionIcon('编辑账号', icons.pencil, () => handlers.onEdit(account)),
+      actionIcon('删除账号', icons.trash, () => handlers.onDelete(account), 'danger'),
+    ),
   )
 }
 
-// ---------------------------------------------------------------------------
-// 小工具
-// ---------------------------------------------------------------------------
-
-function topIcon(
+function actionIcon(
   label: string,
   icon: IconNode,
   onClick: () => void,
-  tone: 'default' | 'danger' = 'default',
+  tone?: 'danger',
 ): HTMLButtonElement {
-  return iconButton({
-    label,
-    icon,
-    onClick,
-    tone: tone === 'danger' ? 'danger' : undefined,
-    size: 16,
-  })
+  return iconButton({ label, icon, onClick, tone, size: 16 })
 }

@@ -1,18 +1,23 @@
 /**
- * 图标集合
- * ============================================================================
- * 按名引入实际用到的 Lucide 图标，保持首屏包体积精简。
+ * 图标集合（按名引入 Lucide 图标，保持首屏精简）
  */
 
 import {
   Activity,
   AlertTriangle,
   BarChart3,
+  Bell,
   Check,
+  ChevronRight,
+  Clock,
+  Cloud,
   Eye,
   EyeOff,
+  Globe,
+  KeyRound,
   Loader2,
   LogOut,
+  Menu,
   MonitorSmartphone,
   Moon,
   Pencil,
@@ -21,24 +26,32 @@ import {
   RefreshCw,
   Server,
   Settings,
+  Shield,
+  Sliders,
   Sun,
   Trash2,
+  User,
   X,
 } from 'lucide'
 
-/** 图标节点类型（与 lucide 的 `IconNode` 对齐）。 */
 export type IconNode = readonly (readonly [string, Record<string, string | number | undefined>])[]
 
-/** 语义化图标表。 */
 export const icons = {
   activity: Activity as IconNode,
   alert: AlertTriangle as IconNode,
+  bell: Bell as IconNode,
   chart: BarChart3 as IconNode,
   check: Check as IconNode,
+  chevronRight: ChevronRight as IconNode,
+  clock: Clock as IconNode,
+  cloud: Cloud as IconNode,
   eye: Eye as IconNode,
   eyeOff: EyeOff as IconNode,
+  globe: Globe as IconNode,
+  key: KeyRound as IconNode,
   spinner: Loader2 as IconNode,
   logout: LogOut as IconNode,
+  menu: Menu as IconNode,
   devices: MonitorSmartphone as IconNode,
   pencil: Pencil as IconNode,
   plus: Plus as IconNode,
@@ -46,7 +59,10 @@ export const icons = {
   refresh: RefreshCw as IconNode,
   server: Server as IconNode,
   settings: Settings as IconNode,
+  shield: Shield as IconNode,
+  sliders: Sliders as IconNode,
   trash: Trash2 as IconNode,
+  user: User as IconNode,
   close: X as IconNode,
   sun: Sun as IconNode,
   moon: Moon as IconNode,
