@@ -352,26 +352,26 @@ impl Db {
         Ok(())
     }
 
-    /// 找出已占用该云账号 ID 的其它账号（用于「重复接入」提示）。
-    pub async fn find_account_by_cloud_id(
+    /// 找出已占用该云账号 ID 的其它账号（用于检查同账号同实例重复接入）。
+    pub async fn list_accounts_by_cloud_id(
         &self,
         provider: ProviderId,
         cloud_id: &str,
         exclude_id: i64,
-    ) -> worker::Result<Option<i64>> {
+    ) -> worker::Result<Vec<(i64, String)>> {
         #[derive(serde::Deserialize)]
-        struct IdRow {
+        struct Row {
             id: i64,
+            provider_config: String,
         }
-        let row: Option<IdRow> = self
-            .query_first(
-                "SELECT id FROM accounts
-                 WHERE provider = ? AND cloud_account_id = ? AND id <> ?
-                 LIMIT 1",
+        let rows: Vec<Row> = self
+            .query(
+                "SELECT id, provider_config FROM accounts
+                 WHERE provider = ? AND cloud_account_id = ? AND id <> ?",
                 &[j_text(provider.as_str()), j_text(cloud_id), j_i64(exclude_id)],
             )
             .await?;
-        Ok(row.map(|row| row.id))
+        Ok(rows.into_iter().map(|r| (r.id, r.provider_config)).collect())
     }
 
     /// 写入云端账号 ID。
@@ -592,6 +592,31 @@ impl Db {
         Ok(())
     }
 
+    /// 为尚未首次采集的实例补一条占位行，使新建配置时的定时/保活策略可立即落库。
+    pub async fn ensure_instance_placeholder(
+        &self,
+        account_id: i64,
+        instance_key: &str,
+        name: &str,
+        region: &str,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "INSERT OR IGNORE INTO instances
+               (account_id, instance_key, name, region, zone, status, raw_json, updated_at)
+             VALUES (?, ?, ?, ?, '', 'unknown', '{}', ?)",
+            &[
+                j_i64(account_id),
+                j_text(instance_key),
+                j_text(name),
+                j_text(region),
+                j_i64(now),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// 保存阿里云专属的电源策略（定时开关机 / 保活 / 停机模式）。
     ///
     /// 调用方必须已通过能力闸门；这里不重复判断。
@@ -705,8 +730,8 @@ impl Db {
         self.exec(
             "INSERT INTO quota_rules
                (account_id, scope, subject, label, threshold_bytes, over_limit_action,
-                alert_enabled, dns_enabled, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'notify_only', 1, 0, ?, ?)
+                dns_enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'stop_and_notify', 0, ?, ?)
              ON CONFLICT(account_id, scope, subject) DO UPDATE SET
                 label = excluded.label",
             &[
@@ -734,29 +759,25 @@ impl Db {
         quota_override_bytes: Option<i64>,
         threshold_bytes: i64,
         over_limit_action: &str,
-        alert_enabled: bool,
         dns_enabled: bool,
         dns_group_id: Option<i64>,
         dns_label: &str,
-        dns_record_type: &str,
         now: i64,
     ) -> worker::Result<()> {
         self.exec(
             "INSERT INTO quota_rules
                (account_id, scope, subject, label, quota_override_bytes, threshold_bytes,
-                over_limit_action, alert_enabled, dns_enabled, dns_group_id, dns_label,
-                dns_record_type, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                over_limit_action, dns_enabled, dns_group_id, dns_label,
+                created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(account_id, scope, subject) DO UPDATE SET
                 label = excluded.label,
                 quota_override_bytes = excluded.quota_override_bytes,
                 threshold_bytes = excluded.threshold_bytes,
                 over_limit_action = excluded.over_limit_action,
-                alert_enabled = excluded.alert_enabled,
                 dns_enabled = excluded.dns_enabled,
                 dns_group_id = excluded.dns_group_id,
                 dns_label = excluded.dns_label,
-                dns_record_type = excluded.dns_record_type,
                 updated_at = excluded.updated_at",
             &[
                 j_i64(account_id),
@@ -766,13 +787,41 @@ impl Db {
                 j_opt_i64(quota_override_bytes),
                 j_i64(threshold_bytes.max(0)),
                 j_text(over_limit_action),
-                j_bool(alert_enabled),
                 j_bool(dns_enabled),
                 j_opt_i64(dns_group_id),
                 j_text(dns_label),
-                j_text(dns_record_type),
                 j_i64(now),
                 j_i64(now),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 更新指定规则的 DDNS 分组绑定（供 DDNS 分组管理使用，不影响阈值与超限动作）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_rule_dns_binding(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        dns_enabled: bool,
+        dns_group_id: Option<i64>,
+        dns_label: &str,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE quota_rules
+                SET dns_enabled = ?, dns_group_id = ?, dns_label = ?, updated_at = ?
+              WHERE account_id = ? AND scope = ? AND subject = ?",
+            &[
+                j_bool(dns_enabled),
+                j_opt_i64(dns_group_id),
+                j_text(dns_label),
+                j_i64(now),
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
             ],
         )
         .await?;

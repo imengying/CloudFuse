@@ -368,9 +368,17 @@ const mf = new Miniflare({
       }
 
       if (target.endsWith('.GetInstance')) {
+        state.instancesCalls += 1
         const { instanceName } = (await request.json()) as { instanceName: string }
-        const instance = state.lightsailInstances.find((item) => item.name === instanceName)
-        if (!instance) return Response.json({ message: 'not found' }, { status: 404 })
+        const instance = state.lightsailInstances.find(
+          (item) => item.name === instanceName && item.region === region,
+        )
+        if (!instance) {
+          return Response.json(
+            { __type: 'NotFoundException', message: 'The instance does not exist' },
+            { status: 400 },
+          )
+        }
         return Response.json({ instance: toLightsailJson(instance) })
       }
 
@@ -859,12 +867,12 @@ test('AWS：添加账号并采集实例流量', async () => {
       access_key_id: 'AKIDEXAMPLE-t10',
       secret_access_key: 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY',
     },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'web-1' },
     enabled: true,
   })
 
   await refreshAccount(accountId)
-  assert.equal(state.instancesCalls > 0, true, '应调用 GetInstances')
+  assert.equal(state.instancesCalls > 0, true, '应调用 GetInstance')
   // 创建账号时会做一次首采，手动刷新再采一次 → 每轮 2 个指标
   assert.equal(state.metricCalls, 4, '每轮应分别调用 NetworkIn / NetworkOut')
 
@@ -908,7 +916,7 @@ test('AWS：重复采集幂等（用量不翻倍）', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 幂等',
     credentials: { access_key_id: 'AKIDEXAMPLE-t11', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'web-1' },
     enabled: true,
   })
 
@@ -951,7 +959,7 @@ test('AWS：跨月数据不计入本月', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 跨月',
     credentials: { access_key_id: 'AKIDEXAMPLE-t12', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'web-1' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -988,7 +996,7 @@ test('AWS：可以停机与开机，指令打到实例所在区域', async () =>
     provider: 'aws_lightsail',
     name: 'AWS 启停',
     credentials: { access_key_id: 'AKIDPOWER', secret_access_key: 'secret' },
-    config: { regions: ['eu-west-1'] },
+    config: { region: 'eu-west-1', instance_name: 'web-1' },
     enabled: true,
   })
 
@@ -1038,7 +1046,7 @@ test('AWS：停机再开机后公网 IPv4 更新，IPv6 保持不变', async () 
     provider: 'aws_lightsail',
     name: 'AWS 换 IP',
     credentials: { access_key_id: 'AKIDIP', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'web-ip' },
     enabled: true,
   })
 
@@ -1091,7 +1099,7 @@ test('AWS：超限动作接受 stop_and_notify', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 动作校验',
     credentials: { access_key_id: 'AKIDACTION', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'web-1' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -1103,7 +1111,6 @@ test('AWS：超限动作接受 stop_and_notify', async () => {
     label: 'web-1',
     threshold_gb: 1,
     over_limit_action: 'stop_and_notify',
-    alert_enabled: true,
     dns_enabled: false,
   })
   assert.equal(accepted.status, 200, '光帆必须能配置超限停机')
@@ -1128,7 +1135,6 @@ test('配额粒度必须与厂商能力匹配', async () => {
     label: 'x',
     threshold_gb: 1e-09,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: false,
   })
   assert.equal(wrong.status, 400)
@@ -1141,7 +1147,6 @@ test('配额粒度必须与厂商能力匹配', async () => {
       label: 'x',
       threshold_gb: 1,
       over_limit_action: 'notify_only',
-      alert_enabled: true,
       dns_enabled: false,
     })
     assert.equal(aliyunWrong.status, 400)
@@ -1167,7 +1172,7 @@ test('AWS：账号身份取自 STS GetCallerIdentity', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 身份',
     credentials: { access_key_id: 'AKIDEXAMPLE-t15', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'id-1' },
     enabled: true,
   })
 
@@ -1180,27 +1185,37 @@ test('AWS：账号身份取自 STS GetCallerIdentity', async () => {
   assert.equal(mine?.cloud_account_id, 'aws:111122223333')
 })
 
-test('AWS：同一账号 ID 不能重复接入', async () => {
+test('AWS：同账号同实例不能重复接入，但同账号不同实例允许共存', async () => {
   resetState()
   await clearAccounts()
   state.stsAccount = '999999999999'
-  state.lightsailInstances = []
+  state.lightsailInstances = [
+    { name: 'inst-a', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+    { name: 'inst-b', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
+  ]
   state.lightsailTraffic = {}
 
-  const config = {
+  const baseReq = {
     provider: 'aws_lightsail' as const,
     credentials: { access_key_id: 'AKIDEXAMPLE-t16', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
     enabled: true,
   }
-  await createAccount({ ...config, name: '第一个' })
+  await createAccount({
+    ...baseReq,
+    name: '第一个',
+    config: { region: 'us-east-1', instance_name: 'inst-a' },
+  })
   const before = state.stsCalls
 
+  // 同账号 + 同实例 → 必须拒绝并自动停用
   const res = await call('/api/v1/accounts', {
     method: 'POST',
-    body: JSON.stringify({ ...config, name: '第二个' }),
+    body: JSON.stringify({
+      ...baseReq,
+      name: '重复实例',
+      config: { region: 'us-east-1', instance_name: 'inst-a' },
+    }),
   })
-  // 建号本身是同步入库 + 异步校验，所以这里一定是 201
   assert.equal(res.status, 201)
   const payload = await json<{ account_id: number; job_id: string }>(res)
   const job = await waitJob(payload.job_id)
@@ -1209,16 +1224,23 @@ test('AWS：同一账号 ID 不能重复接入', async () => {
     state.stsCalls > before,
     `重复接入也应先校验身份（${before} -> ${state.stsCalls}）`,
   )
-  // 冲突在 probe 之后才可知，因此表现为「job 失败 + 账号被停用」
-  assert.equal(job.status, 'failed', '重复接入的校验任务应失败')
+  assert.equal(job.status, 'failed', '重复接入同实例的校验任务应失败')
   assert.match(job.error_msg ?? '', /已被账号 #\d+ 接入/, '应说明与哪个账号冲突')
 
   const dup = await db
     .prepare('SELECT enabled, last_error FROM accounts WHERE id = ?')
     .bind(payload.account_id)
     .first<{ enabled: number; last_error: string | null }>()
-  assert.equal(dup?.enabled, 0, '重复账号必须被自动停用，否则会重复采集/重复告警')
+  assert.equal(dup?.enabled, 0, '重复实例必须被自动停用')
   assert.match(dup?.last_error ?? '', /已被账号 #\d+ 接入/)
+
+  // 同账号 + 不同实例 → 允许共存
+  const secondId = await createAccount({
+    ...baseReq,
+    name: '第二个实例',
+    config: { region: 'us-east-1', instance_name: 'inst-b' },
+  })
+  assert.ok(secondId > 0, '同账号下不同实例应允许创建')
 })
 
 test('AWS：STS 拒绝凭据时账号标记为不可用', async () => {
@@ -1234,7 +1256,7 @@ test('AWS：STS 拒绝凭据时账号标记为不可用', async () => {
       provider: 'aws_lightsail',
       name: 'AWS 坏凭据',
       credentials: { access_key_id: 'AKIDBROKEN', secret_access_key: 'wrong' },
-      config: { regions: ['us-east-1'] },
+      config: { region: 'us-east-1', instance_name: 'broken-1' },
       enabled: true,
     }),
   })
@@ -1274,7 +1296,7 @@ test('AWS：每日流量按天累积成多个点', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 每日',
     credentials: { access_key_id: 'AKIDDAILY', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'daily-1' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -1319,12 +1341,9 @@ async function history(
 }
 
 /**
- * 实例过滤：`monitored_instances` 决定哪些实例进入监控。
- *
- * 这个开关的价值是省子请求：一个区域里只有一两台需要盯，
- * 没必要为其余实例各花两次指标调用。
+ * 单配置单实例：只通过 GetInstance 采集指定的实例，同区域其余实例不入库。
  */
-test('AWS：只监控指定实例时其余实例不入库', async () => {
+test('AWS：单配置只采集指定实例，其余实例不入库', async () => {
   resetState()
   await clearAccounts()
   state.lightsailInstances = [
@@ -1335,9 +1354,9 @@ test('AWS：只监控指定实例时其余实例不入库', async () => {
 
   const accountId = await createAccount({
     provider: 'aws_lightsail',
-    name: 'AWS 过滤',
+    name: 'AWS 单实例',
     credentials: { access_key_id: 'AKIDFILTER', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'], monitored_instances: ['watch-me'] },
+    config: { region: 'us-east-1', instance_name: 'watch-me' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -1349,7 +1368,7 @@ test('AWS：只监控指定实例时其余实例不入库', async () => {
   assert.deepEqual(
     instances.map((item) => item.key),
     ['us-east-1:watch-me'],
-    '只应监控列表里的实例',
+    '只应监控指定的单个实例',
   )
 })
 
@@ -1452,7 +1471,7 @@ test('DDNS：开启联动必须先选分组', async () => {
     provider: 'aws_lightsail',
     name: 'AWS DDNS 校验',
     credentials: { access_key_id: 'AKIDDNSREQ', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'dns-1' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -1463,7 +1482,6 @@ test('DDNS：开启联动必须先选分组', async () => {
     label: 'dns-1',
     threshold_gb: 0,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: true,
     dns_group_id: null,
   })
@@ -1476,7 +1494,6 @@ test('DDNS：开启联动必须先选分组', async () => {
     label: 'dns-1',
     threshold_gb: 0,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: true,
     dns_group_id: 999_999,
   })
@@ -1505,7 +1522,7 @@ test('DDNS：实例开启联动后发布到所选分组', async () => {
     provider: 'aws_lightsail',
     name: 'AWS DDNS 发布',
     credentials: { access_key_id: 'AKIDDNSPUB', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'dns-2' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -1516,7 +1533,6 @@ test('DDNS：实例开启联动后发布到所选分组', async () => {
     label: 'dns-2',
     threshold_gb: 0,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: '',
@@ -1560,7 +1576,7 @@ test('DDNS：自定义记录名同样生效', async () => {
     provider: 'aws_lightsail',
     name: 'AWS DDNS 自定义名',
     credentials: { access_key_id: 'AKIDDNSCUSTOM', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'dns-3' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -1571,7 +1587,6 @@ test('DDNS：自定义记录名同样生效', async () => {
     label: 'dns-3',
     threshold_gb: 0,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: 'web',
@@ -1673,7 +1688,6 @@ test('阿里云：阈值触发后停机并通知（恰好一次）', async () =>
     label: '中国内地流量池',
     threshold_gb: 19,
     over_limit_action: 'stop_and_notify',
-    alert_enabled: true,
     dns_enabled: false,
   })
   assert.equal(rule.status, 200)
@@ -1999,7 +2013,6 @@ test('阿里云：已触发熔断时不保活', async () => {
     label: '非中国内地流量池',
     threshold_gb: 19,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: false,
   })
 
@@ -2059,7 +2072,7 @@ test('清理只保留最近 32 天的历史、日志与任务', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 保留',
     credentials: { access_key_id: 'AKIDKEEP', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'keep-1' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -2153,7 +2166,7 @@ test('换 IP 按分配→解绑→绑定→释放的顺序执行', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 换 IP',
     credentials: { access_key_id: 'AKIDROT1', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'rot-1' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -2199,7 +2212,7 @@ test('换 IP 已有静态 IP 时会解绑并释放旧地址', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 换 IP 旧',
     credentials: { access_key_id: 'AKIDROT2', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'rot-2' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -2239,7 +2252,7 @@ test('配额规则接受 GB 输入并换算为字节', async () => {
     provider: 'aws_lightsail',
     name: 'AWS GB 输入',
     credentials: { access_key_id: 'AKIDGBINPUT', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'gb-1' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -2251,7 +2264,6 @@ test('配额规则接受 GB 输入并换算为字节', async () => {
     threshold_gb: 1.5,
     quota_override_gb: 3,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: false,
   })
   assert.equal(res.status, 200)
@@ -2288,7 +2300,6 @@ test('配额规则拒绝非法 GB 输入', async () => {
     label: subject,
     threshold_gb: -1,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: false,
   })
   assert.equal(negative.status, 400, '负阈值必须被拒绝')
@@ -2309,7 +2320,7 @@ test('换 IP 绑定失败时回滚释放新分配的静态 IP', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 换 IP 回滚',
     credentials: { access_key_id: 'AKIDROT3', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'rot-3' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -2344,7 +2355,7 @@ test('换 IP 释放旧地址失败不影响整体成功', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 换 IP 释放失败',
     credentials: { access_key_id: 'AKIDROT4', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'rot-4' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -2374,7 +2385,7 @@ test('换 IP 分配失败时不做任何改动', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 换 IP 分配失败',
     credentials: { access_key_id: 'AKIDROT5', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'rot-5' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -2422,25 +2433,32 @@ test('同分组下派生记录名冲突时被拒绝', async () => {
     { name: 'dup', bundleId: 'nano_3_0', state: 'running', region: 'eu-west-1', ipv4: '54.0.0.2' },
   ]
   state.lightsailTraffic = {}
-  const accountId = await createAccount({
+  const accountA = await createAccount({
     provider: 'aws_lightsail',
-    name: 'AWS 派生名冲突',
+    name: 'AWS 派生名冲突 A',
     credentials: { access_key_id: 'AKIDDUP', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1', 'eu-west-1'] },
+    config: { region: 'us-east-1', instance_name: 'dup' },
     enabled: true,
   })
-  await refreshAccount(accountId)
+  const accountB = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 派生名冲突 B',
+    credentials: { access_key_id: 'AKIDDUP', secret_access_key: 'secret' },
+    config: { region: 'eu-west-1', instance_name: 'dup' },
+    enabled: true,
+  })
+  await refreshAccount(accountA)
+  await refreshAccount(accountB)
 
   const groupId = await createDnsGroup({ suffix: 'dup.example.com' })
 
   // 第一台：派生名 dup
-  const first = await setQuotaRule(accountId, {
+  const first = await setQuotaRule(accountA, {
     scope: 'instance',
     subject: 'us-east-1:dup',
     label: 'dup',
     threshold_gb: 0,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: '',
@@ -2449,13 +2467,12 @@ test('同分组下派生记录名冲突时被拒绝', async () => {
   assert.equal(first.status, 200, '第一台应能配置')
 
   // 第二台（另一区域的同名实例）：派生名也是 dup → 必须拒绝
-  const second = await setQuotaRule(accountId, {
+  const second = await setQuotaRule(accountB, {
     scope: 'instance',
     subject: 'eu-west-1:dup',
     label: 'dup',
     threshold_gb: 0,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: '',
@@ -2465,13 +2482,12 @@ test('同分组下派生记录名冲突时被拒绝', async () => {
   assert.equal(body.code, 'dns_label_conflict')
 
   // 填了自定义记录名就不再冲突
-  const custom = await setQuotaRule(accountId, {
+  const custom = await setQuotaRule(accountB, {
     scope: 'instance',
     subject: 'eu-west-1:dup',
     label: 'dup',
     threshold_gb: 0,
     over_limit_action: 'notify_only',
-    alert_enabled: true,
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: 'dup-eu',
@@ -2533,7 +2549,7 @@ test('概览下发策略标签', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 标签',
     credentials: { access_key_id: 'AKIDTAGS', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'tag-1' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -2552,8 +2568,7 @@ test('概览下发策略标签', async () => {
     subject: 'us-east-1:tag-1',
     label: 'tag-1',
     threshold_gb: 800,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: true,
+    over_limit_action: 'stop_and_notify',
     dns_enabled: false,
   })
   overview = await json<{
@@ -2562,8 +2577,8 @@ test('概览下发策略标签', async () => {
   tags = overview.accounts.find((item) => item.id === accountId)?.tags ?? []
   assert.ok(tags.some((tag) => tag.text === '告警 1 项'), `应统计告警项：${JSON.stringify(tags)}`)
   assert.ok(
-    tags.some((tag) => tag.text === '超限摘 DNS 1 项'),
-    `应统计摘 DNS 项：${JSON.stringify(tags)}`,
+    tags.some((tag) => tag.text === '超限停机 1 项'),
+    `应统计超限停机项：${JSON.stringify(tags)}`,
   )
   assert.ok(!tags.some((tag) => tag.text === '未设阈值'), '设了阈值后不该再提示未设')
 })
@@ -2601,7 +2616,7 @@ test('AWS：URL 编码的 instance_key（%3A）在电源与换 IP 路由均正�
     provider: 'aws_lightsail',
     name: 'AWS 编码路径',
     credentials: { access_key_id: 'AKIDENC1', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'enc-1' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -2638,7 +2653,7 @@ test('AWS：在控制台删除实例后，巡检自动清理卡片配额并摘�
     provider: 'aws_lightsail',
     name: 'AWS 控制台删机同步',
     credentials: { access_key_id: 'AKIDGONE1', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'gone-1' },
     enabled: true,
   })
   const groupId = await createDnsGroup({ suffix: 'gone.example.com' })
@@ -2649,7 +2664,6 @@ test('AWS：在控制台删除实例后，巡检自动清理卡片配额并摘�
     label: 'gone-1',
     threshold_gb: 0,
     over_limit_action: 'notify_only',
-    alert_enabled: false,
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: 'gone-1',
@@ -2690,7 +2704,7 @@ test('AWS：阈值超限自动停机、锁定手动开机，清空日志不破�
     provider: 'aws_lightsail',
     name: 'AWS 熔断',
     credentials: { access_key_id: 'AKIDFUSE1', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'fuse-1' },
     enabled: true,
   })
   await refreshAccount(accountId)
@@ -2701,7 +2715,6 @@ test('AWS：阈值超限自动停机、锁定手动开机，清空日志不破�
     label: 'fuse-1',
     threshold_gb: 100,
     over_limit_action: 'stop_and_notify',
-    alert_enabled: true,
     dns_enabled: false,
   })
 
@@ -2731,7 +2744,6 @@ test('AWS：阈值超限自动停机、锁定手动开机，清空日志不破�
     label: 'fuse-1',
     threshold_gb: 500,
     over_limit_action: 'stop_and_notify',
-    alert_enabled: true,
     dns_enabled: false,
   })
   const startAgainRes = await call(
@@ -2801,20 +2813,19 @@ test('设置：Bark timeSensitive 往返一致、Turnstile 启用与日志按关
   assert.equal(remaining.events.length, 1, '按关键字清空不得误删其他日志')
 })
 
-test('AWS：部分区域采集失败时不解除熔断、不重发已摘除 DNS，并标记失联实例为 stale', async () => {
+test('AWS：实例采集失败时不解除熔断、不重发已摘除 DNS，并标记失联实例为 stale', async () => {
   resetState()
   await clearAccounts()
   const day = utcYesterday()
   state.lightsailInstances = [
-    { name: 'ok-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.3.0.1' },
     { name: 'bad-1', bundleId: 'nano_3_0', state: 'running', region: 'eu-west-1', ipv4: '54.3.0.2' },
   ]
   state.lightsailTraffic = { [day]: { inBytes: 60_000_000_000, outBytes: 60_000_000_000 } }
   const accountId = await createAccount({
     provider: 'aws_lightsail',
-    name: 'AWS 部分失败',
+    name: 'AWS 采集失败保熔断',
     credentials: { access_key_id: 'AKIDPART1', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1', 'eu-west-1'] },
+    config: { region: 'eu-west-1', instance_name: 'bad-1' },
     enabled: true,
   })
   const groupId = await createDnsGroup({ suffix: 'partial.example.com' })
@@ -2825,8 +2836,7 @@ test('AWS：部分区域采集失败时不解除熔断、不重发已摘除 DNS�
     subject: 'eu-west-1:bad-1',
     label: 'bad-1',
     threshold_gb: 50,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: false,
+    over_limit_action: 'stop_and_notify',
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: 'bad-1',
@@ -2862,7 +2872,7 @@ test('AWS：部分区域采集失败时不解除熔断、不重发已摘除 DNS�
   await enableAllAccounts()
 })
 
-test('阿里云 CDT：账号级配额支持 DDNS 发布、关闭后摘除、删号前自动摘除', async () => {
+test('阿里云 CDT：DDNS 分组绑定实例发布、停机自动摘除、解绑与删号清理', async () => {
   resetState()
   await clearAccounts()
   state.cdtDomesticGb = 1
@@ -2877,53 +2887,68 @@ test('阿里云 CDT：账号级配额支持 DDNS 发布、关闭后摘除、删�
   const groupId = await createDnsGroup({ suffix: 'aliyun.example.com' })
   await refreshAccount(accountId)
 
-  await setQuotaRule(accountId, {
-    scope: 'account',
-    subject: 'overseas',
-    label: '非中国内地流量池',
-    threshold_gb: 150,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: false,
-    dns_enabled: true,
-    dns_group_id: groupId,
-    dns_label: 'hk-ecs',
+  // 通过 DDNS 分组接口直接绑定实例（前端 DDNS 界面路径）
+  const bindRes = await call(`/api/v1/dns-groups/${groupId}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      name: '分组',
+      zone_id: 'a'.repeat(32),
+      suffix: 'aliyun.example.com',
+      members: [{ account_id: accountId, dns_label: 'hk-ecs' }],
+    }),
   })
+  assert.equal(bindRes.status, 200)
   await dnsSync(accountId)
   assert.ok(
     state.dnsRecords.some((r) => r.name === 'hk-ecs.aliyun.example.com' && r.content === '47.0.0.9'),
     `阿里云 CDT 应发布 ECS 公网 IP 到 Cloudflare：${JSON.stringify(state.dnsRecords)}`,
   )
 
-  // 关闭 DDNS 后再次同步 → 应自动摘除 A 记录
-  await setQuotaRule(accountId, {
-    scope: 'account',
-    subject: 'overseas',
-    label: '非中国内地流量池',
-    threshold_gb: 150,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: false,
-    dns_enabled: false,
-    dns_group_id: null,
-    dns_label: '',
+  // 阿里云停机 → 自动摘除 DNS 记录
+  const stopRes = await call(`/api/v1/accounts/${accountId}/instances/i-fixture/power`, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'stop' }),
   })
+  assert.equal(stopRes.status, 202)
+  await waitJob((await json<{ job_id: string }>(stopRes)).job_id)
+  assert.equal(
+    state.dnsRecords.some((r) => r.name === 'hk-ecs.aliyun.example.com'),
+    false,
+    '阿里云停机后应自动摘除 DNS 记录',
+  )
+
+  // 重新开机并刷新 → 自动恢复发布
+  state.ecsStatus = 'Running'
+  await refreshAccount(accountId)
+  assert.equal(state.dnsRecords.length, 1, '开机后应恢复 DNS 发布')
+
+  // 从分组移出实例 → 自动摘除 A 记录
+  const unbindRes = await call(`/api/v1/dns-groups/${groupId}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      name: '分组',
+      zone_id: 'a'.repeat(32),
+      suffix: 'aliyun.example.com',
+      members: [],
+    }),
+  })
+  assert.equal(unbindRes.status, 200)
   await dnsSync(accountId)
   assert.equal(
     state.dnsRecords.some((r) => r.name === 'hk-ecs.aliyun.example.com'),
     false,
-    '关闭 DDNS 后必须从 Cloudflare 摘除旧记录',
+    '移出 DDNS 分组后必须从 Cloudflare 摘除旧记录',
   )
 
-  // 重新开启并发布，然后删除账号 → 删号前应自动清理 Cloudflare 记录
-  await setQuotaRule(accountId, {
-    scope: 'account',
-    subject: 'overseas',
-    label: '非中国内地流量池',
-    threshold_gb: 150,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: false,
-    dns_enabled: true,
-    dns_group_id: groupId,
-    dns_label: 'hk-ecs',
+  // 重新绑定并发布，然后删除账号 → 删号前应自动清理 Cloudflare 记录
+  await call(`/api/v1/dns-groups/${groupId}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      name: '分组',
+      zone_id: 'a'.repeat(32),
+      suffix: 'aliyun.example.com',
+      members: [{ account_id: accountId, dns_label: 'hk-ecs' }],
+    }),
   })
   await dnsSync(accountId)
   assert.equal(state.dnsRecords.length, 1)
@@ -2944,7 +2969,7 @@ test('换 IP 成功后立即同步 DDNS 到新地址', async () => {
     provider: 'aws_lightsail',
     name: 'AWS 换 IP 同步 DNS',
     credentials: { access_key_id: 'AKIDROTDNS', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'rotdns' },
     enabled: true,
   })
   const groupId = await createDnsGroup({ suffix: 'rotdns.example.com' })
@@ -2956,7 +2981,6 @@ test('换 IP 成功后立即同步 DDNS 到新地址', async () => {
     label: 'rotdns',
     threshold_gb: 0,
     over_limit_action: 'notify_only',
-    alert_enabled: false,
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: 'rotdns',
@@ -2979,7 +3003,7 @@ test('换 IP 成功后立即同步 DDNS 到新地址', async () => {
   )
 })
 
-test('编辑账号支持部分凭据更新并自动触发凭据校验', async () => {
+test('编辑账号支持部分凭据更新与内联规则/定时保存，并自动触发凭据校验', async () => {
   resetState()
   await clearAccounts()
   state.lightsailInstances = [
@@ -2990,20 +3014,25 @@ test('编辑账号支持部分凭据更新并自动触发凭据校验', async ()
     provider: 'aws_lightsail',
     name: 'AWS 原始名',
     credentials: { access_key_id: 'AKIDUPD1', secret_access_key: 'secret-keep' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'upd-1' },
     enabled: true,
   })
 
-  // 仅更新 session_token，不重填 access_key_id / secret_access_key → 自动合并并重验
+  // 仅更新 access_key_id，不重填 secret_access_key → 自动合并并重验
   const stsBefore = state.stsCalls
   const res = await call(`/api/v1/accounts/${accountId}`, {
     method: 'PUT',
     body: JSON.stringify({
       provider: 'aws_lightsail',
       name: 'AWS 新名称',
-      credentials: { session_token: 'temp-session-token' },
-      config: { regions: ['us-east-1'] },
+      credentials: { access_key_id: 'AKIDUPD2' },
+      config: { region: 'us-east-1', instance_name: 'upd-1' },
       enabled: true,
+      quota_rule: {
+        threshold_gb: 250,
+        over_limit_action: 'stop_and_notify',
+        dns_enabled: false,
+      },
     }),
   })
   assert.equal(res.status, 200)
@@ -3013,6 +3042,49 @@ test('编辑账号支持部分凭据更新并自动触发凭据校验', async ()
   const verifyJob = await waitJob(payload.job_id!)
   assert.equal(verifyJob.status, 'success', `部分凭据合并后校验应成功：${verifyJob.error_msg}`)
   assert.ok(state.stsCalls > stsBefore, '应调用 STS 重新校验')
+
+  // 内联保存阿里云账号 + 阈值 + 定时配置
+  const aliId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '阿里云内联保存',
+    credentials: { access_key_id: 'LTAI-INLINE', access_key_secret: 'secret' },
+    config: { region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+    quota_rule: {
+      threshold_gb: 180,
+      over_limit_action: 'stop_and_notify',
+      dns_enabled: false,
+    },
+    schedule: {
+      stop_mode: 'KeepCharging',
+      schedule_mode: 'simple',
+      start_time: '08:00',
+      stop_time: '23:00',
+      keep_alive: true,
+    },
+  })
+  const overview = await json<{
+    accounts: {
+      id: number
+      rules: { subject: string; threshold_gb: number; over_limit_action: string }[]
+      instances: {
+        key: string
+        stop_mode: string | null
+        keep_alive: boolean | null
+        schedule: { mode: string; start_time: string | null } | null
+      }[]
+    }[]
+  }>(await call('/api/v1/overview'))
+  const ali = overview.accounts.find((item) => item.id === aliId)
+  assert.ok(ali)
+  const overseasRule = ali.rules.find((r) => r.subject === 'overseas')
+  assert.equal(overseasRule?.threshold_gb, 180, '内联 quota_rule 应立即生效')
+  assert.equal(overseasRule?.over_limit_action, 'stop_and_notify')
+  const ecs = ali.instances.find((i) => i.key === 'i-fixture')
+  assert.equal(ecs?.schedule?.mode, 'simple', '内联 schedule 应立即生效')
+  assert.equal(ecs?.schedule?.start_time, '08:00')
+  assert.equal(ecs?.stop_mode, 'KeepCharging')
+  assert.equal(ecs?.keep_alive, true)
 })
 
 test('踢出其他设备保留当前会话', async () => {
@@ -3068,42 +3140,47 @@ test('DDNS：AWS 光帆双栈（A + AAAA）发布、类型切换、超限同时�
     },
   ]
   state.lightsailTraffic = { [day]: { inBytes: 5_000_000_000, outBytes: 5_000_000_000 } }
-  const accountId = await createAccount({
+  const dualAccountId = await createAccount({
     provider: 'aws_lightsail',
-    name: 'AWS 双栈与纯 v6',
+    name: 'AWS 双栈',
     credentials: { access_key_id: 'AKIDDUAL1', secret_access_key: 'secret' },
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'dual-1' },
+    enabled: true,
+  })
+  const v6AccountId = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS 纯 v6',
+    credentials: { access_key_id: 'AKIDDUAL1', secret_access_key: 'secret' },
+    config: { region: 'us-east-1', instance_name: 'v6only-1' },
     enabled: true,
   })
   const groupId = await createDnsGroup({ suffix: 'dual.example.com' })
-  await refreshAccount(accountId)
+  await refreshAccount(dualAccountId)
+  await refreshAccount(v6AccountId)
 
-  // 1. 双栈实例（默认 auto）+ 纯 IPv6 实例（默认 auto）
-  await setQuotaRule(accountId, {
+  // 1. 通过分组绑定双栈实例 + 纯 IPv6 实例（自动双栈）
+  await setQuotaRule(dualAccountId, {
     scope: 'instance',
     subject: 'us-east-1:dual-1',
     label: 'dual-1',
     threshold_gb: 200,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: false,
+    over_limit_action: 'stop_and_notify',
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: 'dual-1',
-    dns_record_type: 'auto',
   })
-  await setQuotaRule(accountId, {
+  await setQuotaRule(v6AccountId, {
     scope: 'instance',
     subject: 'us-east-1:v6only-1',
     label: 'v6only-1',
     threshold_gb: 200,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: false,
+    over_limit_action: 'stop_and_notify',
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: 'v6only-1',
-    dns_record_type: 'auto',
   })
-  await dnsSync(accountId)
+  await dnsSync(dualAccountId)
+  await dnsSync(v6AccountId)
 
   assert.ok(
     state.dnsRecords.some(
@@ -3141,59 +3218,32 @@ test('DDNS：AWS 光帆双栈（A + AAAA）发布、类型切换、超限同时�
       id: number
       quotas: {
         subject: string
-        dns_record_type: string
         dns: { published_ip: string | null; published_ipv6: string | null } | null
       }[]
     }[]
   }>(await call('/api/v1/overview'))
   const dualQuota = overview.accounts
-    .find((a) => a.id === accountId)
+    .find((a) => a.id === dualAccountId)
     ?.quotas.find((q) => q.subject === 'us-east-1:dual-1')
   assert.equal(dualQuota?.dns?.published_ip, '54.10.0.1')
   assert.equal(dualQuota?.dns?.published_ipv6, '2600:1f18:100::1')
 
-  // 2. 双栈实例改为仅 IPv4（a）→ 自动摘除 AAAA，保留 A
-  await setQuotaRule(accountId, {
-    scope: 'instance',
-    subject: 'us-east-1:dual-1',
-    label: 'dual-1',
-    threshold_gb: 200,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: false,
-    dns_enabled: true,
-    dns_group_id: groupId,
-    dns_label: 'dual-1',
-    dns_record_type: 'a',
-  })
-  await dnsSync(accountId)
-  assert.equal(
-    state.dnsRecords.some((r) => r.name === 'dual-1.dual.example.com' && r.type === 'AAAA'),
-    false,
-    '切换为仅 IPv4 后应摘除既有 AAAA 记录',
-  )
-  assert.equal(
-    state.dnsRecords.some((r) => r.name === 'dual-1.dual.example.com' && r.type === 'A'),
-    true,
-  )
-
-  // 3. 恢复 auto 并把阈值降到 5 GB 触发超限熔断 → 同时摘除 A 与 AAAA
-  await setQuotaRule(accountId, {
+  // 2. 把阈值降到 5 GB 触发超限停机熔断 → 自动同时摘除 A 与 AAAA
+  await setQuotaRule(dualAccountId, {
     scope: 'instance',
     subject: 'us-east-1:dual-1',
     label: 'dual-1',
     threshold_gb: 5,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: false,
+    over_limit_action: 'stop_and_notify',
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: 'dual-1',
-    dns_record_type: 'auto',
   })
-  await runAccountCronOnce(accountId)
+  await runAccountCronOnce(dualAccountId)
   assert.equal(
     state.dnsRecords.some((r) => r.name === 'dual-1.dual.example.com'),
     false,
-    '超限摘 DNS 必须同时摘除 A 与 AAAA 记录，避免 IPv6 泄漏流量',
+    '超限停机必须同时摘除 A 与 AAAA 记录，避免 IPv6 泄漏流量',
   )
   await enableAllAccounts()
 })
@@ -3219,12 +3269,10 @@ test('DDNS：阿里云 CDT 双栈 ECS 同时发布 A + AAAA 且删号前全部�
     subject: 'overseas',
     label: '非中国内地流量池',
     threshold_gb: 150,
-    over_limit_action: 'withdraw_dns',
-    alert_enabled: false,
+    over_limit_action: 'stop_and_notify',
     dns_enabled: true,
     dns_group_id: groupId,
     dns_label: 'ecs-dual',
-    dns_record_type: 'auto',
   })
   await dnsSync(accountId)
   assert.ok(

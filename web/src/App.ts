@@ -1,5 +1,5 @@
 /**
- * 主控制台外壳（对齐 CDT-Monitor 视觉与交互结构）
+ * 主控制台外壳（完整对齐 CDT-Monitor：顶栏 4 按钮，全部配置收口于设置弹窗）
  */
 
 import {
@@ -25,12 +25,7 @@ import {
 } from '@/lib/actions'
 import { currentTheme, THEME_EVENT, toggleTheme } from '@/lib/theme'
 import { accountCard, type AccountCardHandlers } from '@/components/AccountCard'
-import { openCreateAccount, openEditAccount } from '@/components/AccountForm'
-import { openQuotaEditor } from '@/components/QuotaEditor'
-import { openScheduleEditor } from '@/components/ScheduleEditor'
-import { openSettings } from '@/components/SettingsModal'
-import { openLogs } from '@/components/LogPanel'
-import { openDevices } from '@/components/SessionDevices'
+import { openSettings, type OpenSettingsOptions } from '@/components/SettingsModal'
 import { renderLogin } from '@/components/LoginModal'
 import { renderToasts } from '@/components/ToastStack'
 import { closeAllModals } from '@/components/Modal'
@@ -69,20 +64,11 @@ export class App {
   private lastOverviewError = ''
 
   private readonly handlers: AccountCardHandlers = {
-    onEdit: (account) => this.editAccount(account),
-    onQuotaEdit: (account, quota) => {
-      const settings = this.requireSettings()
-      if (!settings) return
-      openQuotaEditor(account, quota, settings, () => void loadOverview())
-    },
+    onEdit: (account) => this.openSettingsModal({ editAccountId: account.id }),
+    onQuotaEdit: (account) => this.openSettingsModal({ editAccountId: account.id }),
     onPower: (account, instanceKey, action) => void this.power(account, instanceKey, action),
     onRotateIp: (account, instanceKey) => void this.rotateIp(account, instanceKey),
-    onSchedule: (account, instanceKey) => {
-      const instance = account.instances.find((item) => item.key === instanceKey)
-      const settings = this.requireSettings()
-      if (!instance || !settings) return
-      openScheduleEditor(account, instance, settings.timezone, () => void loadOverview())
-    },
+    onSchedule: (account) => this.openSettingsModal({ editAccountId: account.id }),
     onDelete: (account) => void this.deleteAccount(account),
   }
 
@@ -185,8 +171,7 @@ export class App {
       icon: currentTheme() === 'dark' ? icons.sun : icons.moon,
       onClick: () => {
         this.closeMenu()
-        const next = toggleTheme()
-        paintTheme(next)
+        paintTheme(toggleTheme())
       },
     })
     const paintTheme = (theme = currentTheme()): void => {
@@ -228,41 +213,18 @@ export class App {
       },
     })
 
+    // 顶栏严格对齐 CDT-Monitor：刷新 / 主题 / 设置 / 退出
     const actions = el(
       'div',
       { class: 'topbar-actions', id: 'dashboard-actions' },
-      iconButton({
-        label: '添加云账号',
-        icon: icons.plus,
-        onClick: () => {
-          this.closeMenu()
-          this.createAccount()
-        },
-      }),
       refreshButton,
       themeButton,
-      iconButton({
-        label: '日志',
-        icon: icons.activity,
-        onClick: () => {
-          this.closeMenu()
-          openLogs()
-        },
-      }),
-      iconButton({
-        label: '登录设备',
-        icon: icons.devices,
-        onClick: () => {
-          this.closeMenu()
-          openDevices()
-        },
-      }),
       iconButton({
         label: '设置',
         icon: icons.settings,
         onClick: () => {
           this.closeMenu()
-          this.openSettings()
+          this.openSettingsModal()
         },
       }),
       logoutButton,
@@ -309,12 +271,12 @@ export class App {
       {
         class: 'empty-state',
         type: 'button',
-        on: { click: () => this.createAccount() },
+        on: { click: () => this.openSettingsModal({ startWithAdd: true }) },
       },
       iconSvg(icons.cloud, 35),
-      el('h3', { text: '添加第一个云账号' }),
-      el('p', { text: '支持阿里云 CDT 与 AWS 光帆多区域流量监控与熔断' }),
-      el('span', {}, el('span', { text: '添加云账号' }), iconSvg(icons.chevronRight, 16)),
+      el('h3', { text: '添加第一个云端实例' }),
+      el('p', { text: '进入设置完成凭据与实例配置' }),
+      el('span', {}, el('span', { text: '打开设置' }), iconSvg(icons.chevronRight, 16)),
     ) as HTMLButtonElement
     emptyCard.hidden = true
 
@@ -427,26 +389,14 @@ export class App {
     return settings
   }
 
-  private createAccount(): void {
+  private openSettingsModal(options: OpenSettingsOptions = {}): void {
     const settings = this.requireSettings()
     if (!settings) return
-    openCreateAccount(settings, {
-      onSaved: () => void loadOverview(),
-      onDeleted: () => {},
-    })
-  }
-
-  private editAccount(account: AccountOverview): void {
-    const settings = this.requireSettings()
-    if (!settings) return
-    openEditAccount(account, settings, {
-      onSaved: () => void loadOverview(),
-      onDeleted: (target) => void this.deleteAccount(target),
-    })
+    openSettings(settings, () => void loadOverview(), options)
   }
 
   private async deleteAccount(account: AccountOverview): Promise<void> {
-    if (!window.confirm(`删除账号「${account.name}」？关联历史、规则与已发布 DNS 记录将一并清理。`)) {
+    if (!window.confirm(`删除实例「${account.name}」？关联历史、规则与已发布 DNS 记录将一并清理。`)) {
       return
     }
     try {
@@ -487,31 +437,18 @@ export class App {
       reportError(error, '换 IP 失败')
     }
   }
-
-  private openSettings(): void {
-    const settings = this.requireSettings()
-    if (!settings) return
-    openSettings(settings, () => void loadOverview(), openDevices, openLogs)
-  }
 }
 
 function metricCells(summary: OverviewSummary | null, loading: boolean): HTMLElement[] {
   const dash = (value: string): string => (loading || !summary ? '—' : value)
-  const disabled = summary ? summary.accounts_total - summary.accounts_enabled : 0
 
   return [
     cell({
       icon: icons.server,
       tone: 'blue',
-      label: '云账号',
-      value: dash(String(summary?.accounts_enabled ?? 0)),
-      suffix: loading ? '' : '个',
-      sub:
-        loading || !summary
-          ? ''
-          : disabled > 0
-            ? `${disabled} 个停用`
-            : `共 ${summary.accounts_total} 个`,
+      label: '实例总数',
+      value: dash(String(summary?.accounts_total ?? 0)),
+      suffix: loading ? '' : '台',
     }),
     cell({
       icon: icons.activity,
@@ -519,7 +456,6 @@ function metricCells(summary: OverviewSummary | null, loading: boolean): HTMLEle
       label: '运行中',
       value: dash(String(summary?.instances_running ?? 0)),
       suffix: loading ? '' : '台',
-      sub: loading || !summary ? '' : `共 ${summary.instances_total} 台`,
     }),
     cell({
       icon: icons.chart,
@@ -527,12 +463,6 @@ function metricCells(summary: OverviewSummary | null, loading: boolean): HTMLEle
       label: '累计流量',
       value: dash(summary?.used_human ?? '0 B'),
       suffix: '',
-      sub:
-        loading || !summary
-          ? ''
-          : summary.worst_subject
-            ? `最高 ${summary.worst_percent_text} · ${summary.worst_subject}`
-            : '暂无采样',
     }),
     cell({
       icon: icons.alert,
@@ -540,7 +470,6 @@ function metricCells(summary: OverviewSummary | null, loading: boolean): HTMLEle
       label: '阈值告警',
       value: dash(String(summary?.threshold_fired ?? 0)),
       suffix: loading ? '' : '项',
-      sub: loading || !summary ? '' : summary.threshold_fired > 0 ? '本账期已触发' : '正常',
     }),
   ]
 }
@@ -551,7 +480,6 @@ function cell(options: {
   label: string
   value: string
   suffix: string
-  sub: string
 }): HTMLElement {
   return el(
     'article',
@@ -567,7 +495,6 @@ function cell(options: {
         options.value,
         options.suffix ? el('small', { text: options.suffix }) : null,
       ),
-      options.sub ? el('span', { class: 'metric-sub', text: options.sub }) : null,
     ),
   )
 }

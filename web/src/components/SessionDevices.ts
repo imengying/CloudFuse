@@ -1,38 +1,31 @@
 /**
- * 登录设备
- * ============================================================================
- * 服务端只存掩码后的 IP 与粗粒度设备名，支持单独踢出或一键踢出其他设备。
+ * 登录设备视图（嵌入设置弹窗的「登录设备」标签页）
  */
 
 import { api, relativeTime } from '@/api/client'
 import { el } from '@/lib/dom'
 import { reportError } from '@/lib/actions'
 import { toast } from '@/lib/store'
-import { dangerButton, ghostButton, openModal } from '@/components/Modal'
+import { dangerButton, ghostButton } from '@/components/Modal'
 
-export function openDevices(): void {
-  const body = el('div', { class: 'device-panel' }, el('p', { class: 'empty-hint', text: '加载中…' }))
+export function createDevicesPanel(): { element: HTMLElement; refresh: () => void } {
+  const listHost = el('div', { class: 'device-list' }, el('p', { class: 'empty-hint', text: '加载中…' }))
   const kickOthersBtn = dangerButton('踢出其他设备', () => void kickOthers())
   kickOthersBtn.hidden = true
 
-  const modal = openModal(
-    '登录设备',
-    body,
-    el(
-      'div',
-      { class: 'modal-actions' },
-      kickOthersBtn,
-      el('span', { class: 'spacer' }),
-      ghostButton('关闭', () => modal.close()),
-    ),
+  const header = el(
+    'div',
+    { class: 'settings-group-title' },
+    el('span', { text: '登录设备' }),
+    el('div', { class: 'button-row' }, ghostButton('刷新', () => void reload()), kickOthersBtn),
   )
-  void reload()
+  const element = el('div', { class: 'settings-group-block device-panel' }, header, listHost)
 
   async function kickOthers(): Promise<void> {
     if (!window.confirm('踢出除当前外的所有登录设备？')) return
     try {
       const { removed } = await api.revokeOtherSessions()
-      toast(removed > 0 ? `已下线 ${removed} 台其他设备` : '没有其他在线设备', 'ok')
+      toast(removed > 0 ? `已下线 ${removed} 台设备` : '没有其他在线设备', 'ok')
       await reload()
     } catch (error) {
       reportError(error, '操作失败')
@@ -42,35 +35,38 @@ export function openDevices(): void {
   async function reload(): Promise<void> {
     try {
       const { sessions } = await api.sessions()
-      const hasOthers = sessions.some((session) => !session.current)
-      kickOthersBtn.hidden = !hasOthers
+      kickOthersBtn.hidden = !sessions.some((s) => !s.current)
       if (sessions.length === 0) {
-        body.replaceChildren(el('p', { class: 'empty-hint', text: '暂无在线设备' }))
+        listHost.replaceChildren(el('p', { class: 'empty-hint', text: '暂无在线设备' }))
         return
       }
-      body.replaceChildren(
+      listHost.replaceChildren(
         ...sessions.map((session) =>
           el(
             'div',
             { class: 'device-row' },
-            el('span', { class: 'device-name', text: session.device || '未知设备' }),
-            el('span', {
-              class: 'device-meta',
-              text: `${session.ip} · 最近 ${relativeTime(session.last_seen_at)}`,
-            }),
+            el(
+              'div',
+              {},
+              el('span', { class: 'device-name', text: session.device || '未知设备' }),
+              el('span', {
+                class: 'device-meta',
+                text: `  ${session.ip} · ${relativeTime(session.last_seen_at)}`,
+              }),
+            ),
             session.current
               ? el('span', { class: 'badge badge--muted', text: '当前设备' })
               : el('button', {
-                  class: 'button button--ghost button--small',
+                  class: 'button button--secondary button--small',
                   type: 'button',
-                  text: '退出',
+                  text: '踢出',
                   on: {
                     click: () => {
                       if (!window.confirm(`踢出「${session.device || '未知设备'}」？`)) return
                       void api
                         .revokeSession(session.sid)
                         .then(() => {
-                          toast('设备已退出', 'ok')
+                          toast('已踢出', 'ok')
                           return reload()
                         })
                         .catch((error) => reportError(error, '操作失败'))
@@ -82,7 +78,9 @@ export function openDevices(): void {
       )
     } catch (error) {
       reportError(error, '读取设备失败')
-      body.replaceChildren(el('p', { class: 'text-danger', text: '读取登录设备失败' }))
+      listHost.replaceChildren(el('p', { class: 'text-danger', text: '读取失败' }))
     }
   }
+
+  return { element, refresh: () => void reload() }
 }

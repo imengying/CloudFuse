@@ -78,7 +78,6 @@
       "Sid": "CloudFuseLightsail",
       "Effect": "Allow",
       "Action": [
-        "lightsail:GetInstances",
         "lightsail:GetInstance",
         "lightsail:GetInstanceMetricData",
         "lightsail:StartInstance",
@@ -98,20 +97,20 @@
 > `"Version": "2012-10-17"` 是 AWS IAM 策略语言当前最新且唯一的正式版本号。`sts:GetCallerIdentity` 无需额外授权。
 
 按需裁剪 `Action`：
-- **仅监控 + 告警 / DNS 熔断**：`GetInstances`、`GetInstanceMetricData`
+- **仅监控 + 告警 / DNS 熔断**：`GetInstance`、`GetInstanceMetricData`
 - **+ 手动启停 / 超限停机**：再加 `StartInstance`、`StopInstance`
-- **+ 一键换 IP**：再加 `GetInstance`、`GetStaticIps`、`AllocateStaticIp`、`DetachStaticIp`、`AttachStaticIp`、`ReleaseStaticIp`
+- **+ 一键换 IP**：再加 `GetStaticIps`、`AllocateStaticIp`、`DetachStaticIp`、`AttachStaticIp`、`ReleaseStaticIp`
 
 2. **创建用户与密钥**：IAM → **Users → Create user**（不勾选控制台访问）→ **Attach policies directly** 绑定 `CloudFuseLightsailPolicy` → **Security credentials → Create access key**（选 `Other`）。
-3. **接入面板**：填入 `Access Key ID` / `Secret Access Key`（永久密钥 `Session Token` 留空；STS 临时凭据才填），勾选实际建有实例的区域（最多 8 个）。
-4. **要点**：每轮约消耗 `区域数 × 1 + 实例数 × 2` 子请求；半额度区域（孟买/悉尼/雅加达/马来西亚/香港/圣保罗）已自动折半；未绑定静态 IP 时停机会释放 IPv4（IPv6 固定）。
+3. **接入面板**：每个配置对应单个实例，填入 `Access Key ID` / `Secret Access Key`，选择区域并填写实例名称（同一 AWS 账号可添加多条配置监控不同实例）。
+4. **要点**：每轮约消耗 3 次子请求（`GetInstance` + 2 次指标查询）；半额度区域（孟买/悉尼/雅加达/马来西亚/香港/圣保罗）已自动折半；未绑定静态 IP 时停机会释放 IPv4（IPv6 固定）。
 
-### Cloudflare DDNS（支持 A / AAAA 双栈）
+### Cloudflare DDNS（自动 A / AAAA 双栈）
 
-在「设置 → DDNS 分组」添加 Zone ID、域名后缀与具备该 Zone **DNS Edit** 权限的 API Token，随后在配额规则中启用：
+在「设置 → DDNS」新建分组，填入 Zone ID、域名后缀与具备该 Zone **DNS Edit** 权限的 API Token，并直接下拉选择关联实例：
 
-- 默认 `auto` 双栈：有 IPv4 发 `A`，有 IPv6 发 `AAAA`（兼容纯 IPv6 套餐），也可锁定仅 `A` 或仅 `AAAA`。
-- 触发 DNS 熔断或实例停机时同步摘除 `A` 与 `AAAA`；切换分组、记录名或类型时自动清理旧 Zone 旧记录。
+- 默认自动双栈：有公网 IPv4 发布 `A`，有公网 IPv6 发布 `AAAA`，无对应公网地址则不解析（兼容纯 IPv6 套餐）。
+- 实例停机（超限停机 / 手动关机 / 定时关机）时自动同步摘除 `A` 与 `AAAA`；移出分组或修改记录名/Zone 时自动清理旧记录。
 - 记录固定 `TTL = 300`、`proxied = false`。
 
 ---

@@ -104,7 +104,6 @@ impl ProviderId {
                 scheduled_power: true,
                 spot_keep_alive: true,
                 threshold_stop: true,
-                threshold_dns_withdraw: true,
                 dns_linkage: true,
                 usage_split_in_out: false,
                 region_selector: false,
@@ -118,16 +117,15 @@ impl ProviderId {
             ProviderId::AwsLightsail => Capabilities {
                 traffic_monitor: true,
                 quota_scope: QuotaScope::Instance,
-                multi_instance: true,
+                multi_instance: false,
                 balance_query: false,
                 instance_power: true,
                 scheduled_power: false,
                 spot_keep_alive: false,
                 threshold_stop: true,
-                threshold_dns_withdraw: true,
                 dns_linkage: true,
                 usage_split_in_out: true,
-                region_selector: true,
+                region_selector: false,
                 ip_rotate: true,
                 period_label: "UTC 自然月",
             },
@@ -174,7 +172,6 @@ pub struct Capabilities {
     pub scheduled_power: bool,
     pub spot_keep_alive: bool,
     pub threshold_stop: bool,
-    pub threshold_dns_withdraw: bool,
     pub dns_linkage: bool,
     pub usage_split_in_out: bool,
     pub region_selector: bool,
@@ -187,15 +184,13 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// 该 Provider 允许的超限动作集合（前后端共用同一判定）。
+    /// 该 Provider 允许的超限动作集合（前后端共用同一判定；默认排第一项）。
     pub fn allowed_over_limit_actions(&self) -> Vec<OverLimitAction> {
-        let mut out = vec![OverLimitAction::NotifyOnly];
+        let mut out = Vec::new();
         if self.threshold_stop {
             out.push(OverLimitAction::StopAndNotify);
         }
-        if self.threshold_dns_withdraw {
-            out.push(OverLimitAction::WithdrawDns);
-        }
+        out.push(OverLimitAction::NotifyOnly);
         out
     }
 }
@@ -204,34 +199,30 @@ impl Capabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverLimitAction {
-    NotifyOnly,
     StopAndNotify,
-    WithdrawDns,
+    NotifyOnly,
 }
 
 impl OverLimitAction {
     pub const fn as_str(self) -> &'static str {
         match self {
-            OverLimitAction::NotifyOnly => "notify_only",
             OverLimitAction::StopAndNotify => "stop_and_notify",
-            OverLimitAction::WithdrawDns => "withdraw_dns",
+            OverLimitAction::NotifyOnly => "notify_only",
         }
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
-            "notify_only" => Some(OverLimitAction::NotifyOnly),
             "stop_and_notify" => Some(OverLimitAction::StopAndNotify),
-            "withdraw_dns" => Some(OverLimitAction::WithdrawDns),
+            "notify_only" => Some(OverLimitAction::NotifyOnly),
             _ => None,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            OverLimitAction::NotifyOnly => "仅通知",
             OverLimitAction::StopAndNotify => "停机并通知",
-            OverLimitAction::WithdrawDns => "摘除 DNS 并通知",
+            OverLimitAction::NotifyOnly => "仅通知",
         }
     }
 }
@@ -505,6 +496,23 @@ pub enum ProviderConfig {
 }
 
 impl ProviderConfig {
+    /// 返回该配置对应的主目标 `(scope, subject, instance_key, region)`。
+    pub fn primary_target(&self) -> (QuotaScope, String, String, String) {
+        match self {
+            ProviderConfig::Aliyun(c) => {
+                let norm = c.normalized();
+                let (scope, subject) =
+                    ProviderId::AliyunCdt.instance_quota_subject(&norm.instance_id, &norm.region_id);
+                (scope, subject, norm.instance_id, norm.region_id)
+            }
+            ProviderConfig::Lightsail(c) => {
+                let norm = c.normalized();
+                let key = norm.instance_key();
+                (QuotaScope::Instance, key.clone(), key, norm.region)
+            }
+        }
+    }
+
     pub fn parse(provider: ProviderId, raw: &str) -> Result<Self, ProviderError> {
         match provider {
             ProviderId::AliyunCdt => Ok(ProviderConfig::Aliyun(
@@ -836,7 +844,6 @@ mod tests {
         assert!(aliyun.scheduled_power);
         assert!(aliyun.spot_keep_alive);
         assert!(aliyun.threshold_stop);
-        assert!(aliyun.threshold_dns_withdraw);
         assert!(aliyun.dns_linkage);
         assert!(!aliyun.usage_split_in_out);
         assert!(!aliyun.region_selector);
@@ -844,7 +851,7 @@ mod tests {
         let aws = ProviderId::AwsLightsail.capabilities();
         assert!(aws.traffic_monitor);
         assert_eq!(aws.quota_scope, QuotaScope::Instance);
-        assert!(aws.multi_instance);
+        assert!(!aws.multi_instance);
         // 光帆额度用完后不会自动停，而是继续按 GB 计费 ——
         // 所以「能停机」和「超限自动停机」是它唯一能真正止损的手段。
         assert!(aws.instance_power, "AWS 光帆必须支持开机 / 停机");
@@ -854,24 +861,22 @@ mod tests {
         assert!(!aws.balance_query, "AWS 光帆不提供账户余额");
         assert!(!aws.scheduled_power, "AWS 光帆不提供定时开关机");
         assert!(!aws.spot_keep_alive, "光帆没有抢占式实例");
-        assert!(aws.threshold_dns_withdraw);
         assert!(aws.usage_split_in_out);
-        assert!(aws.region_selector);
+        assert!(!aws.region_selector);
     }
 
     #[test]
     fn allowed_actions_follow_capabilities() {
         let aliyun = ProviderId::AliyunCdt.capabilities().allowed_over_limit_actions();
-        assert!(aliyun.contains(&OverLimitAction::NotifyOnly));
-        assert!(aliyun.contains(&OverLimitAction::StopAndNotify));
-        assert!(aliyun.contains(&OverLimitAction::WithdrawDns));
+        assert_eq!(
+            aliyun,
+            vec![OverLimitAction::StopAndNotify, OverLimitAction::NotifyOnly]
+        );
 
         let aws = ProviderId::AwsLightsail.capabilities().allowed_over_limit_actions();
-        assert!(aws.contains(&OverLimitAction::NotifyOnly));
-        assert!(aws.contains(&OverLimitAction::WithdrawDns));
-        assert!(
-            aws.contains(&OverLimitAction::StopAndNotify),
-            "超限停机是光帆止损的关键动作"
+        assert_eq!(
+            aws,
+            vec![OverLimitAction::StopAndNotify, OverLimitAction::NotifyOnly]
         );
     }
 
@@ -974,14 +979,11 @@ mod tests {
 
     #[test]
     fn over_limit_action_labels() {
-        for action in [
-            OverLimitAction::NotifyOnly,
-            OverLimitAction::StopAndNotify,
-            OverLimitAction::WithdrawDns,
-        ] {
+        for action in [OverLimitAction::StopAndNotify, OverLimitAction::NotifyOnly] {
             assert_eq!(OverLimitAction::parse(action.as_str()), Some(action));
             assert!(!action.label().is_empty());
         }
+        assert_eq!(OverLimitAction::parse("withdraw_dns"), None);
         assert_eq!(OverLimitAction::parse("reboot"), None);
     }
 }

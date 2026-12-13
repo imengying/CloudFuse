@@ -178,19 +178,28 @@ pub async fn execute(
                 }
             };
             if !identity.is_empty() {
-                // 云端账号 ID 要等 probe 之后才知道，唯一性只能在这里判。
-                // 同一云账号接入两次会让流量被重复采集、超限告警重复发，
-                // 所以直接停用新加的这一个（而不是悄悄共存）。
-                if let Some(other) = db
-                    .find_account_by_cloud_id(runtime.provider, &identity, *account_id)
+                // 同一云账号允许分别接入不同实例；仅拒绝「同一云账号 + 同一实例」重复添加。
+                let my_target = runtime.ctx.config.primary_target().2;
+                let others = db
+                    .list_accounts_by_cloud_id(runtime.provider, &identity, *account_id)
                     .await
-                    .map_err(|e| e.to_string())?
-                {
-                    let message =
-                        format!("该云账号（{identity}）已被账号 #{other} 接入，请勿重复添加");
-                    let _ = db.set_account_verified(*account_id, Some(&message), now_ms()).await;
-                    let _ = db.set_account_enabled(*account_id, false).await;
-                    return Err(message);
+                    .map_err(|e| e.to_string())?;
+                for (other_id, other_raw_cfg) in others {
+                    let other_target =
+                        crate::provider::ProviderConfig::parse(runtime.provider, &other_raw_cfg)
+                            .ok()
+                            .map(|cfg| cfg.primary_target().2)
+                            .unwrap_or_default();
+                    if !my_target.is_empty() && other_target == my_target {
+                        let message = format!(
+                            "该实例（{identity} / {my_target}）已被账号 #{other_id} 接入，请勿重复添加"
+                        );
+                        let _ = db
+                            .set_account_verified(*account_id, Some(&message), now_ms())
+                            .await;
+                        let _ = db.set_account_enabled(*account_id, false).await;
+                        return Err(message);
+                    }
                 }
                 let _ = db.set_cloud_account_id(*account_id, &identity).await;
             }
@@ -308,6 +317,18 @@ pub async fn execute(
                         now_ms(),
                     )
                     .await;
+                // 手动停机后立即收敛 DDNS，自动摘除已发布的 A / AAAA 解析
+                if power == crate::provider::PowerAction::Stop && runtime.capabilities.dns_linkage {
+                    let mut dns_report = crate::scheduler::CronReport::default();
+                    let _ = crate::scheduler::reconcile_account_dns(
+                        &db,
+                        &crypto,
+                        &account,
+                        &runtime,
+                        &mut dns_report,
+                    )
+                    .await;
+                }
                 let _ = db
                     .add_event(
                         Some(*account_id),

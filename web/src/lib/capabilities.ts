@@ -22,7 +22,6 @@ export interface Capabilities {
   scheduled_power: boolean
   spot_keep_alive: boolean
   threshold_stop: boolean
-  threshold_dns_withdraw: boolean
   dns_linkage: boolean
   usage_split_in_out: boolean
   region_selector: boolean
@@ -40,7 +39,6 @@ export const CAPABILITY_BOOLEAN_KEYS = [
   'scheduled_power',
   'spot_keep_alive',
   'threshold_stop',
-  'threshold_dns_withdraw',
   'dns_linkage',
   'usage_split_in_out',
   'ip_rotate',

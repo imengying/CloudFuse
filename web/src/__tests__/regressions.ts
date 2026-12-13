@@ -157,9 +157,8 @@ globalRecord.window = Object.assign(globalRecord.window ?? {}, {
 const { can, CAPABILITY_BOOLEAN_KEYS, REQUIRED_CAPABILITY_KEYS, assertCapabilitiesShape } =
   await import('@/lib/capabilities')
 const { accountCard } = await import('@/components/AccountCard')
-const { defaultDnsLabel } = await import('@/components/QuotaEditor')
+const { defaultDnsLabel, formatInTimezone } = await import('@/components/SettingsModal')
 const { buildTimelineSlots } = await import('@/components/HistoryModal')
-const { formatInTimezone } = await import('@/components/ScheduleEditor')
 const { humanBytes } = await import('@/api/client')
 type AccountOverview = import('@/api/client').AccountOverview
 
@@ -177,7 +176,6 @@ const ALIYUN_CAPS = {
   scheduled_power: true,
   spot_keep_alive: true,
   threshold_stop: true,
-  threshold_dns_withdraw: true,
   dns_linkage: true,
   usage_split_in_out: false,
   region_selector: false,
@@ -188,16 +186,15 @@ const ALIYUN_CAPS = {
 const AWS_CAPS = {
   traffic_monitor: true,
   quota_scope: 'instance' as const,
-  multi_instance: true,
+  multi_instance: false,
   balance_query: false,
   instance_power: true,
   scheduled_power: false,
   spot_keep_alive: false,
   threshold_stop: true,
-  threshold_dns_withdraw: true,
   dns_linkage: true,
   usage_split_in_out: true,
-  region_selector: true,
+  region_selector: false,
   ip_rotate: true,
   period_label: 'UTC 自然月',
 }
@@ -286,11 +283,9 @@ function aliyunAccount(): AccountOverview {
         threshold_gb: 150,
         over_limit_action: 'stop_and_notify',
         over_limit_label: '停机并通知',
-        alert_enabled: true,
         dns_enabled: true,
         dns_group_id: 1,
         dns_label: '',
-        dns_record_type: 'auto',
         dns_record_name: 'overseas.lightsail.example.com',
         threshold_fired: false,
         threshold_blocked: false,
@@ -311,7 +306,7 @@ function awsAccount(): AccountOverview {
     verified_at: Date.now(),
     last_error: null,
     config_version: 1,
-    config: { regions: ['us-east-1'] },
+    config: { region: 'us-east-1', instance_name: 'web-1' },
     balance: null,
     instances: [
       {
@@ -333,8 +328,8 @@ function awsAccount(): AccountOverview {
     ],
     tags: [
       { text: '告警 1 项', tone: 'info', tip: '达到阈值时发送通知' },
-      { text: '超限摘 DNS 1 项', tone: 'warn', tip: '达到阈值时从 Cloudflare 摘除记录' },
-      { text: 'DDNS 1 项', tone: 'info', tip: '运行中自动同步到 Cloudflare A 记录' },
+      { text: '超限停机 1 项', tone: 'danger', tip: '达到阈值时自动停止实例' },
+      { text: 'DDNS 1 项', tone: 'info', tip: '运行中自动同步到 Cloudflare A / AAAA 记录' },
     ],
     quotas: [
       {
@@ -363,13 +358,11 @@ function awsAccount(): AccountOverview {
         sampled_at: Date.now(),
         threshold_bytes: 800_000_000_000,
         threshold_gb: 800,
-        over_limit_action: 'withdraw_dns',
-        over_limit_label: '摘除 DNS 并通知',
-        alert_enabled: true,
+        over_limit_action: 'stop_and_notify',
+        over_limit_label: '停机并通知',
         dns_enabled: true,
         dns_group_id: 1,
         dns_label: '',
-        dns_record_type: 'auto',
         dns_record_name: 'web-1.lightsail.example.com',
         threshold_fired: false,
         threshold_blocked: false,
@@ -421,7 +414,7 @@ test('能力矩阵字段齐全且与后端一致', () => {
 test('AWS 支持停机与超限停机，但仍不支持余额与定时开关机', () => {
   // 光帆额度用完后不会自动停，而是继续按 GB 计费 ——
   // 所以「能停机」是它唯一能真正止损的手段。
-  for (const enabled of ['instance_power', 'threshold_stop', 'threshold_dns_withdraw'] as const) {
+  for (const enabled of ['instance_power', 'threshold_stop', 'dns_linkage'] as const) {
     assert.equal(can(AWS_CAPS, enabled), true, `AWS 应支持 ${enabled}`)
   }
   for (const disabled of ['balance_query', 'scheduled_power', 'spot_keep_alive'] as const) {
@@ -631,7 +624,7 @@ test('策略标签按后端的色阶渲染', () => {
   const card = accountCard(account, noopHandlers) as unknown as StubNode
   const text = card.deepText
   assert.ok(text.includes('告警 1 项'))
-  assert.ok(text.includes('超限摘 DNS 1 项'))
+  assert.ok(text.includes('超限停机 1 项'))
   assert.ok(text.includes('DDNS 1 项'))
   assert.equal(
     card.querySelectorAll('[data-cap="tags"]').length,
@@ -793,8 +786,8 @@ test('字节格式化与 Rust 侧保持一致', () => {
 })
 
 test('超限动作候选项由能力矩阵推导', () => {
-  const AWS_ACTIONS = ['notify_only', 'stop_and_notify', 'withdraw_dns']
-  const ALIYUN_ACTIONS = ['notify_only', 'stop_and_notify', 'withdraw_dns']
+  const AWS_ACTIONS = ['stop_and_notify', 'notify_only']
+  const ALIYUN_ACTIONS = ['stop_and_notify', 'notify_only']
 
   // 后端下发的候选项来自 capabilities.allowed_over_limit_actions()，
   // 前端不自己拼列表 —— 这里只是把推导规则固定下来。
@@ -802,11 +795,10 @@ test('超限动作候选项由能力矩阵推导', () => {
   assert.ok(ALIYUN_ACTIONS.includes('stop_and_notify'), '阿里云应含停机')
 
   // 反向校验：能力为 false 时动作列表也必须不含该项
-  const derived = (caps: { threshold_stop: boolean; threshold_dns_withdraw: boolean }): string[] =>
+  const derived = (caps: { threshold_stop: boolean }): string[] =>
     [
-      'notify_only',
       caps.threshold_stop ? 'stop_and_notify' : null,
-      caps.threshold_dns_withdraw ? 'withdraw_dns' : null,
+      'notify_only',
     ].filter((value): value is string => value !== null)
 
   assert.deepEqual(derived(AWS_CAPS), AWS_ACTIONS)
@@ -837,11 +829,10 @@ test('组件源码里不得出现厂商字符串分支', () => {
 })
 
 test('capabilities.ts 是唯一出现厂商标识的地方之一', () => {
-  // 允许出现的文件：capabilities.ts（类型）、api/client.ts（DTO）、
-  // AccountForm（站点下拉 UI 差异）。其余组件必须为零。
+  // 允许出现的文件：capabilities.ts（类型）、api/client.ts（DTO）。其余组件必须为零。
   const dir = sourceDir()
   const offenders: string[] = []
-  for (const file of ['components/AccountCard.ts', 'components/QuotaEditor.ts', 'App.ts']) {
+  for (const file of ['components/AccountCard.ts', 'components/SettingsModal.ts', 'App.ts']) {
     const source = readFileSync(join(dir, file), 'utf8')
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/\/\/.*$/gm, '')

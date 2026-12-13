@@ -61,47 +61,6 @@ impl RecordType {
     }
 }
 
-/// 规则级别的 DDNS 记录类型策略。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DnsRecordMode {
-    /// 自动双栈：实例有 IPv4 发布 A，有 IPv6 发布 AAAA。
-    #[default]
-    Auto,
-    /// 仅发布 IPv4 A 记录。
-    A,
-    /// 仅发布 IPv6 AAAA 记录。
-    Aaaa,
-}
-
-impl DnsRecordMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            DnsRecordMode::Auto => "auto",
-            DnsRecordMode::A => "a",
-            DnsRecordMode::Aaaa => "aaaa",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => Some(DnsRecordMode::Auto),
-            "a" => Some(DnsRecordMode::A),
-            "aaaa" => Some(DnsRecordMode::Aaaa),
-            _ => None,
-        }
-    }
-
-    pub const fn includes(self, rt: RecordType) -> bool {
-        matches!(
-            (self, rt),
-            (DnsRecordMode::Auto, _)
-                | (DnsRecordMode::A, RecordType::A)
-                | (DnsRecordMode::Aaaa, RecordType::Aaaa)
-        )
-    }
-}
-
 // ===========================================================================
 // 分组
 // ===========================================================================
@@ -144,8 +103,28 @@ impl DnsGroup {
             token_configured: !self.token_enc.is_empty(),
             configured: self.configured(),
             usage: 0,
+            members: Vec::new(),
         }
     }
+}
+
+/// 分组已关联的实例成员（下发给前端）。
+#[derive(Debug, Clone, Serialize)]
+pub struct DnsGroupMemberDto {
+    pub account_id: i64,
+    pub account_name: String,
+    pub scope: String,
+    pub subject: String,
+    pub dns_label: String,
+    pub record_name: String,
+}
+
+/// 前端提交的分组关联实例。
+#[derive(Debug, Clone, Deserialize)]
+pub struct DnsGroupMemberInput {
+    pub account_id: i64,
+    #[serde(default)]
+    pub dns_label: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -159,6 +138,8 @@ pub struct DnsGroupDto {
     /// 有多少个主体在用这个分组（删除前提示用）。
     #[serde(skip_serializing_if = "is_zero")]
     pub usage: i64,
+    /// 当前绑定到该分组的实例列表。
+    pub members: Vec<DnsGroupMemberDto>,
 }
 
 fn is_zero(value: &i64) -> bool {
@@ -180,6 +161,9 @@ pub struct DnsGroupInput {
     /// 留空表示沿用已存 Token（仅修改时有意义）。
     #[serde(default)]
     pub api_token: Option<String>,
+    /// 关联的实例列表；`None` 表示不改动现有绑定，`Some(vec)` 表示覆盖为该列表。
+    #[serde(default)]
+    pub members: Option<Vec<DnsGroupMemberInput>>,
 }
 
 impl DnsGroupInput {
@@ -674,6 +658,7 @@ mod tests {
             zone_id: "B".repeat(32),
             suffix: " LIGHT.Example.com. ".into(),
             api_token: Some("   ".into()),
+            members: None,
         };
         let normalized = input.normalize().unwrap();
         assert_eq!(normalized.name, "主站");
@@ -690,6 +675,7 @@ mod tests {
             zone_id: zone.into(),
             suffix: suffix.into(),
             api_token: Some("token".into()),
+            members: None,
         };
         assert!(base("", &"a".repeat(32), "a.com").normalize().is_err(), "空名称");
         assert!(base("x", "short", "a.com").normalize().is_err(), "Zone ID");
@@ -702,23 +688,10 @@ mod tests {
     }
 
     #[test]
-    fn record_type_and_mode_semantics() {
+    fn record_type_semantics() {
         assert_eq!(RecordType::parse("a"), Some(RecordType::A));
         assert_eq!(RecordType::parse("AAAA"), Some(RecordType::Aaaa));
         assert_eq!(RecordType::parse("CNAME"), None);
-
-        assert_eq!(DnsRecordMode::parse(""), Some(DnsRecordMode::Auto));
-        assert_eq!(DnsRecordMode::parse("auto"), Some(DnsRecordMode::Auto));
-        assert_eq!(DnsRecordMode::parse("a"), Some(DnsRecordMode::A));
-        assert_eq!(DnsRecordMode::parse("aaaa"), Some(DnsRecordMode::Aaaa));
-        assert_eq!(DnsRecordMode::parse("mx"), None);
-
-        assert!(DnsRecordMode::Auto.includes(RecordType::A));
-        assert!(DnsRecordMode::Auto.includes(RecordType::Aaaa));
-        assert!(DnsRecordMode::A.includes(RecordType::A));
-        assert!(!DnsRecordMode::A.includes(RecordType::Aaaa));
-        assert!(!DnsRecordMode::Aaaa.includes(RecordType::A));
-        assert!(DnsRecordMode::Aaaa.includes(RecordType::Aaaa));
     }
 
 }

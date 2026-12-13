@@ -30,7 +30,7 @@ use crate::collector::{
 use std::collections::HashMap;
 
 use crate::db::Db;
-use crate::dns::{CloudflareDns, DesiredState, DnsGroup, DnsRecordMode, DnsRecordState, RecordType};
+use crate::dns::{CloudflareDns, DesiredState, DnsGroup, DnsRecordState, RecordType};
 use crate::models::{
     self,
     AccountRow, DailyReportConfig, InstanceRow, QuotaRuleRow, UsageCurrentRow, now_ms,
@@ -349,7 +349,7 @@ pub async fn refresh_account(
             .await;
     }
 
-    let _ = evaluate_thresholds(db, crypto, account, &runtime, &outcome, gate).await;
+    let _ = evaluate_thresholds(db, account, &runtime, &outcome, gate).await;
     if runtime.capabilities.dns_linkage {
         let mut dummy = CronReport::default();
         let _ = reconcile_account_dns(db, crypto, account, &runtime, &mut dummy).await;
@@ -385,7 +385,6 @@ pub async fn is_threshold_stop_blocked(
 /// 阈值判定与动作执行。返回 `(thresholds_fired, actions_taken)`。
 async fn evaluate_thresholds(
     db: &Db,
-    crypto: &crate::crypto::Crypto,
     account: &AccountRow,
     runtime: &AccountRuntime,
     outcome: &CollectOutcome,
@@ -452,7 +451,7 @@ async fn evaluate_thresholds(
         }
 
         let (fired, acted) =
-            handle_threshold_hit(db, crypto, account, &caps, runtime, rule, reading, gate).await;
+            handle_threshold_hit(db, account, &caps, runtime, rule, reading, gate).await;
         if fired {
             fired_count += 1;
         }
@@ -468,7 +467,6 @@ async fn evaluate_thresholds(
 #[allow(clippy::too_many_arguments)]
 async fn handle_threshold_hit(
     db: &Db,
-    crypto: &crate::crypto::Crypto,
     account: &AccountRow,
     caps: &Capabilities,
     runtime: &AccountRuntime,
@@ -521,7 +519,7 @@ async fn handle_threshold_hit(
     let mut action_executed = false;
     if needs_action {
         action_detail =
-            execute_threshold_action(db, crypto, account, caps, runtime, rule, reading, now).await;
+            execute_threshold_action(db, account, caps, runtime, rule, reading, now).await;
         let action_failed = action_detail
             .as_deref()
             .is_some_and(|detail| detail.contains("失败"));
@@ -535,11 +533,8 @@ async fn handle_threshold_hit(
         }
     }
 
-    // 通知独立于停机/摘 DNS：alert_enabled 只控制是否推送通知，不影响熔断动作；
-    // 每次超限都尝试通过幂等的 NotifyGate::send_once，失败的渠道会在下轮自动补发。
-    if rule.alert_on() {
-        send_threshold_alert(db, account, rule, reading, action_detail.as_deref(), gate, now).await;
-    }
+    // 只要设置阈值并超限即推送通知（NotifyGate 按渠道幂等去重，失败自动下轮补发）。
+    send_threshold_alert(db, account, rule, reading, action_detail.as_deref(), gate, now).await;
     (first, action_executed)
 }
 
@@ -549,7 +544,6 @@ async fn handle_threshold_hit(
 #[allow(clippy::too_many_arguments)]
 async fn execute_threshold_action(
     db: &Db,
-    crypto: &crate::crypto::Crypto,
     account: &AccountRow,
     caps: &Capabilities,
     runtime: &AccountRuntime,
@@ -561,31 +555,11 @@ async fn execute_threshold_action(
     let detail = match action {
         OverLimitAction::StopAndNotify => {
             if !caps.threshold_stop {
-                // 保存时已校验，但历史数据/手改 SQL 仍可能出现 —— 必须拦住
                 "当前云厂商不支持阈值自动停机，已降级为仅通知。".to_string()
             } else {
                 match stop_for_rule(db, runtime, account, reading).await {
                     Ok(message) => message,
                     Err(err) => format!("停机失败：{err}"),
-                }
-            }
-        }
-        OverLimitAction::WithdrawDns => {
-            if !caps.threshold_dns_withdraw {
-                "当前云厂商不支持 DNS 熔断，已降级为仅通知。".to_string()
-            } else {
-                match withdraw_dns(
-                    db,
-                    crypto,
-                    runtime.provider,
-                    account.id,
-                    reading.scope,
-                    &reading.subject,
-                )
-                .await
-                {
-                    Ok(message) => message,
-                    Err(err) => format!("摘除 DNS 失败：{err}"),
                 }
             }
         }
@@ -675,60 +649,6 @@ async fn stop_for_rule(
     .await;
     let _ = db.release_lock(&lock, &owner).await;
     result
-}
-
-/// 阈值触发的 DNS 摘除（同时摘除该主体的 A 与 AAAA 记录）。
-async fn withdraw_dns(
-    db: &Db,
-    crypto: &crate::crypto::Crypto,
-    provider: ProviderId,
-    account_id: i64,
-    scope: QuotaScope,
-    subject: &str,
-) -> Result<String, String> {
-    let Some((group, label)) = load_dns_binding(db, provider, account_id, scope, subject).await
-    else {
-        return Err("该主体未绑定 DDNS 分组".into());
-    };
-    let token = decrypt_dns_token(crypto, &group)?;
-    let name = group.record_name(&label);
-    let existing = db
-        .list_dns_records_for_subject(account_id, scope, subject)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let mut removed_types: Vec<&'static str> = Vec::new();
-    let now = now_ms();
-    for (record_type, mut state) in existing {
-        if let Some(record_id) = state.record_id.clone() {
-            let zone = if state.zone_id.is_empty() {
-                group.zone_id.as_str()
-            } else {
-                state.zone_id.as_str()
-            };
-            let client = CloudflareDns {
-                zone_id: zone,
-                token: &token,
-            };
-            client.delete(&record_id).await?;
-            state.record_id = None;
-            state.published_ip = None;
-            removed_types.push(record_type.as_str());
-        }
-        state.desired_state = DesiredState::Withdrawn;
-        state.pending_ip = None;
-        state.last_error = None;
-        state.updated_at = now;
-        db.save_dns_record(account_id, scope, subject, record_type, &state)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-
-    Ok(if removed_types.is_empty() {
-        "DNS 记录本就不存在".to_string()
-    } else {
-        format!("已摘除 DNS 记录 {name}（{}）", removed_types.join(" / "))
-    })
 }
 
 /// 删除账号前清理该账号下所有已发布的 Cloudflare A / AAAA 记录。
@@ -877,26 +797,24 @@ pub fn dns_wants_published(
     let Some(rule) = rule else {
         return false;
     };
-    let mode = rule.dns_mode();
-    let has_v4 = mode.includes(RecordType::A)
-        && instance.public_ip.as_deref().is_some_and(|ip| !ip.is_empty());
-    let has_v6 = mode.includes(RecordType::Aaaa)
-        && instance.public_ipv6.as_deref().is_some_and(|ip| !ip.is_empty());
+    let has_v4 = instance.public_ip.as_deref().is_some_and(|ip| !ip.is_empty());
+    let has_v6 = instance.public_ipv6.as_deref().is_some_and(|ip| !ip.is_empty());
     if !rule.dns_on() || (!has_v4 && !has_v6) {
         return false;
     }
 
-    // 超限判定对所有厂商都生效：「不关机、只摘除 DNS（A + AAAA）」是完整熔断手段。
-    let over_limit = usage.is_some_and(|usage| {
-        usage.threshold_fired_this_period()
-            && rule.threshold_bytes > 0
-            && usage.used_bytes >= rule.threshold_bytes
-    });
-    if over_limit {
+    // 超限停机熔断期内一律摘除 DNS（即使停机接口短暂失败也不让流量继续进来）。
+    let over_limit_stopped = rule.action() == OverLimitAction::StopAndNotify
+        && usage.is_some_and(|usage| {
+            usage.threshold_fired_this_period()
+                && rule.threshold_bytes > 0
+                && usage.used_bytes >= rule.threshold_bytes
+        });
+    if over_limit_stopped {
         return false;
     }
 
-    // 未超限时，只有「实例确实在跑」才发布记录
+    // 实例未运行时（手动关机、定时关机、抢占回收、超限停机）自动摘除 DNS。
     if caps.instance_power {
         instance.status_enum().is_running()
     } else {
@@ -1226,10 +1144,10 @@ pub async fn reconcile_account_dns(
             .iter()
             .find(|row| row.scope == scope.as_str() && row.subject == subject);
         let want = dns_wants_published(&runtime.capabilities, instance, row, rule);
-        let mode = rule.map(QuotaRuleRow::dns_mode).unwrap_or(DnsRecordMode::Auto);
 
+        // 自动双栈：有公网 IPv4 发布 A，有公网 IPv6 发布 AAAA，没有则不解析（既有则摘除）。
         for record_type in RecordType::ALL {
-            let target_ip = if want && mode.includes(record_type) {
+            let target_ip = if want {
                 match record_type {
                     RecordType::A => instance.public_ip.as_deref().filter(|s| !s.is_empty()),
                     RecordType::Aaaa => instance.public_ipv6.as_deref().filter(|s| !s.is_empty()),
@@ -1626,7 +1544,7 @@ pub async fn run_account_cron(
     }
     report.notes.extend(outcome.warnings.clone());
 
-    let (fired, acted) = evaluate_thresholds(db, crypto, account, &runtime, &outcome, gate).await;
+    let (fired, acted) = evaluate_thresholds(db, account, &runtime, &outcome, gate).await;
     report.thresholds_fired += fired;
     report.actions_taken += acted;
 
@@ -2056,12 +1974,10 @@ mod tests {
             label: "web-1".into(),
             quota_override_bytes: None,
             threshold_bytes: threshold,
-            over_limit_action: "withdraw_dns".into(),
-            alert_enabled: 1,
+            over_limit_action: "stop_and_notify".into(),
             dns_enabled: if dns_on { 1 } else { 0 },
             dns_group_id: Some(1),
             dns_label: String::new(),
-            dns_record_type: "auto".into(),
             created_at: 0,
             updated_at: 0,
         }
@@ -2238,10 +2154,9 @@ mod tests {
         inst.public_ipv6 = Some("2600:1f18::9".into());
         assert!(dns_wants_published(&caps, &inst, None, Some(&rule(true, 100))));
 
-        // 若策略强制仅 A，纯 IPv6 实例不发布
-        let mut v4_only = rule(true, 100);
-        v4_only.dns_record_type = "a".into();
-        assert!(!dns_wants_published(&caps, &inst, None, Some(&v4_only)));
+        // IPv4 和 IPv6 都没有时不发布
+        inst.public_ipv6 = None;
+        assert!(!dns_wants_published(&caps, &inst, None, Some(&rule(true, 100))));
     }
 
     #[test]

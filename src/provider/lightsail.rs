@@ -45,10 +45,8 @@ const TARGET_PREFIX: &str = "Lightsail_20161128";
 const REQUEST_TIMEOUT_MS: u64 = 8_000;
 /// 单次调用最多 2 次（1 次重试）。重试必须重新签名。
 const MAX_ATTEMPTS: usize = 2;
-/// 表单允许监控的区域数量上限（子请求预算 + 表单可用性）。
-pub const MAX_REGIONS: usize = 8;
 
-/// AWS Lightsail 全部可用区域（供前端可视化多选，标注半额度区域）。
+/// AWS Lightsail 全部可用区域（下拉选择，标注半额度区域）。
 pub const KNOWN_REGIONS: &[(&str, &str)] = &[
     ("us-east-1", "美东 · 弗吉尼亚 (us-east-1)"),
     ("us-east-2", "美东 · 俄亥俄 (us-east-2)"),
@@ -95,93 +93,64 @@ const WINDOW_HOURS: i64 = 24 * 7;
 pub struct LightsailCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,
-    /// STS 临时凭据时存在。存在即参与签名（`x-amz-security-token`）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_token: Option<String>,
 }
 
-/// AWS 光帆账号的非敏感配置。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// AWS 光帆单实例配置（一个配置对应一台实例）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LightsailConfig {
-    /// 需要监控的区域（`us-east-1` 等）。**必填**：
-    /// 逐区域轮询会消耗 Workers 子请求配额，不能让用户无意间扫全量。
-    pub regions: Vec<String>,
-    /// 新发现实例的默认阈值（十进制 GB）。0 = 不告警。
-    pub default_threshold_gb: f64,
-    /// 用户手动维护「要监控哪些实例」。为空 = 监控所选区域内的全部实例。
-    #[serde(default)]
-    pub monitored_instances: Vec<String>,
+    /// 实例所属区域（如 `us-east-1`）。
+    pub region: String,
+    /// 实例名称（Lightsail instanceName）。
+    pub instance_name: String,
+}
+
+impl Default for LightsailConfig {
+    fn default() -> Self {
+        Self {
+            region: "us-east-1".to_string(),
+            instance_name: String::new(),
+        }
+    }
 }
 
 impl LightsailConfig {
-    /// 归一化：区域小写去重并排序（保证请求顺序稳定），实例名去空白。
     pub fn normalized(&self) -> Self {
-        let mut regions: Vec<String> = self
-            .regions
-            .iter()
-            .map(|r| r.trim().to_ascii_lowercase())
-            .filter(|r| !r.is_empty())
-            .collect();
-        regions.sort();
-        regions.dedup();
-        let mut monitored: Vec<String> = self
-            .monitored_instances
-            .iter()
-            .map(|i| i.trim().to_string())
-            .filter(|i| !i.is_empty())
-            .collect();
-        monitored.sort();
-        monitored.dedup();
-        let default_threshold_gb = if self.default_threshold_gb.is_finite() && self.default_threshold_gb > 0.0 {
-            self.default_threshold_gb
-        } else {
-            0.0
-        };
         Self {
-            regions,
-            default_threshold_gb,
-            monitored_instances: monitored,
+            region: self.region.trim().to_ascii_lowercase(),
+            instance_name: self.instance_name.trim().to_string(),
         }
-    }
-
-    /// 默认阈值换算成字节（全项目统一十进制 GB）。
-    pub fn default_threshold_bytes(&self) -> i64 {
-        crate::view::gb_to_bytes(self.default_threshold_gb).unwrap_or(0)
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !self.default_threshold_gb.is_finite() || self.default_threshold_gb < 0.0 {
-            return Err("默认阈值必须是大于等于 0 的数字（GB）".into());
-        }
         let config = self.normalized();
-        if config.regions.is_empty() {
-            return Err("请至少选择一个需要监控的 AWS 区域".into());
+        if config.region.is_empty() {
+            return Err("请选择 AWS 区域".into());
         }
-        if config.regions.len() > MAX_REGIONS {
-            return Err(format!("最多同时监控 {MAX_REGIONS} 个区域"));
+        if !config
+            .region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!("区域标识不合法：{}", config.region));
         }
-        for region in &config.regions {
-            if !region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
-                return Err(format!("区域标识不合法：{region}"));
-            }
+        if config.instance_name.is_empty() {
+            return Err("请填写实例名称 / ID".into());
+        }
+        if config.instance_name.len() > 255
+            || config
+                .instance_name
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+        {
+            return Err("实例名称格式不合法".into());
         }
         Ok(())
     }
 
-    /// 该实例是否应被监控。
-    /// 该实例是否在监控范围内。
-    ///
-    /// 配置项既接受带区域前缀的 `region:name`，也接受裸 `name` ——
-    /// 后者匹配任意区域的同名实例，便于用户照抄控制台里的实例名。
-    pub fn monitors(&self, instance_key: &str) -> bool {
-        if self.monitored_instances.is_empty() {
-            return true;
-        }
-        let (_, name) = split_key(instance_key);
-        self.monitored_instances
-            .iter()
-            .any(|configured| configured == instance_key || configured == name)
+    pub fn instance_key(&self) -> String {
+        let norm = self.normalized();
+        compose_key(&norm.region, &norm.instance_name)
     }
 }
 
@@ -431,7 +400,6 @@ pub fn utc_day(ms: i64) -> String {
 pub struct LightsailClient {
     access_key_id: String,
     secret_access_key: String,
-    session_token: Option<String>,
     config: LightsailConfig,
 }
 
@@ -440,7 +408,8 @@ impl std::fmt::Debug for LightsailClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LightsailClient")
             .field("access_key_id", &self.access_key_id)
-            .field("regions", &self.config.regions)
+            .field("region", &self.config.region)
+            .field("instance_name", &self.config.instance_name)
             .finish_non_exhaustive()
     }
 }
@@ -450,7 +419,6 @@ impl LightsailClient {
         Self {
             access_key_id: credentials.access_key_id,
             secret_access_key: credentials.secret_access_key,
-            session_token: credentials.session_token.filter(|t| !t.trim().is_empty()),
             config: config.normalized(),
         }
     }
@@ -462,11 +430,10 @@ impl LightsailClient {
             LightsailCredentials {
                 access_key_id: "AKIDEXAMPLE".into(),
                 secret_access_key: "secret".into(),
-                session_token: None,
             },
             LightsailConfig {
-                regions: vec!["us-east-1".into()],
-                ..LightsailConfig::default()
+                region: "us-east-1".into(),
+                instance_name: "web-1".into(),
             },
         )
     }
@@ -491,15 +458,12 @@ impl LightsailClient {
         let target = format!("{TARGET_PREFIX}.{action}");
         let amz_date = amz_date(at_ms);
 
-        let mut headers: Vec<(String, String)> = vec![
+        let headers: Vec<(String, String)> = vec![
             ("content-type".into(), "application/x-amz-json-1.1".into()),
             ("host".into(), host.clone()),
             ("x-amz-date".into(), amz_date.clone()),
             ("x-amz-target".into(), target.clone()),
         ];
-        if let Some(token) = &self.session_token {
-            headers.push(("x-amz-security-token".into(), token.clone()));
-        }
 
         let parts = sign_v4(
             "POST",
@@ -514,8 +478,7 @@ impl LightsailClient {
             &amz_date,
         );
 
-        // 实际发送时用规范头名（小写即合法），Authorization 单独追加。
-        let mut out_headers = headers.clone();
+        let mut out_headers = headers;
         out_headers.push(("authorization".into(), parts.authorization));
         SignedRequest {
             url: format!("https://{host}/"),
@@ -525,11 +488,7 @@ impl LightsailClient {
     }
 
     fn credential_secrets(&self) -> Vec<&str> {
-        let mut out = vec![self.access_key_id.as_str(), self.secret_access_key.as_str()];
-        if let Some(token) = self.session_token.as_deref() {
-            out.push(token);
-        }
-        out
+        vec![self.access_key_id.as_str(), self.secret_access_key.as_str()]
     }
 
     /// 发起一次签名调用（可重试错误退避重试 1 次，重试必重签）。
@@ -622,9 +581,6 @@ impl LightsailClient {
                 ("host".into(), STS_HOST.into()),
                 ("x-amz-date".into(), amz_date.clone()),
             ];
-            if let Some(token) = &self.session_token {
-                headers.push(("x-amz-security-token".into(), token.clone()));
-            }
 
             let parts = sign_v4(
                 "POST",
@@ -705,85 +661,23 @@ impl LightsailClient {
     // 实例
     // -----------------------------------------------------------------------
 
-    /// 按配置的区域逐个查询实例。
-    ///
-    /// 只查用户勾选的区域：每多一个区域就多一次子请求，不能让用户无意间
-    /// 扫全量区域把 Workers 的子请求额度吃光。
+    /// 查询配置的单个光帆实例（直接 `GetInstance`，不遍历区域）。
     pub async fn discover(&self) -> Result<DiscoverOutcome, ProviderError> {
-        let mut outcome = DiscoverOutcome {
-            complete: true,
-            ..DiscoverOutcome::default()
-        };
-        let mut first_error: Option<ProviderError> = None;
-
-        for region in &self.config.regions {
-            match self.discover_region(region).await {
-                Ok(mut instances) => outcome.instances.append(&mut instances),
-                Err(err) => {
-                    // 一个区域失败不该让整个账号不可用：
-                    // 其余区域的数据仍然有价值，把原因记进警告。
-                    outcome.complete = false;
-                    let hint = if err.is_retryable() {
-                        "（可重试）"
-                    } else {
-                        ""
-                    };
-                    outcome
-                        .warnings
-                        .push(format!("区域 {region} 查询失败{hint}：{}", err.short()));
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
+        let body = json!({ "instanceName": self.config.instance_name }).to_string();
+        match self.call(&self.config.region, "GetInstance", &body).await {
+            Ok(value) => {
+                let instance = value
+                    .get("instance")
+                    .and_then(|item| parse_instance(item, &self.config.region))
+                    .ok_or_else(|| ProviderError::Parse("GetInstance 响应缺少 instance 字段".into()))?;
+                Ok(DiscoverOutcome::new(vec![instance]))
             }
-        }
-
-        // 全部区域都失败才算整体失败（否则前端还有数据可展示）
-        if outcome.instances.is_empty()
-            && !outcome.warnings.is_empty()
-            && let Some(err) = first_error
-        {
-            return Err(err);
-        }
-        Ok(outcome)
-    }
-
-    /// 查询单个区域的实例（含分页）。
-    async fn discover_region(&self, region: &str) -> Result<Vec<InstanceDescriptor>, ProviderError> {
-        let mut out = Vec::new();
-        // 巡检期**不再**调 GetStaticIps：每轮每区域省一次子请求，
-        // 而 `GetInstances` 的响应里已经带着 `isStaticIp`。
-        // 静态 IP 的**名称**只有换 IP / 删实例时才需要，那时按需再查。
-        let mut page_token: Option<String> = None;
-        // 防御性上限：单区域超过 10 页视为异常（光帆实例数远达不到）
-        for _ in 0..10 {
-            let body = match &page_token {
-                Some(token) => json!({ "pageToken": token }).to_string(),
-                None => "{}".to_string(),
-            };
-            let value = self.call(region, "GetInstances", &body).await?;
-
-            let items = value
-                .get("instances")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            for item in &items {
-                if let Some(instance) = parse_instance(item, region)
-                    && self.config.monitors(&instance.key)
-                {
-                    out.push(instance);
-                }
+            // 实例已在 AWS 控制台删除 → 返回空列表，由采集器与调度器自动清理卡片及残留 DNS
+            Err(ProviderError::Api { code, .. }) if code.eq_ignore_ascii_case("NotFoundException") => {
+                Ok(DiscoverOutcome::new(Vec::new()))
             }
-
-            match value.get("nextPageToken").and_then(Value::as_str) {
-                Some(token) if !token.is_empty() && Some(token) != page_token.as_deref() => {
-                    page_token = Some(token.to_string());
-                }
-                _ => break,
-            }
+            Err(err) => Err(err),
         }
-        Ok(out)
     }
 
     /// 读取区域内全部静态 IP（含未绑定的）。
@@ -1672,38 +1566,6 @@ mod tests {
         assert_ne!(make(b"{}"), make(b"{\"pageToken\":\"x\"}"));
     }
 
-    #[test]
-    fn session_token_is_signed() {
-        let client = LightsailClient::new(
-            LightsailCredentials {
-                access_key_id: "AKIDEXAMPLE".into(),
-                secret_access_key: "secret".into(),
-                session_token: Some("TOKEN".into()),
-            },
-            LightsailConfig {
-                regions: vec!["us-east-1".into()],
-                ..LightsailConfig::default()
-            },
-        );
-        let signed = client.build_request("us-east-1", "GetInstances", "{}", 1_797_000_000_000);
-        let names: Vec<&str> = signed
-            .headers
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        assert!(names.contains(&"x-amz-security-token"));
-        let authorization = signed
-            .headers
-            .iter()
-            .find(|(name, _)| name == "authorization")
-            .map(|(_, value)| value.as_str())
-            .unwrap();
-        // 按字母序：x-amz-date < x-amz-security-token < x-amz-target
-        assert!(authorization.contains(
-            "SignedHeaders=content-type;host;x-amz-date;x-amz-security-token;x-amz-target"
-        ));
-    }
-
     /// STS 的 Account 提取：真实响应形状（带 xmlns 与缩进）。
     #[test]
     fn sts_account_extraction() {
@@ -2180,26 +2042,28 @@ mod tests {
     #[test]
     fn config_validation() {
         let empty = LightsailConfig::default();
-        assert!(empty.validate().is_err(), "必须至少选一个区域");
+        assert!(empty.validate().is_err(), "必须填写实例名称");
 
-        let too_many = LightsailConfig {
-            regions: (0..MAX_REGIONS + 1).map(|i| format!("us-east-{i}")).collect(),
-            ..LightsailConfig::default()
+        let bad_region = LightsailConfig {
+            region: "US EAST".into(),
+            instance_name: "web-1".into(),
         };
-        assert!(too_many.validate().is_err());
+        assert!(bad_region.validate().is_err());
 
-        let bad = LightsailConfig {
-            regions: vec!["US EAST".into()],
-            ..LightsailConfig::default()
+        let bad_name = LightsailConfig {
+            region: "us-east-1".into(),
+            instance_name: "web 1".into(),
         };
-        assert!(bad.validate().is_err());
+        assert!(bad_name.validate().is_err());
 
         let ok = LightsailConfig {
-            regions: vec![" US-EAST-1 ".into(), "us-east-1".into(), "eu-west-1".into()],
-            ..LightsailConfig::default()
+            region: " US-EAST-1 ".into(),
+            instance_name: " web-1 ".into(),
         };
         let normalized = ok.normalized();
-        assert_eq!(normalized.regions, vec!["eu-west-1", "us-east-1"]);
+        assert_eq!(normalized.region, "us-east-1");
+        assert_eq!(normalized.instance_name, "web-1");
+        assert_eq!(normalized.instance_key(), "us-east-1:web-1");
         assert!(normalized.validate().is_ok());
     }
 
@@ -2232,25 +2096,5 @@ mod tests {
         .unwrap();
         assert_ne!(a.key, b.key, "跨区域同名实例的主键必须不同");
         assert_eq!(a.name, b.name, "展示名保持原始实例名");
-    }
-
-    #[test]
-    fn monitors_filter_semantics() {
-        let all = LightsailConfig {
-            regions: vec!["us-east-1".into()],
-            ..LightsailConfig::default()
-        };
-        assert!(all.monitors("anything"), "空列表 = 监控全部");
-
-        let some = LightsailConfig {
-            regions: vec!["us-east-1".into()],
-            monitored_instances: vec!["web-1".into()],
-            ..LightsailConfig::default()
-        };
-        assert!(some.monitors("web-1"));
-        // 带区域前缀的 key 也要能匹配上裸名字配置
-        assert!(some.monitors("us-east-1:web-1"), "裸名字配置应匹配任意区域");
-        assert!(!some.monitors("us-east-1:other"), "不同实例不应匹配");
-        assert!(!some.monitors("web-2"));
     }
 }

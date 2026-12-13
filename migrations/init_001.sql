@@ -32,10 +32,10 @@ CREATE TABLE settings (
 --
 -- credentials_enc 的明文是 Provider 原生字段的 JSON：
 --   aliyun_cdt    {"access_key_id","access_key_secret"}
---   aws_lightsail {"access_key_id","secret_access_key","session_token"?}
+--   aws_lightsail {"access_key_id","secret_access_key"}
 -- provider_config 是非敏感配置（可安全下发前端）：
---   aliyun_cdt    {"site":"china|intl","region_id":"cn-hongkong","instance_id":"i-xxx"?}
---   aws_lightsail {"regions":["us-east-1"],"default_threshold_gb":0,"monitored_instances":[]}
+--   aliyun_cdt    {"site":"china|intl","region_id":"cn-hongkong","instance_id":"i-xxx"}
+--   aws_lightsail {"region":"us-east-1","instance_name":"web-1"}
 -- ---------------------------------------------------------------------------
 CREATE TABLE accounts (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,7 +56,7 @@ CREATE TABLE accounts (
   created_at      INTEGER NOT NULL,
   updated_at      INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX idx_accounts_identity
+CREATE INDEX idx_accounts_identity
   ON accounts (provider, cloud_account_id) WHERE cloud_account_id IS NOT NULL;
 CREATE INDEX idx_accounts_provider ON accounts (provider, enabled);
 
@@ -113,8 +113,8 @@ CREATE INDEX idx_instances_region ON instances (account_id, region);
 -- 不覆盖用户已保存的值。
 --
 -- over_limit_action 的取值合法性由 Rust 按能力矩阵校验：
---   aliyun_cdt    notify_only | stop_and_notify | withdraw_dns
---   aws_lightsail notify_only | stop_and_notify | withdraw_dns
+--   aliyun_cdt    stop_and_notify | notify_only
+--   aws_lightsail stop_and_notify | notify_only
 -- ---------------------------------------------------------------------------
 CREATE TABLE quota_rules (
   account_id          INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
@@ -125,20 +125,14 @@ CREATE TABLE quota_rules (
   quota_override_bytes INTEGER,
   -- 阈值（字节）。0 = 不告警、不动作。
   threshold_bytes     INTEGER NOT NULL DEFAULT 0,
-  over_limit_action   TEXT    NOT NULL DEFAULT 'notify_only'
-    CHECK (over_limit_action IN ('notify_only', 'stop_and_notify', 'withdraw_dns')),
-  alert_enabled       INTEGER NOT NULL DEFAULT 1,
-  -- DDNS 联动：dns_enabled 为 1 时，该主体会以 dns_label 发布到 dns_group_id 指定的分组。
+  over_limit_action   TEXT    NOT NULL DEFAULT 'stop_and_notify'
+    CHECK (over_limit_action IN ('notify_only', 'stop_and_notify')),
+  -- DDNS 联动：dns_enabled 为 1 时自动双栈（有 IPv4 发 A，有 IPv6 发 AAAA）发布到 dns_group_id 指定的分组。
   dns_enabled         INTEGER NOT NULL DEFAULT 0,
-  -- 指向 dns_groups.id。NULL = 尚未选择分组（UI 显示「未选择」，不发布任何记录）。
-  -- 分组被删除时置空（而不是级联删规则）：用户可能只是误删分组，
-  -- 规则本身（阈值 / 动作）不该跟着消失。
+  -- 指向 dns_groups.id。NULL = 未绑定分组。
   dns_group_id        INTEGER REFERENCES dns_groups (id) ON DELETE SET NULL,
   -- 记录名（不含分组域名）。空串 = 用实例名派生。
   dns_label           TEXT    NOT NULL DEFAULT '',
-  -- DDNS 记录类型：auto（自动双栈：有 v4 发 A，有 v6 发 AAAA）/ a（仅 IPv4）/ aaaa（仅 IPv6）
-  dns_record_type     TEXT    NOT NULL DEFAULT 'auto'
-    CHECK (dns_record_type IN ('auto', 'a', 'aaaa')),
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL,
   PRIMARY KEY (account_id, scope, subject)

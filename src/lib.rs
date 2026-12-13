@@ -324,11 +324,20 @@ struct OverviewAccount {
     balance: Option<BalanceOut>,
     instances: Vec<InstanceOut>,
     quotas: Vec<QuotaOut>,
-    /// 策略标签：把这台账号「开了哪些自动化」汇总成一行。
-    ///
-    /// 分散在配额行里的徽标看不出全局（「这台机器到底有没有开保活？」），
-    /// 所以在卡片顶部集中展示。文案与色阶都由后端给出。
+    rules: Vec<QuotaRuleSummaryOut>,
     tags: Vec<TagOut>,
+}
+
+#[derive(Serialize)]
+struct QuotaRuleSummaryOut {
+    scope: String,
+    subject: String,
+    quota_override_gb: Option<f64>,
+    threshold_gb: f64,
+    over_limit_action: String,
+    dns_enabled: bool,
+    dns_group_id: Option<i64>,
+    dns_label: String,
 }
 
 #[derive(Serialize)]
@@ -436,14 +445,11 @@ struct QuotaOut {
     threshold_gb: f64,
     over_limit_action: &'static str,
     over_limit_label: &'static str,
-    alert_enabled: bool,
     dns_enabled: bool,
     /// 绑定的 DDNS 分组 ID（`None` = 未选）。
     dns_group_id: Option<i64>,
     /// 记录名（不含分组后缀）；空串表示按实例名派生。
     dns_label: String,
-    /// 记录类型策略：`auto`（双栈）/ `a`（仅 IPv4）/ `aaaa`（仅 IPv6）。
-    dns_record_type: String,
     /// 实际会发布的完整域名（未选分组时为 `None`）。
     dns_record_name: Option<String>,
     threshold_fired: bool,
@@ -512,30 +518,15 @@ fn build_tags(
     }
 
     // 超限自动动作：按实际配置的动作统计
-    let mut stopping = 0usize;
-    let mut withdrawing = 0usize;
-    for quota in quotas {
-        if quota.threshold_bytes == 0 {
-            continue;
-        }
-        match quota.over_limit_action {
-            "stop_and_notify" => stopping += 1,
-            "withdraw_dns" => withdrawing += 1,
-            _ => {}
-        }
-    }
+    let stopping = quotas
+        .iter()
+        .filter(|quota| quota.threshold_bytes > 0 && quota.over_limit_action == "stop_and_notify")
+        .count();
     if caps.threshold_stop && stopping > 0 {
         tags.push(TagOut {
             text: format!("超限停机 {stopping} 项"),
             tone: "danger",
             tip: "达到阈值时自动停止实例".into(),
-        });
-    }
-    if withdrawing > 0 {
-        tags.push(TagOut {
-            text: format!("超限摘 DNS {withdrawing} 项"),
-            tone: "warn",
-            tip: "达到阈值时从 Cloudflare 摘除记录".into(),
         });
     }
 
@@ -709,12 +700,6 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
                             secret: true,
                             required: true,
                         },
-                        CredentialField {
-                            key: "session_token",
-                            label: "Session Token（可选，STS 临时凭据）",
-                            secret: true,
-                            required: false,
-                        },
                     ],
                 },
                 config_fields: match id {
@@ -724,55 +709,50 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
                             label: "站点",
                             kind: "select",
                             max: None,
-                            hint: Some("中国站 / 国际站"),
+                            hint: None,
                             options: vec![
-                                SelectOption { value: "china", label: "中国站" },
-                                SelectOption { value: "intl", label: "国际站" },
+                                SelectOption { value: "china", label: "中国站（CNY）" },
+                                SelectOption { value: "intl", label: "国际站（USD）" },
                             ],
                         },
                         ConfigField {
                             key: "region_id",
                             label: "地域",
-                            kind: "text",
+                            kind: "select",
                             max: None,
-                            hint: Some("例如 cn-hongkong"),
-                            options: Vec::new(),
+                            hint: None,
+                            options: provider::aliyun::KNOWN_REGIONS
+                                .iter()
+                                .map(|(value, label)| SelectOption { value, label })
+                                .collect(),
                         },
                         ConfigField {
                             key: "instance_id",
-                            label: "绑定的 ECS 实例 ID",
+                            label: "实例 ID",
                             kind: "text",
                             max: None,
-                            hint: Some("留空则只监控流量"),
+                            hint: None,
                             options: Vec::new(),
                         },
                     ],
                     ProviderId::AwsLightsail => vec![
                         ConfigField {
-                            key: "regions",
-                            label: "监控区域",
-                            kind: "multi_select",
-                            max: Some(provider::lightsail::MAX_REGIONS),
-                            hint: Some("最多 8 个区域"),
+                            key: "region",
+                            label: "区域",
+                            kind: "select",
+                            max: None,
+                            hint: None,
                             options: provider::lightsail::KNOWN_REGIONS
                                 .iter()
                                 .map(|(value, label)| SelectOption { value, label })
                                 .collect(),
                         },
                         ConfigField {
-                            key: "default_threshold_gb",
-                            label: "新实例默认阈值（GB）",
-                            kind: "number",
+                            key: "instance_name",
+                            label: "实例名称 / ID",
+                            kind: "text",
                             max: None,
-                            hint: Some("十进制 GB，0 = 关闭"),
-                            options: Vec::new(),
-                        },
-                        ConfigField {
-                            key: "monitored_instances",
-                            label: "监控实例白名单",
-                            kind: "list",
-                            max: None,
-                            hint: Some("留空 = 全部；每行一个实例名"),
+                            hint: None,
                             options: Vec::new(),
                         },
                     ],
@@ -843,13 +823,28 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
                 .iter()
                 .map(|instance| instance_out(instance, &caps))
                 .collect(),
+            rules: rules
+                .iter()
+                .map(|rule| QuotaRuleSummaryOut {
+                    scope: rule.scope.clone(),
+                    subject: rule.subject.clone(),
+                    quota_override_gb: rule
+                        .quota_override_bytes
+                        .filter(|b| *b > 0)
+                        .map(view::bytes_to_gb),
+                    threshold_gb: view::bytes_to_gb(rule.threshold_bytes),
+                    over_limit_action: rule.over_limit_action.clone(),
+                    dns_enabled: rule.dns_on(),
+                    dns_group_id: rule.dns_group_id,
+                    dns_label: rule.dns_label.clone(),
+                })
+                .collect(),
             tags: build_tags(&caps, &instances, &quotas_out, account.is_enabled()),
             quotas: quotas_out,
         });
     }
 
-    let groups_dto: Vec<dns::DnsGroupDto> =
-        dns_groups.iter().map(dns::DnsGroup::dto).collect();
+    let groups_dto = build_dns_group_dtos(app).await?;
     let summary = build_summary(&out);
     Ok(OverviewOut {
         accounts: out,
@@ -937,7 +932,7 @@ fn build_quotas(
 
         let action = rule
             .and_then(|rule| OverLimitAction::parse(&rule.over_limit_action))
-            .unwrap_or(OverLimitAction::NotifyOnly);
+            .unwrap_or(OverLimitAction::StopAndNotify);
 
         // DDNS 绑定：分组 + 记录名（留空则按主体基名派生）
         let bound_group = rule
@@ -1013,13 +1008,9 @@ fn build_quotas(
             threshold_gb: view::bytes_to_gb(rule.map(|rule| rule.threshold_bytes).unwrap_or(0)),
             over_limit_action: action.as_str(),
             over_limit_label: action.label(),
-            alert_enabled: rule.is_some_and(|rule| rule.alert_on()),
             dns_enabled: rule.is_some_and(|rule| rule.dns_on()),
             dns_group_id: bound_group.map(|group| group.id),
             dns_label,
-            dns_record_type: rule
-                .map(|r| r.dns_mode().as_str().to_string())
-                .unwrap_or_else(|| "auto".into()),
             dns_record_name: dns_record_name.clone(),
             threshold_fired: fired,
             threshold_blocked: fired && action == OverLimitAction::StopAndNotify,
@@ -1245,6 +1236,34 @@ async fn handle_logout(app: &AppCtx, req: &Request) -> worker::Result<Response> 
 // ===========================================================================
 
 #[derive(serde::Deserialize)]
+struct InlineQuotaRuleInput {
+    #[serde(default)]
+    quota_override_gb: Option<f64>,
+    #[serde(default)]
+    threshold_gb: f64,
+    #[serde(default)]
+    over_limit_action: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ScheduleInput {
+    #[serde(default)]
+    keep_alive: bool,
+    #[serde(default)]
+    stop_mode: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    start_time: Option<String>,
+    #[serde(default)]
+    stop_time: Option<String>,
+    #[serde(default)]
+    start_cron: Option<String>,
+    #[serde(default)]
+    stop_cron: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
 struct AccountInput {
     provider: String,
     name: String,
@@ -1254,6 +1273,10 @@ struct AccountInput {
     config: serde_json::Value,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default)]
+    quota_rule: Option<InlineQuotaRuleInput>,
+    #[serde(default)]
+    schedule: Option<ScheduleInput>,
 }
 
 fn default_true() -> bool {
@@ -1311,29 +1334,16 @@ fn build_credentials(
                     provider::Credentials::Lightsail(l) => Some(l),
                     _ => None,
                 });
-            let new_access_key = get("access_key_id");
-            let access_key_id = new_access_key
-                .clone()
+            let access_key_id = get("access_key_id")
                 .or_else(|| prev.as_ref().map(|p| p.access_key_id.clone()))
                 .ok_or_else(|| "请填写 Access Key ID".to_string())?;
             let secret_access_key = get("secret_access_key")
                 .or_else(|| prev.as_ref().map(|p| p.secret_access_key.clone()))
                 .ok_or_else(|| "请填写 Secret Access Key".to_string())?;
-            // 更换 Access Key ID（如从 STS 临时密钥切回永久 IAM AKIA 密钥）时，
-            // 留空 session_token 应清空旧 token，而不是继续沿用旧的临时 token。
-            let session_token = if new_access_key.is_some() {
-                get("session_token")
-            } else {
-                get("session_token").or_else(|| prev.and_then(|p| p.session_token))
-            };
-            let mut value = serde_json::json!({
+            serde_json::json!({
                 "access_key_id": access_key_id,
                 "secret_access_key": secret_access_key,
-            });
-            if let Some(token) = session_token {
-                value["session_token"] = serde_json::Value::String(token);
-            }
-            value
+            })
         }
     };
     let enc = provider::encrypt_credentials(crypto, provider, &plaintext.to_string())
@@ -1380,17 +1390,34 @@ async fn handle_create_account(app: &AppCtx, mut req: Request) -> worker::Result
         Err(err) => return error_response(400, err),
     };
 
+    let now = now_ms();
     let id = app
         .db
-        .create_account(provider, name, &credentials, &config, input.enabled, now_ms())
+        .create_account(provider, name, &credentials, &config, input.enabled, now)
         .await?;
+
+    if let Err(resp) = apply_inline_account_extras(
+        app,
+        id,
+        provider,
+        name,
+        &config,
+        input.quota_rule.as_ref(),
+        input.schedule.as_ref(),
+        now,
+    )
+    .await?
+    {
+        let _ = app.db.delete_account(id).await;
+        return Ok(resp);
+    }
 
     // 立即校验凭据（异步）：让用户尽快看到「凭据无效」
     let job_id = random_id()?;
     let task = jobs::JobTask::VerifyAccount { account_id: id };
     let payload = serde_json::to_string(&task).unwrap_or_default();
     app.db
-        .create_job(&job_id, Some(id), task.job_type().as_str(), Some(&payload), now_ms())
+        .create_job(&job_id, Some(id), task.job_type().as_str(), Some(&payload), now)
         .await?;
     if let Err(err) = tasks::enqueue_job(&app.env, &job_id).await {
         let _ = app
@@ -1446,6 +1473,21 @@ async fn handle_update_account(
     };
     let config_changed = config != previous.provider_config;
     let now = now_ms();
+
+    if let Err(resp) = apply_inline_account_extras(
+        app,
+        id,
+        provider,
+        name,
+        &config,
+        input.quota_rule.as_ref(),
+        input.schedule.as_ref(),
+        now,
+    )
+    .await?
+    {
+        return Ok(resp);
+    }
 
     app.db
         .update_account(
@@ -1548,8 +1590,6 @@ struct QuotaRuleInput {
     threshold_gb: f64,
     #[serde(default)]
     over_limit_action: String,
-    #[serde(default = "default_true")]
-    alert_enabled: bool,
     #[serde(default)]
     dns_enabled: bool,
     /// 选中的 DDNS 分组；`null` = 不发布。
@@ -1558,9 +1598,6 @@ struct QuotaRuleInput {
     /// 记录名（不含后缀）。留空 = 用实例名派生。
     #[serde(default)]
     dns_label: String,
-    /// 记录类型策略：`auto`（双栈）/ `a`（仅 IPv4）/ `aaaa`（仅 IPv6）。
-    #[serde(default)]
-    dns_record_type: String,
 }
 
 async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request) -> worker::Result<Response> {
@@ -1591,8 +1628,14 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
         return error_response(400, "实例级配额必须指定实例");
     }
 
-    let action = OverLimitAction::parse(&input.over_limit_action)
-        .unwrap_or(OverLimitAction::NotifyOnly);
+    let action = if input.over_limit_action.trim().is_empty() {
+        OverLimitAction::StopAndNotify
+    } else {
+        let Some(action) = OverLimitAction::parse(&input.over_limit_action) else {
+            return error_response(400, "超限动作不合法");
+        };
+        action
+    };
     // **能力闸门**：不允许的动作直接拒绝，而不是静默改写
     if !caps.allowed_over_limit_actions().contains(&action) {
         return error_with_code(
@@ -1653,9 +1696,6 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
             return error_response(400, "记录名只能包含字母、数字与连字符，且不超过 63 字符");
         }
     }
-    let Some(dns_mode) = dns::DnsRecordMode::parse(&input.dns_record_type) else {
-        return error_response(400, "DDNS 记录类型只支持 auto / a / aaaa");
-    };
     if input.dns_group_id.is_none() {
         dns_enabled = false;
     }
@@ -1716,11 +1756,9 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
             quota_override_bytes,
             threshold_bytes,
             action.as_str(),
-            input.alert_enabled,
             dns_enabled,
             input.dns_group_id,
             &dns_label,
-            dns_mode.as_str(),
             now,
         )
         .await?;
@@ -1879,33 +1917,26 @@ async fn handle_schedule(
         return error_response(404, "实例不存在");
     }
 
-    #[derive(serde::Deserialize)]
-    struct ScheduleInput {
-        #[serde(default)]
-        keep_alive: bool,
-        #[serde(default)]
-        stop_mode: Option<String>,
-        #[serde(default)]
-        mode: Option<String>,
-        /// simple 模式：每日 `HH:MM`
-        #[serde(default)]
-        start_time: Option<String>,
-        #[serde(default)]
-        stop_time: Option<String>,
-        /// advanced 模式：五字段 Cron
-        #[serde(default)]
-        start_cron: Option<String>,
-        #[serde(default)]
-        stop_cron: Option<String>,
-    }
     let input: ScheduleInput = match read_json(&mut req).await {
         Ok(input) => input,
         Err(err) => return error_response(400, err),
     };
+    if let Err(resp) = apply_schedule_input(app, account_id, instance_key, &input, now_ms()).await? {
+        return Ok(resp);
+    }
+    json_response(&serde_json::json!({ "updated": true }), 200, None)
+}
 
+async fn apply_schedule_input(
+    app: &AppCtx,
+    account_id: i64,
+    instance_key: &str,
+    input: &ScheduleInput,
+    now: i64,
+) -> worker::Result<Result<(), Response>> {
     let mode = input.mode.as_deref().unwrap_or("simple");
     if mode != "simple" && mode != "advanced" {
-        return error_response(400, "定时模式必须是 simple 或 advanced");
+        return Ok(Err(error_response(400, "定时模式必须是 simple 或 advanced")?));
     }
 
     if mode == "advanced" {
@@ -1914,7 +1945,7 @@ async fn handle_schedule(
             .flatten()
         {
             if let Err(err) = scheduler::cron::validate(expression) {
-                return error_response(400, err);
+                return Ok(Err(error_response(400, err)?));
             }
         }
     } else {
@@ -1923,12 +1954,14 @@ async fn handle_schedule(
             .flatten()
         {
             if models::parse_hhmm(value).is_none() {
-                return error_response(400, format!("时间格式应为 HH:MM，收到「{value}」"));
+                return Ok(Err(error_response(
+                    400,
+                    format!("时间格式应为 HH:MM，收到「{value}」"),
+                )?));
             }
         }
     }
 
-    // 两种模式各自清空对方的字段，避免切换模式后残留旧表达式继续生效
     let (start_time, stop_time, start_cron, stop_cron) = if mode == "advanced" {
         (None, None, input.start_cron.as_deref(), input.stop_cron.as_deref())
     } else {
@@ -1950,10 +1983,111 @@ async fn handle_schedule(
             stop_time,
             start_cron,
             stop_cron,
-            now_ms(),
+            now,
         )
         .await?;
-    json_response(&serde_json::json!({ "updated": true }), 200, None)
+    Ok(Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_inline_account_extras(
+    app: &AppCtx,
+    account_id: i64,
+    provider: ProviderId,
+    account_name: &str,
+    config_json: &str,
+    quota_rule: Option<&InlineQuotaRuleInput>,
+    schedule: Option<&ScheduleInput>,
+    now: i64,
+) -> worker::Result<Result<(), Response>> {
+    let caps = provider.capabilities();
+    let parsed = provider::ProviderConfig::parse(provider, config_json)
+        .map_err(|e| worker::Error::RustError(e.short()))?;
+    let (scope, subject, instance_key, region) = parsed.primary_target();
+
+    if let Some(rule) = quota_rule {
+        let action = if rule.over_limit_action.trim().is_empty() {
+            OverLimitAction::StopAndNotify
+        } else {
+            let Some(action) = OverLimitAction::parse(&rule.over_limit_action) else {
+                return Ok(Err(error_response(400, "超限动作不合法")?));
+            };
+            action
+        };
+        if !caps.allowed_over_limit_actions().contains(&action) {
+            return Ok(Err(error_with_code(
+                403,
+                format!("{} 不支持「{}」", provider.display_name(), action.label()),
+                "capability_unsupported",
+            )?));
+        }
+        let Some(threshold_bytes) = view::gb_to_bytes(rule.threshold_gb) else {
+            return Ok(Err(error_response(400, "阈值必须是大于等于 0 的数字")?));
+        };
+        let quota_override_bytes = match rule.quota_override_gb {
+            None => None,
+            Some(gb) => match view::gb_to_bytes(gb) {
+                Some(0) => None,
+                Some(bytes) => Some(bytes),
+                None => return Ok(Err(error_response(400, "额度覆盖必须是大于等于 0 的数字")?)),
+            },
+        };
+        // DDNS 归口在 DDNS 分组页管理；编辑实例时保留既有 DDNS 绑定。
+        let existing = app
+            .db
+            .get_quota_rule(account_id, scope, &subject)
+            .await
+            .ok()
+            .flatten();
+        let (dns_enabled, dns_group_id, dns_label) = match existing {
+            Some(prev) => (prev.dns_on(), prev.dns_group_id, prev.dns_label),
+            None => (false, None, String::new()),
+        };
+        let label = if scope == QuotaScope::Account {
+            match (provider, subject.as_str()) {
+                (ProviderId::AliyunCdt, "domestic") => "中国内地流量池".to_string(),
+                (ProviderId::AliyunCdt, "overseas") => "非中国内地流量池".to_string(),
+                _ => account_name.to_string(),
+            }
+        } else {
+            format!("{}（{region}）", provider.dns_subject_base(&subject))
+        };
+        app.db
+            .save_quota_rule(
+                account_id,
+                scope,
+                &subject,
+                &label,
+                quota_override_bytes,
+                threshold_bytes,
+                action.as_str(),
+                dns_enabled,
+                dns_group_id,
+                &dns_label,
+                now,
+            )
+            .await?;
+        if let Ok(Some(usage)) = app.db.get_usage_row(account_id, scope, &subject).await
+            && usage.threshold_fired_period.is_some()
+            && (threshold_bytes <= 0 || usage.used_bytes < threshold_bytes)
+        {
+            let _ = app.db.clear_threshold(account_id, scope, &subject, now).await;
+        }
+    }
+
+    if let Some(sched) = schedule
+        && caps.scheduled_power
+        && !instance_key.is_empty()
+    {
+        app.db
+            .ensure_instance_placeholder(account_id, &instance_key, account_name, &region, now)
+            .await?;
+        if let Err(resp) = apply_schedule_input(app, account_id, &instance_key, sched, now).await? {
+            return Ok(Err(resp));
+        }
+    }
+
+    Ok(Ok(()))
 }
 
 // ===========================================================================
@@ -2298,17 +2432,176 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
 // DDNS 分组
 // ===========================================================================
 
-async fn handle_list_dns_groups(app: &AppCtx) -> worker::Result<Response> {
+/// 组装全量 DDNS 分组 DTO（附带 `usage` 与已绑定的实例 `members`）。
+async fn build_dns_group_dtos(app: &AppCtx) -> worker::Result<Vec<dns::DnsGroupDto>> {
     let groups = app.db.list_dns_groups().await?;
-    let usage = app.db.dns_group_usage().await.unwrap_or_default();
-    let items: Vec<dns::DnsGroupDto> = groups
-        .iter()
-        .map(|group| {
-            let mut dto = group.dto();
-            dto.usage = usage.get(&group.id).copied().unwrap_or(0);
-            dto
-        })
-        .collect();
+    let accounts = app.db.list_accounts().await.unwrap_or_default();
+    let rules = app.db.list_all_quota_rules().await.unwrap_or_default();
+
+    let mut out = Vec::with_capacity(groups.len());
+    for group in &groups {
+        let mut dto = group.dto();
+        for rule in &rules {
+            if !rule.dns_on() || rule.dns_group_id != Some(group.id) {
+                continue;
+            }
+            let Some(account) = accounts.iter().find(|a| a.id == rule.account_id) else {
+                continue;
+            };
+            let Some(provider) = account.provider_id() else {
+                continue;
+            };
+            let effective_label = if rule.dns_label.trim().is_empty() {
+                dns::instance_label_to_record(provider.dns_subject_base(&rule.subject))
+            } else {
+                rule.dns_label.trim().to_ascii_lowercase()
+            };
+            dto.members.push(dns::DnsGroupMemberDto {
+                account_id: account.id,
+                account_name: account.name.clone(),
+                scope: rule.scope.clone(),
+                subject: rule.subject.clone(),
+                dns_label: rule.dns_label.clone(),
+                record_name: group.record_name(&effective_label),
+            });
+        }
+        dto.usage = dto.members.len() as i64;
+        out.push(dto);
+    }
+    Ok(out)
+}
+
+/// 原子更新一个 DDNS 分组的关联实例列表，并为受影响账号自动下发一次 DNS 收敛。
+async fn apply_dns_group_members(
+    app: &AppCtx,
+    group_id: i64,
+    members: &[dns::DnsGroupMemberInput],
+    now: i64,
+) -> worker::Result<Result<(), Response>> {
+    let accounts = app.db.list_accounts().await?;
+    let existing_rules = app.db.list_all_quota_rules().await.unwrap_or_default();
+
+    // 1. 校验每个成员与分组内记录名是否冲突
+    let mut resolved: Vec<(i64, QuotaScope, String, String, String)> = Vec::new();
+    let mut seen_accounts = std::collections::HashSet::new();
+    let mut seen_labels = std::collections::HashSet::new();
+    for item in members {
+        if !seen_accounts.insert(item.account_id) {
+            continue;
+        }
+        let Some(account) = accounts.iter().find(|a| a.id == item.account_id) else {
+            return Ok(Err(error_response(400, "所选实例不存在")?));
+        };
+        let Some(provider) = account.provider_id() else {
+            return Ok(Err(error_response(400, "实例对应的云厂商无效")?));
+        };
+        if !provider.capabilities().dns_linkage {
+            return Ok(Err(error_with_code(
+                403,
+                format!("{} 不支持 DNS 联动", provider.display_name()),
+                "capability_unsupported",
+            )?));
+        }
+        let parsed = provider::ProviderConfig::parse(provider, &account.provider_config)
+            .map_err(|e| worker::Error::RustError(e.short()))?;
+        let (scope, subject, _key, region) = parsed.primary_target();
+        let dns_label = item.dns_label.trim().to_ascii_lowercase();
+        if !dns_label.is_empty()
+            && (!dns::valid_domain(&format!("{dns_label}.example.com"))
+                || dns_label.contains('.')
+                || dns_label.chars().count() > 63)
+        {
+            return Ok(Err(error_response(
+                400,
+                "记录名只能包含字母、数字与连字符，且不超过 63 字符",
+            )?));
+        }
+        let effective = if dns_label.is_empty() {
+            dns::instance_label_to_record(provider.dns_subject_base(&subject))
+        } else {
+            dns_label.clone()
+        };
+        if !seen_labels.insert(effective.clone()) {
+            return Ok(Err(error_with_code(
+                400,
+                format!("分组内存在重复记录名「{effective}」，请填写不同的自定义记录名"),
+                "dns_label_conflict",
+            )?));
+        }
+        let display_label = if scope == QuotaScope::Account {
+            match (provider, subject.as_str()) {
+                (ProviderId::AliyunCdt, "domestic") => "中国内地流量池".to_string(),
+                (ProviderId::AliyunCdt, "overseas") => "非中国内地流量池".to_string(),
+                _ => account.name.clone(),
+            }
+        } else {
+            format!("{}（{region}）", provider.dns_subject_base(&subject))
+        };
+        resolved.push((account.id, scope, subject, display_label, dns_label));
+    }
+
+    // 2. 收集受影响账号，解绑已移出该分组的旧规则
+    let mut affected_accounts = std::collections::HashSet::new();
+    for rule in &existing_rules {
+        if rule.dns_group_id == Some(group_id) {
+            let still_in = resolved.iter().any(|(aid, sc, subj, _, _)| {
+                *aid == rule.account_id && sc.as_str() == rule.scope && subj == &rule.subject
+            });
+            if !still_in && let Some(scope) = rule.scope_enum() {
+                app.db
+                    .set_rule_dns_binding(rule.account_id, scope, &rule.subject, false, None, "", now)
+                    .await?;
+                affected_accounts.insert(rule.account_id);
+            }
+        }
+    }
+
+    // 3. 绑定新成员（先确保规则行存在，再写入 DDNS 绑定）
+    for (account_id, scope, subject, display_label, dns_label) in resolved {
+        app.db
+            .ensure_quota_rule(account_id, scope, &subject, &display_label, 0, now)
+            .await?;
+        app.db
+            .set_rule_dns_binding(
+                account_id,
+                scope,
+                &subject,
+                true,
+                Some(group_id),
+                &dns_label,
+                now,
+            )
+            .await?;
+        affected_accounts.insert(account_id);
+    }
+
+    // 4. 异步收敛受影响账号的 Cloudflare 记录
+    for account_id in affected_accounts {
+        let task = jobs::JobTask::DnsSync { account_id };
+        if let Ok(job_id) = random_id() {
+            let payload = serde_json::to_string(&task).unwrap_or_default();
+            if app
+                .db
+                .create_job(
+                    &job_id,
+                    Some(account_id),
+                    task.job_type().as_str(),
+                    Some(&payload),
+                    now,
+                )
+                .await
+                .is_ok()
+            {
+                let _ = tasks::enqueue_job(&app.env, &job_id).await;
+            }
+        }
+    }
+
+    Ok(Ok(()))
+}
+
+async fn handle_list_dns_groups(app: &AppCtx) -> worker::Result<Response> {
+    let items = build_dns_group_dtos(app).await?;
     ok(&serde_json::json!({ "groups": items }))
 }
 
@@ -2357,6 +2650,11 @@ async fn handle_create_dns_group(app: &AppCtx, mut req: Request) -> worker::Resu
             now,
         )
         .await?;
+    if let Some(members) = input.members.as_deref()
+        && let Err(resp) = apply_dns_group_members(app, id, members, now).await?
+    {
+        return Ok(resp);
+    }
     json_response(&serde_json::json!({ "id": id }), 201, None)
 }
 
@@ -2380,6 +2678,7 @@ async fn handle_update_dns_group(
         Some(token) => encrypt_dns_token(&app.crypto, id, token)?,
         None => existing.token_enc.clone(),
     };
+    let now = now_ms();
     if let Err(err) = app
         .db
         .update_dns_group(
@@ -2388,7 +2687,7 @@ async fn handle_update_dns_group(
             &normalized.zone_id,
             &normalized.suffix,
             &token_enc,
-            now_ms(),
+            now,
         )
         .await
     {
@@ -2396,6 +2695,11 @@ async fn handle_update_dns_group(
             return error_response(400, "已存在同名分组");
         }
         return Err(err);
+    }
+    if let Some(members) = input.members.as_deref()
+        && let Err(resp) = apply_dns_group_members(app, id, members, now).await?
+    {
+        return Ok(resp);
     }
     // 刻意保留 dns_records 里现有的 record_id 与旧 zone_id：
     // 下轮收敛发现 state.matches(...) 为假时，才能去旧 Zone 准确删除旧记录，再在新 Zone 创建。
@@ -2479,8 +2783,7 @@ async fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
         Db::json_from_map(&app.settings_map, setting_key::TURNSTILE);
     let daily_report: models::DailyReportConfig =
         Db::json_from_map(&app.settings_map, setting_key::DAILY_REPORT);
-    let dns_groups = app.db.list_dns_groups().await.unwrap_or_default();
-    let dns_usage = app.db.dns_group_usage().await.unwrap_or_default();
+    let dns_groups = build_dns_group_dtos(app).await.unwrap_or_default();
 
     // 只下发「是否已配置」，绝不下发密文
     ok(&serde_json::json!({
@@ -2505,14 +2808,7 @@ async fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
             "configured": turnstile.secret_enc.is_some(),
         },
         "daily_report": daily_report,
-        "dns_groups": dns_groups
-            .iter()
-            .map(|group| {
-                let mut dto = group.dto();
-                dto.usage = dns_usage.get(&group.id).copied().unwrap_or(0);
-                dto
-            })
-            .collect::<Vec<_>>(),
+        "dns_groups": dns_groups,
         "providers": provider_meta(),
     }))
 }
@@ -2888,7 +3184,7 @@ mod tests {
                 .any(|action| action.value == "stop_and_notify")
         );
         assert!(
-            aws.allowed_over_limit_actions
+            !aws.allowed_over_limit_actions
                 .iter()
                 .any(|action| action.value == "withdraw_dns")
         );
@@ -2899,8 +3195,7 @@ mod tests {
                 .all(|action| !action.label.is_empty())
         );
         assert_eq!(aws.quota_scope, "instance");
-        // 前端需要完整凭据字段（含可选的 session_token）
-        assert!(aws.credential_fields.iter().any(|f| f.key == "session_token"));
+        assert!(!aws.credential_fields.iter().any(|f| f.key == "session_token"));
 
         let aliyun = meta.iter().find(|m| m.id == "aliyun_cdt").unwrap();
         assert!(aliyun.capabilities.instance_power);

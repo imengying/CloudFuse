@@ -59,6 +59,27 @@ pub const DOMESTIC_QUOTA_GB: f64 = 20.0;
 /// 非中国内地（含中国香港）的 CDT 免费额度（GB）。
 pub const OVERSEAS_QUOTA_GB: f64 = 200.0;
 
+/// 阿里云常用地域列表（与 CDT-Monitor 对齐）。
+pub const KNOWN_REGIONS: &[(&str, &str)] = &[
+    ("cn-hongkong", "中国香港 (cn-hongkong)"),
+    ("ap-southeast-1", "新加坡 (ap-southeast-1)"),
+    ("ap-northeast-1", "日本 · 东京 (ap-northeast-1)"),
+    ("ap-northeast-2", "韩国 · 首尔 (ap-northeast-2)"),
+    ("us-west-1", "美国 · 硅谷 (us-west-1)"),
+    ("us-east-1", "美国 · 弗吉尼亚 (us-east-1)"),
+    ("cn-hangzhou", "华东 1 · 杭州 (cn-hangzhou)"),
+    ("cn-shanghai", "华东 2 · 上海 (cn-shanghai)"),
+    ("cn-qingdao", "华北 1 · 青岛 (cn-qingdao)"),
+    ("cn-beijing", "华北 2 · 北京 (cn-beijing)"),
+    ("cn-zhangjiakou", "华北 3 · 张家口 (cn-zhangjiakou)"),
+    ("cn-huhehaote", "华北 5 · 呼和浩特 (cn-huhehaote)"),
+    ("cn-wulanchabu", "华北 6 · 乌兰察布 (cn-wulanchabu)"),
+    ("cn-shenzhen", "华南 1 · 深圳 (cn-shenzhen)"),
+    ("cn-heyuan", "华南 2 · 河源 (cn-heyuan)"),
+    ("cn-guangzhou", "华南 3 · 广州 (cn-guangzhou)"),
+    ("cn-chengdu", "西南 1 · 成都 (cn-chengdu)"),
+];
+
 const MAX_ATTEMPTS: usize = 3;
 const REQUEST_TIMEOUT_MS: u64 = 4_000;
 

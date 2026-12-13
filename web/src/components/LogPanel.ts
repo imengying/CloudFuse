@@ -1,14 +1,12 @@
 /**
- * 操作日志
- * ============================================================================
- * 展示 `event_logs`，支持按类型与关键字筛选、刷新以及按当前筛选条件二次确认清空。
+ * 操作日志视图（嵌入设置弹窗的「日志」标签页）
  */
 
 import { api, formatTime, type EventLog } from '@/api/client'
 import { el } from '@/lib/dom'
 import { reportError } from '@/lib/actions'
 import { toast } from '@/lib/store'
-import { ghostButton, openModal, selectInput, textInput } from '@/components/Modal'
+import { ghostButton, selectInput, textInput } from '@/components/Modal'
 
 const KIND_LABELS: Record<string, string> = {
   threshold_fired: '阈值触发',
@@ -27,7 +25,7 @@ const KIND_LABELS: Record<string, string> = {
   dns_withdraw: 'DNS 摘除',
 }
 
-export function openLogs(): void {
+export function createLogPanel(): { element: HTMLElement; refresh: () => void; dispose: () => void } {
   const kindSelect = selectInput(
     [
       { value: '', label: '全部类型' },
@@ -35,37 +33,23 @@ export function openLogs(): void {
     ],
     '',
   )
-  const keywordInput = textInput('', { placeholder: '搜索账号 / 实例 / 详情…' })
+  const keywordInput = textInput('', { placeholder: '搜索账号 / 实例 / 详情' })
   const listHost = el('div', { class: 'log-list' }, el('p', { class: 'empty-hint', text: '加载中…' }))
 
+  let clearArmed = false
+  let clearTimer: number | null = null
+  let searchTimer: number | null = null
+
+  const clearButton = ghostButton('清空', () => void handleClear())
   const toolbar = el(
     'div',
     { class: 'log-toolbar' },
     kindSelect,
     keywordInput,
     ghostButton('刷新', () => void reload()),
-  )
-  const body = el('div', { class: 'log-panel' }, toolbar, listHost)
-
-  let clearArmed = false
-  let clearTimer: number | null = null
-  let searchTimer: number | null = null
-
-  const clearButton = ghostButton('清空日志', () => void handleClear())
-  const footer = el(
-    'div',
-    { class: 'modal-actions' },
     clearButton,
-    el('span', { class: 'spacer' }),
-    ghostButton('关闭', () => modal.close()),
   )
-
-  const modal = openModal('操作日志', body, footer, {
-    onClose: () => {
-      if (clearTimer !== null) window.clearTimeout(clearTimer)
-      if (searchTimer !== null) window.clearTimeout(searchTimer)
-    },
-  })
+  const element = el('div', { class: 'settings-section log-panel' }, toolbar, listHost)
 
   function buildFilterQuery(withLimit: boolean): string {
     const params = new URLSearchParams()
@@ -79,7 +63,7 @@ export function openLogs(): void {
 
   function resetClearArm(): void {
     clearArmed = false
-    clearButton.textContent = '清空日志'
+    clearButton.textContent = '清空'
     clearButton.classList.remove('button--danger')
     if (clearTimer !== null) {
       window.clearTimeout(clearTimer)
@@ -92,7 +76,7 @@ export function openLogs(): void {
       const { events } = await api.events(buildFilterQuery(true))
       listHost.replaceChildren(
         ...(events.length === 0
-          ? [el('p', { class: 'empty-hint', text: '暂无匹配记录' })]
+          ? [el('p', { class: 'empty-hint', text: '暂无记录' })]
           : events.map(logRow)),
       )
     } catch (error) {
@@ -104,8 +88,7 @@ export function openLogs(): void {
   async function handleClear(): Promise<void> {
     if (!clearArmed) {
       clearArmed = true
-      const filtered = Boolean(kindSelect.value || keywordInput.value.trim())
-      clearButton.textContent = filtered ? '确认清空筛选结果' : '确认清空全部日志'
+      clearButton.textContent = '确认清空'
       clearButton.classList.add('button--danger')
       clearTimer = window.setTimeout(resetClearArm, 4000)
       return
@@ -133,7 +116,14 @@ export function openLogs(): void {
     }, 300)
   })
 
-  void reload()
+  return {
+    element,
+    refresh: () => void reload(),
+    dispose: () => {
+      if (clearTimer !== null) window.clearTimeout(clearTimer)
+      if (searchTimer !== null) window.clearTimeout(searchTimer)
+    },
+  }
 }
 
 function logRow(log: EventLog): HTMLElement {

@@ -180,14 +180,11 @@ export interface QuotaInfo {
   threshold_gb: number
   over_limit_action: string
   over_limit_label: string
-  alert_enabled: boolean
   dns_enabled: boolean
   /** 绑定的 DDNS 分组；null = 未选（此时不会发布任何记录）。 */
   dns_group_id: number | null
   /** 记录名（不含分组后缀）；空串 = 按实例名派生。 */
   dns_label: string
-  /** 记录类型策略：`auto`（双栈）/ `a`（仅 IPv4）/ `aaaa`（仅 IPv6）。 */
-  dns_record_type: 'auto' | 'a' | 'aaaa'
   /** 实际会发布的完整域名；未选分组时为 null。 */
   dns_record_name: string | null
   threshold_fired: boolean
@@ -214,6 +211,20 @@ export interface BalanceInfo {
  * 实例侧「开启 DDNS」的下拉框直接用它，所以分组是配置的唯一来源，
  * 不再有全局的 Zone / 后缀设置。
  */
+export interface DnsGroupMember {
+  account_id: number
+  account_name: string
+  scope: QuotaScope
+  subject: string
+  dns_label: string
+  record_name: string
+}
+
+export interface DnsGroupMemberInput {
+  account_id: number
+  dns_label?: string
+}
+
 export interface DnsGroup {
   id: number
   name: string
@@ -223,6 +234,7 @@ export interface DnsGroup {
   configured: boolean
   /** 有多少个实例在使用（删除前提示）。 */
   usage?: number
+  members?: DnsGroupMember[]
 }
 
 /** 提交给后端的分组配置。 */
@@ -233,6 +245,18 @@ export interface DnsGroupInput {
   zone_id: string
   suffix: string
   api_token?: string
+  members?: DnsGroupMemberInput[]
+}
+
+export interface QuotaRuleSummary {
+  scope: QuotaScope
+  subject: string
+  quota_override_gb: number | null
+  threshold_gb: number
+  over_limit_action: string
+  dns_enabled: boolean
+  dns_group_id: number | null
+  dns_label: string
 }
 
 export interface AccountOverview {
@@ -249,6 +273,7 @@ export interface AccountOverview {
   balance: BalanceInfo | null
   instances: InstanceInfo[]
   quotas: QuotaInfo[]
+  rules?: QuotaRuleSummary[]
   /** 策略标签：开了哪些自动化，后端汇总好的一行。 */
   tags: StrategyTag[]
 }
@@ -490,13 +515,27 @@ export const api = {
       `/cron/preview?expression=${encodeURIComponent(expression)}&timezone=${encodeURIComponent(timezone)}`,
     ),
 
-  // 账号
+  // 账号（支持内联同时提交配额规则与定时策略）
   createAccount: (body: {
     provider: string
     name: string
     credentials: Record<string, string>
     config: Record<string, unknown>
     enabled: boolean
+    quota_rule?: {
+      quota_override_gb?: number | null
+      threshold_gb: number
+      over_limit_action: string
+    }
+    schedule?: {
+      keep_alive: boolean
+      stop_mode: string | null
+      mode: string
+      start_time: string | null
+      stop_time: string | null
+      start_cron: string | null
+      stop_cron: string | null
+    }
   }) => request<{ account_id: number; job_id: string }>('/accounts', json(body)),
   updateAccount: (
     id: number,
@@ -506,6 +545,20 @@ export const api = {
       credentials: Record<string, string>
       config: Record<string, unknown>
       enabled: boolean
+      quota_rule?: {
+        quota_override_gb?: number | null
+        threshold_gb: number
+        over_limit_action: string
+      }
+      schedule?: {
+        keep_alive: boolean
+        stop_mode: string | null
+        mode: string
+        start_time: string | null
+        stop_time: string | null
+        start_cron: string | null
+        stop_cron: string | null
+      }
     },
   ) => request<{ updated: boolean; job_id?: string | null }>(`/accounts/${id}`, { ...json(body), method: 'PUT' }),
   deleteAccount: (id: number) =>
@@ -541,11 +594,9 @@ export const api = {
       subject: string
       label: string
       over_limit_action: string
-      alert_enabled: boolean
       dns_enabled: boolean
       dns_group_id?: number | null
       dns_label?: string
-      dns_record_type?: 'auto' | 'a' | 'aaaa'
       /** 只接受 GB，换算与校验在服务端完成。 */
       threshold_gb: number
       quota_override_gb?: number | null

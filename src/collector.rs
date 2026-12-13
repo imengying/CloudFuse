@@ -377,14 +377,13 @@ async fn persist_instances(
         // 新实例补默认规则（不覆盖已有配置）。判定见 `should_seed_instance_rule`。
         if should_seed_instance_rule(ctx.provider) {
             let scope = QuotaScope::Instance;
-            let default_threshold = default_threshold_for(ctx, scope);
             let _ = db
                 .ensure_quota_rule(
                     ctx.id,
                     scope,
                     &instance.key,
                     &instance_label(instance),
-                    default_threshold,
+                    0,
                     now,
                 )
                 .await;
@@ -407,15 +406,6 @@ async fn persist_instances(
 /// 评估的孤儿规则 —— 它在界面上还会显示成一个可编辑的配额行。
 fn should_seed_instance_rule(provider: crate::provider::ProviderId) -> bool {
     provider.capabilities().quota_scope == QuotaScope::Instance
-}
-
-fn default_threshold_for(ctx: &AccountContext, scope: QuotaScope) -> i64 {
-    match (&ctx.config, scope) {
-        (crate::provider::ProviderConfig::Lightsail(config), QuotaScope::Instance) => {
-            config.default_threshold_bytes()
-        }
-        _ => 0,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

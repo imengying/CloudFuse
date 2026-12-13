@@ -269,15 +269,11 @@ pub struct QuotaRuleRow {
     pub quota_override_bytes: Option<i64>,
     pub threshold_bytes: i64,
     pub over_limit_action: String,
-    pub alert_enabled: i64,
     pub dns_enabled: i64,
-    /// 绑定的 DDNS 分组；`None` = 未选（此时即使 dns_enabled 为真也不发布）。
+    /// 绑定的 DDNS 分组；`None` = 未选（此时不发布）。
     pub dns_group_id: Option<i64>,
     /// 记录名（不含分组后缀）。空串 = 用实例名派生。
     pub dns_label: String,
-    /// 记录类型策略：`auto` / `a` / `aaaa`。
-    #[serde(default)]
-    pub dns_record_type: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -288,19 +284,11 @@ impl QuotaRuleRow {
     }
 
     pub fn action(&self) -> OverLimitAction {
-        OverLimitAction::parse(&self.over_limit_action).unwrap_or(OverLimitAction::NotifyOnly)
-    }
-
-    pub fn alert_on(&self) -> bool {
-        self.alert_enabled != 0
+        OverLimitAction::parse(&self.over_limit_action).unwrap_or(OverLimitAction::StopAndNotify)
     }
 
     pub fn dns_on(&self) -> bool {
         self.dns_enabled != 0
-    }
-
-    pub fn dns_mode(&self) -> crate::dns::DnsRecordMode {
-        crate::dns::DnsRecordMode::parse(&self.dns_record_type).unwrap_or_default()
     }
 
     /// 阈值是否配置且已达到。
@@ -881,18 +869,16 @@ mod tests {
             label: "web-1".into(),
             quota_override_bytes: None,
             threshold_bytes: 1000,
-            over_limit_action: "withdraw_dns".into(),
-            alert_enabled: 1,
+            over_limit_action: "stop_and_notify".into(),
             dns_enabled: 1,
             dns_group_id: Some(1),
             dns_label: String::new(),
-            dns_record_type: "auto".into(),
             created_at: 0,
             updated_at: 0,
         };
         assert!(!rule.threshold_reached(999));
         assert!(rule.threshold_reached(1000));
-        assert_eq!(rule.action(), OverLimitAction::WithdrawDns);
+        assert_eq!(rule.action(), OverLimitAction::StopAndNotify);
         assert_eq!(rule.scope_enum(), Some(QuotaScope::Instance));
 
         // 阈值 0 = 关闭
