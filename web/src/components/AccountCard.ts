@@ -83,6 +83,15 @@ function header(account: AccountOverview, handlers: AccountCardHandlers): HTMLEl
 
   const meta = [account.provider_name, caps.period_label]
   const singleQuota = account.quotas.length === 1 ? account.quotas[0] : null
+  const refreshBtn = topIcon('刷新', icons.refresh, () => {
+    if (refreshBtn.disabled) return
+    refreshBtn.disabled = true
+    refreshBtn.classList.add('is-spinning')
+    void refreshAccount(account.id).finally(() => {
+      refreshBtn.disabled = false
+      refreshBtn.classList.remove('is-spinning')
+    })
+  })
 
   return el(
     'header',
@@ -102,7 +111,7 @@ function header(account: AccountOverview, handlers: AccountCardHandlers): HTMLEl
     el(
       'div',
       { class: 'card-actions' },
-      topIcon('刷新', icons.refresh, () => void refreshAccount(account.id)),
+      refreshBtn,
       singleQuota
         ? topIcon('配额与阈值', icons.settings, () => handlers.onQuotaEdit(account, singleQuota))
         : null,

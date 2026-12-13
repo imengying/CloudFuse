@@ -14,6 +14,15 @@ export interface ModalHandle {
   close: () => void
 }
 
+const activeModals = new Set<() => void>()
+
+/** 关闭所有当前打开的模态框（用于 401 失效或登出切回登录页）。 */
+export function closeAllModals(): void {
+  for (const close of Array.from(activeModals)) {
+    close()
+  }
+}
+
 /**
  * 打开一个模态框。
  *
@@ -33,10 +42,12 @@ export function openModal(
   const close = (): void => {
     if (closed) return
     closed = true
+    activeModals.delete(close)
     options?.onClose?.()
     if (dialog.open) dialog.close()
     dialog.remove()
   }
+  activeModals.add(close)
 
   const head = el(
     'header',
@@ -62,9 +73,14 @@ export function openModal(
   document.body.append(dialog)
   dialog.showModal()
 
-  // 点击遮罩关闭（dialog 自身区域之外）
+  // 只有在遮罩上按下并松开时才关闭，避免输入框划选文字拖出边界误关弹窗
+  let pointerDownOnBackdrop = false
+  dialog.addEventListener('pointerdown', (event) => {
+    pointerDownOnBackdrop = event.target === dialog
+  })
   dialog.addEventListener('click', (event) => {
-    if (event.target === dialog) close()
+    if (event.target === dialog && pointerDownOnBackdrop) close()
+    pointerDownOnBackdrop = false
   })
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
@@ -74,14 +90,17 @@ export function openModal(
   return { dialog, close }
 }
 
-/** 表单行：标签 + 控件 + 提示。 */
+const DIRECT_LABEL_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA'])
+
+/** 表单行：标签 + 控件 + 提示。复合控件用 `<div>` 包裹避免误触发内部按钮。 */
 export function field(
   label: string,
   control: HTMLElement,
   hint?: string,
 ): HTMLElement {
+  const wrapperTag = DIRECT_LABEL_TAGS.has(control.tagName) ? 'label' : 'div'
   return el(
-    'label',
+    wrapperTag,
     { class: 'field' },
     el('span', { class: 'field-label', text: label }),
     control,

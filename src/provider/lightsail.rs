@@ -1047,10 +1047,24 @@ impl LightsailClient {
         let mut released = Vec::new();
         let mut failed = Vec::new();
         for name in &related {
-            match self
+            let mut release_res = self
                 .call(region, "ReleaseStaticIp", &json!({ "staticIpName": name }).to_string())
-                .await
-            {
+                .await;
+            // 真实 AWS 在 DeleteInstance 后解绑静态 IP 可能有短暂异步延迟，遇到占用/操作中重试一次
+            if let Err(ref err) = release_res {
+                let low = err.short().to_ascii_lowercase();
+                if low.contains("attached") || low.contains("in use") || low.contains("operation") {
+                    worker::Delay::from(std::time::Duration::from_millis(600)).await;
+                    release_res = self
+                        .call(
+                            region,
+                            "ReleaseStaticIp",
+                            &json!({ "staticIpName": name }).to_string(),
+                        )
+                        .await;
+                }
+            }
+            match release_res {
                 Ok(_) => released.push(name.clone()),
                 Err(err) => {
                     // 实例删除后地址可能已被 AWS 自动释放，视为成功

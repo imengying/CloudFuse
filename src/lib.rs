@@ -1263,14 +1263,21 @@ fn build_credentials(
                     provider::Credentials::Lightsail(l) => Some(l),
                     _ => None,
                 });
-            let access_key_id = get("access_key_id")
+            let new_access_key = get("access_key_id");
+            let access_key_id = new_access_key
+                .clone()
                 .or_else(|| prev.as_ref().map(|p| p.access_key_id.clone()))
                 .ok_or_else(|| "请填写 Access Key ID".to_string())?;
             let secret_access_key = get("secret_access_key")
                 .or_else(|| prev.as_ref().map(|p| p.secret_access_key.clone()))
                 .ok_or_else(|| "请填写 Secret Access Key".to_string())?;
-            let session_token = get("session_token")
-                .or_else(|| prev.and_then(|p| p.session_token));
+            // 更换 Access Key ID（如从 STS 临时密钥切回永久 IAM AKIA 密钥）时，
+            // 留空 session_token 应清空旧 token，而不是继续沿用旧的临时 token。
+            let session_token = if new_access_key.is_some() {
+                get("session_token")
+            } else {
+                get("session_token").or_else(|| prev.and_then(|p| p.session_token))
+            };
             let mut value = serde_json::json!({
                 "access_key_id": access_key_id,
                 "secret_access_key": secret_access_key,
@@ -1337,7 +1344,13 @@ async fn handle_create_account(app: &AppCtx, mut req: Request) -> worker::Result
     app.db
         .create_job(&job_id, Some(id), task.job_type().as_str(), Some(&payload), now_ms())
         .await?;
-    let _ = tasks::enqueue_job(&app.env, &job_id).await;
+    if let Err(err) = tasks::enqueue_job(&app.env, &job_id).await {
+        let _ = app
+            .db
+            .finish_job_failed(&job_id, &format!("入队失败：{err}"), now_ms())
+            .await;
+        return error_response(500, format!("任务入队失败：{err}"));
+    }
 
     json_response(
         &serde_json::json!({ "account_id": id, "job_id": job_id }),
@@ -1408,7 +1421,13 @@ async fn handle_update_account(
         app.db
             .create_job(&jid, Some(id), task.job_type().as_str(), Some(&payload), now)
             .await?;
-        let _ = tasks::enqueue_job(&app.env, &jid).await;
+        if let Err(err) = tasks::enqueue_job(&app.env, &jid).await {
+            let _ = app
+                .db
+                .finish_job_failed(&jid, &format!("入队失败：{err}"), now)
+                .await;
+            return error_response(500, format!("任务入队失败：{err}"));
+        }
         Some(jid)
     } else {
         None
@@ -1677,6 +1696,15 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
             now,
         )
         .await;
+
+    // 调高或关闭阈值后，如果当前已用量已低于新阈值，立即解除熔断标记与去重键，
+    // 让前端立刻解锁「启动」按钮而不必等下一轮巡检。
+    if let Ok(Some(usage)) = app.db.get_usage_row(account_id, scope, subject).await
+        && usage.threshold_fired_period.is_some()
+        && (threshold_bytes <= 0 || usage.used_bytes < threshold_bytes)
+    {
+        let _ = app.db.clear_threshold(account_id, scope, subject, now).await;
+    }
 
     json_response(&serde_json::json!({ "updated": true }), 200, None)
 }
@@ -2221,10 +2249,14 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
         .usage_history(account_id, scope, &subject)
         .await?;
     let account = app.db.get_account(account_id).await?;
-    let period_label = account
-        .and_then(|account| account.provider_id())
+    let provider_id = account.and_then(|account| account.provider_id());
+    let period_label = provider_id
         .map(|provider| provider.capabilities().period_label)
         .unwrap_or("账期");
+    let day_offset_minutes = match provider_id {
+        Some(ProviderId::AliyunCdt) => 480,
+        _ => 0,
+    };
 
     ok(&models::UsageHistoryResponse {
         scope,
@@ -2240,6 +2272,7 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
         hourly,
         daily,
         period_label: period_label.to_string(),
+        day_offset_minutes,
     })
 }
 
@@ -2329,7 +2362,8 @@ async fn handle_update_dns_group(
         Some(token) => encrypt_dns_token(&app.crypto, id, token)?,
         None => existing.token_enc.clone(),
     };
-    app.db
+    if let Err(err) = app
+        .db
         .update_dns_group(
             id,
             &normalized.name,
@@ -2338,7 +2372,13 @@ async fn handle_update_dns_group(
             &token_enc,
             now_ms(),
         )
-        .await?;
+        .await
+    {
+        if err.to_string().contains("UNIQUE") {
+            return error_response(400, "已存在同名分组");
+        }
+        return Err(err);
+    }
     // 刻意保留 dns_records 里现有的 record_id 与旧 zone_id：
     // 下轮收敛发现 state.matches(...) 为假时，才能去旧 Zone 准确删除旧记录，再在新 Zone 创建。
     ok(&serde_json::json!({ "updated": true }))
@@ -2534,9 +2574,9 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
         if let Some(server_url) = value.get("server_url").and_then(|v| v.as_str()) {
             let trimmed = server_url.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
-                let parsed = url::Url::parse(trimmed).map_err(|_| {
-                    worker::Error::RustError("Bark Server URL 格式不合法".to_string())
-                })?;
+                let Ok(parsed) = url::Url::parse(trimmed) else {
+                    return error_response(400, "Bark Server URL 格式不合法");
+                };
                 if !matches!(parsed.scheme(), "https" | "http") {
                     return error_response(400, "Bark Server URL 必须是 http 或 https 地址");
                 }
@@ -2571,7 +2611,10 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
             let trimmed = site_key.trim();
             config.site_key = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
-        if let Some(secret) = value.get("secret").and_then(|v| v.as_str())
+        if let Some(secret) = value
+            .get("secret")
+            .or_else(|| value.get("secret_key"))
+            .and_then(|v| v.as_str())
             && !secret.trim().is_empty()
         {
             config.secret_enc = Some(

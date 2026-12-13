@@ -215,10 +215,24 @@ pub async fn execute(
                 true,
             )
             .await;
+            if !outcome.warnings.is_empty() {
+                let warning = outcome.warnings.join("；");
+                let _ = db
+                    .set_account_last_error(*account_id, Some(&warning), now_ms())
+                    .await;
+            }
             let suffix = if outcome.success {
-                format!("；已采集 {} 个配额主体", outcome.readings.len())
+                if outcome.warnings.is_empty() {
+                    format!("；已采集 {} 个配额主体", outcome.readings.len())
+                } else {
+                    format!(
+                        "；已采集 {} 个配额主体（部分警告：{}）",
+                        outcome.readings.len(),
+                        outcome.warnings.join("；")
+                    )
+                }
             } else {
-                format!("；首次采集待完成（{}）", outcome.warnings.join("；"))
+                format!("；首次采集失败（{}）", outcome.warnings.join("；"))
             };
             Ok(format!(
                 "凭据有效（{}）{suffix}",

@@ -425,6 +425,21 @@ impl Db {
         Ok(())
     }
 
+    /// 仅更新账号的最近错误（不清除已通过的 `verified_at`）。
+    pub async fn set_account_last_error(
+        &self,
+        id: i64,
+        error: Option<&str>,
+        now: i64,
+    ) -> worker::Result<()> {
+        self.exec(
+            "UPDATE accounts SET last_error = ?, updated_at = ? WHERE id = ?",
+            &[j_opt_text(error), j_i64(now), j_i64(id)],
+        )
+        .await?;
+        Ok(())
+    }
+
     // =======================================================================
     // instances
     // =======================================================================

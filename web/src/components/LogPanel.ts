@@ -73,7 +73,7 @@ export function openLogs(): void {
     if (withLimit) params.set('limit', '200')
     if (kindSelect.value) params.set('kind', kindSelect.value)
     const kw = keywordInput.value.trim()
-    if (kw) params.set('keyword', kw)
+    if (kw) params.set('q', kw)
     const str = params.toString()
     return str ? `?${str}` : ''
   }

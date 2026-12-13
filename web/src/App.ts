@@ -29,6 +29,7 @@ import {
   bootstrap,
   handleUnauthorized,
   loadOverview,
+  loadSettings,
   logout,
   refreshAll,
   reportError,
@@ -44,6 +45,7 @@ import { openLogs } from '@/components/LogPanel'
 import { openDevices } from '@/components/SessionDevices'
 import { renderLogin } from '@/components/LoginModal'
 import { renderToasts } from '@/components/ToastStack'
+import { closeAllModals } from '@/components/Modal'
 
 const POLL_MS = 60_000
 
@@ -86,7 +88,7 @@ export class App {
 
   constructor(root: HTMLElement) {
     this.root = root
-    this.toastRoot = el('div', { class: 'toast-stack' })
+    this.toastRoot = el('div', { class: 'toast-stack', popover: 'manual' })
     document.body.append(this.toastRoot)
     onUnauthorized(handleUnauthorized)
     store.subscribe((state) => this.onStateChange(state))
@@ -317,7 +319,7 @@ export class App {
       return
     }
 
-    this.metricStrip.replaceChildren(...metricCells(overview.summary, state.overviewLoading))
+    this.metricStrip.replaceChildren(...metricCells(overview.summary, false))
 
     if (!overviewDataChanged) return
 
@@ -333,6 +335,7 @@ export class App {
   }
 
   private teardown(): void {
+    closeAllModals()
     if (this.pollTimer !== null) window.clearTimeout(this.pollTimer)
     this.pollTimer = null
     if (this.logoutConfirmTimer !== null) window.clearTimeout(this.logoutConfirmTimer)
@@ -358,7 +361,8 @@ export class App {
   private requireSettings() {
     const settings = store.get().settings
     if (!settings) {
-      toast('设置尚未加载，请稍后重试', 'warn')
+      toast('设置尚未加载，正在重试…', 'warn')
+      void loadSettings()
       return null
     }
     return settings
@@ -400,6 +404,7 @@ export class App {
   ): Promise<void> {
     try {
       const submitted = await api.power(account.id, instanceKey, action)
+      toast(action === 'start' ? '已提交开机，请稍候…' : '已提交停机，请稍候…', 'ok')
       await runJob(submitted, action === 'start' ? '开机成功' : '停机成功')
     } catch (error) {
       reportError(error, '操作失败')
@@ -425,6 +430,7 @@ export class App {
     if (!confirmed) return
     try {
       const submitted = await api.rotateIp(account.id, instanceKey)
+      toast('已提交换 IP，正在操作…', 'ok')
       await runJob(submitted, '换 IP 完成')
     } catch (error) {
       reportError(error, '换 IP 失败')
@@ -457,6 +463,7 @@ export class App {
     }
     try {
       const submitted = await api.deleteInstance(account.id, instanceKey)
+      toast('已提交删除任务，请稍候…', 'ok')
       await runJob(submitted, '实例已删除')
     } catch (error) {
       reportError(error, '删除实例失败')

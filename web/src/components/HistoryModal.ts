@@ -49,20 +49,27 @@ const DAY_MS = 86_400_000
 /**
  * 把后端原始采样点规整成固定槽位时间轴（25 个小时槽或 31 个日槽），
  * 并计算同账期内相邻槽位的新增用量。
+ *
+ * `dayOffsetMinutes` 表示日账期时区偏移（阿里云 +480 北京时间，AWS 0 UTC），
+ * 避免按 UTC 零点整除把北京时间的日采样错位一天。
  */
 export function buildTimelineSlots(
   samples: UsageSample[],
   range: HistoryRange,
   nowMs = Date.now(),
+  dayOffsetMinutes = 0,
 ): TimelineSlot[] {
   const step = range === 'hourly' ? HOUR_MS : DAY_MS
   const count = range === 'hourly' ? 25 : 31
-  const anchor = Math.floor(nowMs / step) * step
+  const offsetMs = range === 'daily' ? dayOffsetMinutes * 60_000 : 0
+  const bucketOf = (ts: number): number =>
+    Math.floor((ts + offsetMs) / step) * step - offsetMs
+  const anchor = bucketOf(nowMs)
   const start = anchor - (count - 1) * step
 
   const byBucket = new Map<number, UsageSample>()
   for (const sample of samples) {
-    const bucket = Math.floor(sample.recorded_at / step) * step
+    const bucket = bucketOf(sample.recorded_at)
     const prev = byBucket.get(bucket)
     if (!prev || sample.recorded_at >= prev.recorded_at) {
       byBucket.set(bucket, sample)
@@ -75,11 +82,17 @@ export function buildTimelineSlots(
   for (let i = 0; i < count; i += 1) {
     const ts = start + i * step
     const sample = byBucket.get(ts) ?? null
-    const d = new Date(ts)
     const label =
       range === 'hourly'
-        ? `${String(d.getHours()).padStart(2, '0')}:00`
-        : `${d.getMonth() + 1}/${d.getDate()}`
+        ? (() => {
+            const d = new Date(ts)
+            return `${String(d.getHours()).padStart(2, '0')}:00`
+          })()
+        : (() => {
+            // 按账期所在时区格式化月/日，与浏览器本地时区无关
+            const d = new Date(ts + offsetMs)
+            return `${d.getUTCMonth() + 1}/${d.getUTCDate()}`
+          })()
 
     let deltaBytes: number | null = null
     if (sample && prevSample && sample.period === prevSample.period) {
@@ -191,7 +204,12 @@ function renderHistory(
   const paintChart = (): void => {
     if (!chart) return
     const samples = activeRange === 'hourly' ? data.hourly : data.daily
-    const slots = buildTimelineSlots(samples, activeRange)
+    const slots = buildTimelineSlots(
+      samples,
+      activeRange,
+      Date.now(),
+      data.day_offset_minutes ?? 0,
+    )
     chart.setOption(buildOption(data, slots, activeRange, currentTheme() === 'dark'), true)
   }
 

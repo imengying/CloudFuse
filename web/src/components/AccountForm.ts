@@ -321,10 +321,12 @@ function renderForm(
     saving = true
     saveButton.disabled = true
     try {
+      let ranJob = false
       if (existing) {
         const updated = await api.updateAccount(existing.id, body)
         if (updated.job_id) {
           toast('配置已保存，正在重新校验凭据', 'ok')
+          ranJob = true
           await runJob(
             { job_id: updated.job_id, status: 'pending', job_type: 'verify_account' },
             '凭据校验完成',
@@ -335,13 +337,15 @@ function renderForm(
       } else {
         const created = await api.createAccount(body)
         toast('账号已添加，正在校验凭据', 'ok')
+        ranJob = true
         await runJob(
           { job_id: created.job_id, status: 'pending', job_type: 'verify_account' },
           '凭据校验完成',
         )
       }
       modal.close()
-      handlers.onSaved()
+      // runJob 成功时已自动刷新概览，避免重复拉取
+      if (!ranJob) handlers.onSaved()
     } catch (error) {
       reportError(error, '保存失败')
     } finally {

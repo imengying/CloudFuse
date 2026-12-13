@@ -26,7 +26,23 @@ const CRON_PRESETS: { label: string; start: string; stop: string }[] = [
   { label: '清空', start: '', stop: '' },
 ]
 
-function formatInTimezone(ms: number, timezone: string): string {
+/** 解析 `UTC+8` / `UTC-5:30` 为分钟偏移；无法解析时返回 null。 */
+function parseUtcOffsetMinutes(tz: string): number | null {
+  const m = /^UTC([+-])(\d{1,2})(?::(\d{2}))?$/i.exec(tz.trim())
+  if (!m) return null
+  const sign = m[1] === '-' ? -1 : 1
+  const hours = Number(m[2])
+  const mins = Number(m[3] ?? '0')
+  return sign * (hours * 60 + mins)
+}
+
+export function formatInTimezone(ms: number, timezone: string): string {
+  const offsetMin = parseUtcOffsetMinutes(timezone)
+  if (offsetMin !== null) {
+    const shifted = new Date(ms + offsetMin * 60_000)
+    const pad = (n: number): string => String(n).padStart(2, '0')
+    return `${pad(shifted.getUTCMonth() + 1)}/${pad(shifted.getUTCDate())} ${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`
+  }
   try {
     return new Intl.DateTimeFormat('zh-CN', {
       timeZone: timezone,

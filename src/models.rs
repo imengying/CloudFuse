@@ -396,6 +396,8 @@ pub struct UsageHistoryResponse {
     pub hourly: Vec<UsageSample>,
     pub daily: Vec<UsageSample>,
     pub period_label: String,
+    /// 该厂商日账期/按天采样对应的时区偏移（分钟）：阿里云为 +480（北京时间），AWS 为 0（UTC）。
+    pub day_offset_minutes: i32,
 }
 
 // ---------------------------------------------------------------------------
@@ -577,7 +579,7 @@ pub struct AcceptedJob {
 // ===========================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "camelCase")]
 pub enum PushLevel {
     Active,
     TimeSensitive,
@@ -587,7 +589,7 @@ pub enum PushLevel {
 impl PushLevel {
     pub fn parse(raw: &str) -> Self {
         match raw {
-            "timeSensitive" => PushLevel::TimeSensitive,
+            "timeSensitive" | "time_sensitive" => PushLevel::TimeSensitive,
             "critical" => PushLevel::Critical,
             _ => PushLevel::Active,
         }

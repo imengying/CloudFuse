@@ -334,6 +334,7 @@ export interface UsageHistoryResponse {
   hourly: UsageSample[]
   daily: UsageSample[]
   period_label: string
+  day_offset_minutes: number
 }
 
 export interface EventLog {

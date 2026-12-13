@@ -1164,13 +1164,23 @@ p {
 
 .toast-stack {
   position: fixed;
-  top: 16px;
-  right: 16px;
+  inset: 16px 16px auto auto;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  overflow: visible;
   display: flex;
   flex-direction: column;
   gap: 8px;
   z-index: 100;
   max-width: min(380px, calc(100vw - 32px));
+}
+
+@supports selector(:popover-open) {
+  .toast-stack:not(:popover-open) {
+    display: none;
+  }
 }
 
 .toast {

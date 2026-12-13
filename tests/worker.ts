@@ -2886,7 +2886,7 @@ test('AWS：阈值超限自动停机、锁定手动开机，清空日志不破�
   await runAccountCronOnce(accountId)
   assert.equal(state.notifications, 1, '清空日志后不得破坏去重键导致重复告警')
 
-  // 调高阈值高于已用量 → 解除熔断，允许重新开机
+  // 调高阈值高于已用量 → 保存规则时立刻解除熔断，无需先点刷新即可重新开机
   await setQuotaRule(accountId, {
     scope: 'instance',
     subject: 'us-east-1:fuse-1',
@@ -2896,14 +2896,71 @@ test('AWS：阈值超限自动停机、锁定手动开机，清空日志不破�
     alert_enabled: true,
     dns_enabled: false,
   })
-  await runAccountCronOnce(accountId)
   const startAgainRes = await call(
     `/api/v1/accounts/${accountId}/instances/${encodeURIComponent('us-east-1:fuse-1')}/power`,
     { method: 'POST', body: JSON.stringify({ action: 'start' }) },
   )
   const startAgainJob = await waitJob((await json<{ job_id: string }>(startAgainRes)).job_id)
-  assert.equal(startAgainJob.status, 'success', `调高阈值后应允许开机：${startAgainJob.error_msg}`)
+  assert.equal(startAgainJob.status, 'success', `调高阈值后应立刻允许开机：${startAgainJob.error_msg}`)
   await enableAllAccounts()
+})
+
+test('设置：Bark timeSensitive 往返一致、Turnstile 启用与日志按关键字精准清理', async () => {
+  resetState()
+  // 1. Bark timeSensitive + Turnstile 启用（secret 字段）
+  const putRes = await call('/api/v1/settings', {
+    method: 'PUT',
+    body: JSON.stringify({
+      bark: {
+        enabled: true,
+        server_url: 'https://api.day.app',
+        device_key: 'bark-key-1',
+        normal_level: 'active',
+        alert_level: 'timeSensitive',
+      },
+      turnstile: {
+        enabled: true,
+        site_key: '0x4AAAAAAATEST',
+        secret: '0x4AAAAAAASECRET',
+      },
+    }),
+  })
+  assert.equal(putRes.status, 200, await putRes.clone().text())
+
+  const settings = await json<{
+    bark: { normal_level: string; alert_level: string; configured: boolean }
+    turnstile: { enabled: boolean; site_key: string; configured: boolean }
+  }>(await call('/api/v1/settings'))
+  assert.equal(settings.bark.alert_level, 'timeSensitive', 'Bark 级别必须保持 camelCase')
+  assert.equal(settings.turnstile.enabled, true)
+  assert.equal(settings.turnstile.configured, true)
+
+  // 关闭 Turnstile 以免影响后续会话测试
+  await call('/api/v1/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ turnstile: { enabled: false } }),
+  })
+
+  // 2. 日志按 q 筛选与按 q 精准清空
+  const now = Date.now()
+  await db
+    .prepare(
+      "INSERT INTO event_logs (account_id, scope, subject, kind, detail, created_at) VALUES (NULL, 'system', 's1', 'alert_sent', 'alpha-keep', ?), (NULL, 'system', 's2', 'alert_sent', 'beta-drop', ?)",
+    )
+    .bind(now, now)
+    .run()
+  const filtered = await json<{ events: { detail: string }[] }>(
+    await call('/api/v1/events?q=beta-drop'),
+  )
+  assert.equal(filtered.events.length, 1)
+  assert.equal(filtered.events[0]?.detail, 'beta-drop')
+
+  const delFiltered = await call('/api/v1/events?q=beta-drop', { method: 'DELETE' })
+  assert.equal(delFiltered.status, 200)
+  const remaining = await json<{ events: { detail: string }[] }>(
+    await call('/api/v1/events?q=alpha-keep'),
+  )
+  assert.equal(remaining.events.length, 1, '按关键字清空不得误删其他日志')
 })
 
 test('AWS：部分区域采集失败时不解除熔断、不重发已摘除 DNS，并标记失联实例为 stale', async () => {

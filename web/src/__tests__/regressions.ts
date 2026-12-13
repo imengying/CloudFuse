@@ -159,6 +159,7 @@ const { can, CAPABILITY_BOOLEAN_KEYS, REQUIRED_CAPABILITY_KEYS, assertCapabiliti
 const { accountCard } = await import('@/components/AccountCard')
 const { defaultDnsLabel } = await import('@/components/QuotaEditor')
 const { buildTimelineSlots } = await import('@/components/HistoryModal')
+const { formatInTimezone } = await import('@/components/ScheduleEditor')
 const { humanBytes } = await import('@/api/client')
 type AccountOverview = import('@/api/client').AccountOverview
 
@@ -767,6 +768,29 @@ test('buildTimelineSlots 生成固定槽位且跨账期不误算增量', () => {
   assert.equal(slots[23]!.deltaBytes, null, '跨账期不得计算增量')
   assert.equal(slots[24]!.usedBytes, 250)
   assert.equal(slots[24]!.deltaBytes, 150, '同账期相邻点应算出增量')
+})
+
+test('buildTimelineSlots 按北京时间偏移（+480）正确对齐阿里云按天采样', () => {
+  // 北京时间 2026-12-13 10:00 = UTC 2026-12-13 02:00
+  const now = Date.UTC(2026, 11, 13, 2, 0, 0)
+  // 阿里云按天记录时间戳：北京时间 2026-12-13 00:00 = UTC 2026-12-12 16:00
+  const cstMidnight = Date.UTC(2026, 11, 12, 16, 0, 0)
+  const slots = buildTimelineSlots(
+    [{ recorded_at: cstMidnight, used_bytes: 5_000, quota_bytes: 200_000, period: '2026-12' }],
+    'daily',
+    now,
+    480,
+  )
+  assert.equal(slots.length, 31)
+  assert.equal(slots[30]!.label, '12/13', '最后一天槽位必须是北京时间 12/13')
+  assert.equal(slots[30]!.usedBytes, 5_000, '北京时间零点采样必须落在当天而不是错位到前一天')
+})
+
+test('formatInTimezone 正确按 UTC±HH 偏移格式化而非回退浏览器本地时区', () => {
+  const ts = Date.UTC(2026, 11, 13, 1, 5, 0)
+  assert.equal(formatInTimezone(ts, 'UTC+8'), '12/13 09:05')
+  assert.equal(formatInTimezone(ts, 'UTC-5'), '12/12 20:05')
+  assert.equal(formatInTimezone(ts, 'UTC+0'), '12/13 01:05')
 })
 
 /**

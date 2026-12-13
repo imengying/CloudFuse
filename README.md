@@ -129,15 +129,24 @@
 
 > 只需 Zone 的 DNS 编辑权限；记录固定「仅 DNS」与 TTL 300。
 
-### AWS 光帆
+### AWS 光帆（IAM 权限与 Access Key 创建指南）
 
-1. 创建 IAM 用户，按需授予 Lightsail 最小权限策略（监控 + 启停 + 换 IP + 删除实例）：
+> **安全建议**：**不要使用 AWS 根账号（Root Account）的 Access Key**。请单独创建一个最小权限的 IAM 用户，仅授予 Lightsail 所需接口权限。
+
+#### 第 1 步：创建自定义 IAM 策略（Policy）
+
+1. 登录 [AWS 控制台](https://console.aws.amazon.com/iam/) → 进入 **IAM** 服务（全局服务，无需切换区域）。
+2. 左侧菜单点击 **Policies（策略）** → 右上角点击 **Create policy（创建策略）**。
+3. 切换到 **JSON** 选项卡，粘贴下方对应档位的策略：
+
+**完整功能策略（监控 + 启停/超限停机 + 换 IP + 删除实例）**：
 
 ```json
 {
   "Version": "2012-10-17",
   "Statement": [
     {
+      "Sid": "CloudFuseLightsailFull",
       "Effect": "Allow",
       "Action": [
         "lightsail:GetInstances",
@@ -158,25 +167,48 @@
 }
 ```
 
-> - **仅监控与告警**：只需要 `GetInstances` 与 `GetInstanceMetricData`。
-> - **启停 / 超限自动停机**：额外需要 `StartInstance`、`StopInstance`。
-> - **一键换 IP**：额外需要 `GetInstance`、`GetStaticIps`、`AllocateStaticIp`、`DetachStaticIp`、`AttachStaticIp`、`ReleaseStaticIp`。
-> - **删除实例（含释放关联静态 IP）**：额外需要 `DeleteInstance`、`GetStaticIps`、`ReleaseStaticIp`。
->
-> **指标保留期说明**：AWS Lightsail 原生指标最长保留 **14 天**；面板会将每日用量幂等写入本地 D1 账本（`usage_ledger`），只要持续巡检即可完整累计整月流量。
->
-> **停机后公网 IPv4 会变**：光帆未绑定静态 IP 的实例停机释放 IPv4、开机重新分配，IPv6 固定不变。面板会在停机状态按是否为静态 IP 分别提示。
->
-> 无需显式授予 STS：`sts:GetCallerIdentity` **不需要任何 IAM 权限**即可调用，用于识别 AWS 账号 ID。
+按需裁剪（如果你不需要某项高危操作，可直接从 `Action` 数组中删掉对应条目）：
 
-2. 在面板里填 Access Key / Secret（STS 临时凭据可额外填 Session Token），
-   并勾选需要监控的区域（最多 8 个）。
+| 功能档位 | 必需的 `Action` |
+| --- | --- |
+| 仅流量监控 + 告警 + DDNS 摘除（只读） | `lightsail:GetInstances`、`lightsail:GetInstanceMetricData` |
+| + 手动启停 / 超限自动停机 | 再加 `lightsail:StartInstance`、`lightsail:StopInstance` |
+| + 一键换 IP（静态 IP 轮换） | 再加 `lightsail:GetInstance`、`lightsail:GetStaticIps`、`lightsail:AllocateStaticIp`、`lightsail:DetachStaticIp`、`lightsail:AttachStaticIp`、`lightsail:ReleaseStaticIp` |
+| + 控制台删除实例并释放静态 IP | 再加 `lightsail:DeleteInstance`、`lightsail:GetStaticIps`、`lightsail:ReleaseStaticIp` |
 
-区域是**必选**的：每多一个区域就多一次 Workers 子请求，
-不让你无意间把额度吃光。子请求估算：`区域数 × 1 + 实例数 × 2`（每轮）。
+> 无需在策略里写 STS 权限：`sts:GetCallerIdentity` 是 AWS 明确**不需要任何 IAM 授权**即可调用的接口，CloudFuse 用它获取 12 位 AWS 账号 ID 以防止同一账号重复接入。
 
-AP 孟买 / 悉尼 / 雅加达 / 马来西亚 / 香港与圣保罗的套餐额度是其他区域的一半，
-额度表已按区域区分；若套餐无法识别，面板会提示「配额未知」并可手动填写，**绝不猜测**。
+4. 点击 **Next**，策略名称填 `CloudFuseLightsailPolicy`，点击 **Create policy** 完成。
+
+#### 第 2 步：创建 IAM 用户并绑定策略
+
+1. 在 IAM 左侧点击 **Users（用户）** → 右上角 **Create user（创建用户）**。
+2. 用户名填 `cloudfuse`（**无需勾选** `Provide user access to the AWS Management Console`），点击 **Next**。
+3. 权限设置选择 **Attach policies directly（直接附加策略）**，搜索并勾选刚才创建的 `CloudFuseLightsailPolicy`，点击 **Next** → **Create user**。
+
+#### 第 3 步：生成 Access Key
+
+1. 在用户列表里点进刚刚创建的 `cloudfuse`。
+2. 切换到 **Security credentials（安全凭证）** 选项卡，向下滚动找到 **Access keys（访问密钥）**，点击 **Create access key**。
+3. 使用场景选 **Other（其他）**（或 **Third-party service**）→ 勾选确认 → 点击 **Next** → **Create access key**。
+4. 复制并妥善保存：
+   - **Access key**（形如 `AKIA...`）→ 填入面板的 **Access Key ID**
+   - **Secret access key**（**仅显示一次**，关掉页面后无法再查看）→ 填入面板的 **Secret Access Key**
+   - **Session Token**：使用永久 IAM 密钥时**留空**；仅在使用 AWS STS 临时凭据（`ASIA...`）时填写。
+
+#### 第 4 步：在 CloudFuse 面板接入
+
+1. 点击右下角「+」→ 云厂商选 **AWS 光帆**。
+2. 填入 **Access Key ID**、**Secret Access Key**，并点选你实际建有实例的区域（最多 8 个）。
+3. 点击 **添加**：面板会自动调用 STS 校验密钥并执行首次实例与流量采集。
+   - 若提示 `InvalidClientTokenId` / `SignatureDoesNotMatch`：检查 Access Key ID / Secret 是否复制完整或首尾带空格。
+   - 若卡片提示 `AccessDeniedException`：说明密钥本身有效，但 IAM 用户未正确附加 `CloudFuseLightsailPolicy` 策略。
+
+> **注意事项**：
+> - **子请求估算**：每轮巡检消耗约 `区域数 × 1 + 实例数 × 2` 次子请求，请只勾选实际有实例的区域。
+> - **14 天指标保留期**：AWS Lightsail 原生指标最长保留 **14 天**；面板会将每日用量幂等写入本地 D1 账本（`usage_ledger`），只要持续巡检即可完整累计整月流量。
+> - **停机后公网 IPv4 会变**：光帆未绑定静态 IP 的实例停机释放 IPv4、开机重新分配，IPv6 固定不变。面板会在停机状态按是否为静态 IP 分别提示。
+> - **半额度区域**：孟买 / 悉尼 / 雅加达 / 马来西亚 / 香港与圣保罗的套餐额度为其他区域的一半，额度表已按区域自动区分；未知套餐可手动覆盖，**绝不猜测**。
 
 ---
 

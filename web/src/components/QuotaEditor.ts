@@ -227,9 +227,9 @@ export function openQuotaEditor(
     if (syncButton) syncButton.disabled = true
     try {
       const job = await api.dnsSync(account.id)
-      await runJob(job, 'DDNS 已同步')
+      const okSync = await runJob(job, 'DDNS 已同步')
       modal.close()
-      onSaved()
+      if (!okSync) onSaved()
     } catch (error) {
       reportError(error, '同步失败')
     } finally {

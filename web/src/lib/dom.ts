@@ -179,16 +179,6 @@ export function eyebrow(text: string): HTMLElement {
   return el('p', { class: 'eyebrow', text })
 }
 
-/** 品牌标识：方形图标 + 两行文字。 */
-export function brandLockup(centered = false): HTMLElement {
-  return el(
-    'div',
-    { class: `brand-lockup${centered ? ' brand-lockup--center' : ''}` },
-    el('span', { class: 'brand-mark' }, iconSvg(icons.cloud, 21)),
-    el('b', { text: 'CloudFuse' }),
-  )
-}
-
 /** 图标按钮（顶栏与卡片操作区通用）。 */
 export function iconButton(options: {
   label: string

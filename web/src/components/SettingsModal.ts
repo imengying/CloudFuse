@@ -143,7 +143,12 @@ export function openSettings(
     })
     const result = el('p', { class: 'hint', text: '' })
 
+    let savingGroup = false
+    const saveGroupBtn = primaryButton('保存', () => void saveGroup())
+    const testGroupBtn = ghostButton('测试连接', () => void testGroup())
+
     const saveGroup = async (): Promise<void> => {
+      if (savingGroup) return
       const input = {
         id: group?.id,
         name: name.value.trim(),
@@ -151,6 +156,8 @@ export function openSettings(
         suffix: suffix.value.trim(),
         api_token: token.value,
       }
+      savingGroup = true
+      saveGroupBtn.disabled = true
       try {
         if (group) {
           await api.updateDnsGroup(group.id, input)
@@ -160,12 +167,18 @@ export function openSettings(
         await reloadGroups()
         editor.close()
         toast(group ? '分组已更新' : '分组已创建', 'ok')
+        onSaved()
       } catch (error) {
         reportError(error, '保存分组失败')
+      } finally {
+        savingGroup = false
+        saveGroupBtn.disabled = false
       }
     }
 
     const testGroup = async (): Promise<void> => {
+      if (testGroupBtn.disabled) return
+      testGroupBtn.disabled = true
       try {
         const res = await api.testDnsGroup({
           id: group?.id,
@@ -179,6 +192,8 @@ export function openSettings(
       } catch (error) {
         result.textContent = error instanceof Error ? error.message : '校验失败'
         result.className = 'hint hint--error'
+      } finally {
+        testGroupBtn.disabled = false
       }
     }
 
@@ -196,10 +211,10 @@ export function openSettings(
       el(
         'div',
         { class: 'modal-actions' },
-        ghostButton('测试连接', () => void testGroup()),
+        testGroupBtn,
         el('span', { class: 'spacer' }),
         ghostButton('取消', () => editor.close()),
-        primaryButton('保存', () => void saveGroup()),
+        saveGroupBtn,
       ),
     )
   }
@@ -342,7 +357,7 @@ export function openSettings(
         turnstile: {
           enabled: turnstileEnabled.querySelector('input')?.checked ?? false,
           site_key: turnstileSiteKey.value.trim(),
-          secret_key: turnstileSecretKey.value,
+          secret: turnstileSecretKey.value,
         },
         telegram: {
           enabled: telegramEnabled.querySelector('input')?.checked ?? false,
