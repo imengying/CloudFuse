@@ -47,6 +47,28 @@ const REQUEST_TIMEOUT_MS: u64 = 8_000;
 const MAX_ATTEMPTS: usize = 2;
 /// 表单允许监控的区域数量上限（子请求预算 + 表单可用性）。
 pub const MAX_REGIONS: usize = 8;
+
+/// AWS Lightsail 全部可用区域（供前端可视化多选，标注半额度区域）。
+pub const KNOWN_REGIONS: &[(&str, &str)] = &[
+    ("us-east-1", "美东 · 弗吉尼亚 (us-east-1)"),
+    ("us-east-2", "美东 · 俄亥俄 (us-east-2)"),
+    ("us-west-2", "美西 · 俄勒冈 (us-west-2)"),
+    ("ca-central-1", "加拿大 · 蒙特利尔 (ca-central-1)"),
+    ("eu-west-1", "欧洲 · 爱尔兰 (eu-west-1)"),
+    ("eu-west-2", "欧洲 · 伦敦 (eu-west-2)"),
+    ("eu-west-3", "欧洲 · 巴黎 (eu-west-3)"),
+    ("eu-central-1", "欧洲 · 法兰克福 (eu-central-1)"),
+    ("eu-north-1", "欧洲 · 斯德哥尔摩 (eu-north-1)"),
+    ("ap-northeast-1", "亚太 · 东京 (ap-northeast-1)"),
+    ("ap-northeast-2", "亚太 · 首尔 (ap-northeast-2)"),
+    ("ap-southeast-1", "亚太 · 新加坡 (ap-southeast-1)"),
+    ("ap-southeast-2", "亚太 · 悉尼 · 半额度 (ap-southeast-2)"),
+    ("ap-southeast-3", "亚太 · 雅加达 · 半额度 (ap-southeast-3)"),
+    ("ap-southeast-5", "亚太 · 马来西亚 · 半额度 (ap-southeast-5)"),
+    ("ap-south-1", "亚太 · 孟买 · 半额度 (ap-south-1)"),
+    ("ap-east-1", "亚太 · 香港 · 半额度 (ap-east-1)"),
+    ("sa-east-1", "南美 · 圣保罗 · 半额度 (sa-east-1)"),
+];
 /// `GetInstanceMetricData` 的桶粒度（秒）。AWS 原始发布粒度为 5 分钟，
 /// 请求 1 小时桶等价于把 5 分钟的 Sum 相加，不损失总量精度。
 const METRIC_PERIOD_SECS: i64 = 3600;
@@ -85,8 +107,8 @@ pub struct LightsailConfig {
     /// 需要监控的区域（`us-east-1` 等）。**必填**：
     /// 逐区域轮询会消耗 Workers 子请求配额，不能让用户无意间扫全量。
     pub regions: Vec<String>,
-    /// 新发现实例的默认阈值（字节）。0 = 不告警。
-    pub default_threshold_bytes: i64,
+    /// 新发现实例的默认阈值（十进制 GB）。0 = 不告警。
+    pub default_threshold_gb: f64,
     /// 用户手动维护「要监控哪些实例」。为空 = 监控所选区域内的全部实例。
     #[serde(default)]
     pub monitored_instances: Vec<String>,
@@ -111,14 +133,27 @@ impl LightsailConfig {
             .collect();
         monitored.sort();
         monitored.dedup();
+        let default_threshold_gb = if self.default_threshold_gb.is_finite() && self.default_threshold_gb > 0.0 {
+            self.default_threshold_gb
+        } else {
+            0.0
+        };
         Self {
             regions,
-            default_threshold_bytes: self.default_threshold_bytes.max(0),
+            default_threshold_gb,
             monitored_instances: monitored,
         }
     }
 
+    /// 默认阈值换算成字节（全项目统一十进制 GB）。
+    pub fn default_threshold_bytes(&self) -> i64 {
+        crate::view::gb_to_bytes(self.default_threshold_gb).unwrap_or(0)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if !self.default_threshold_gb.is_finite() || self.default_threshold_gb < 0.0 {
+            return Err("默认阈值必须是大于等于 0 的数字（GB）".into());
+        }
         let config = self.normalized();
         if config.regions.is_empty() {
             return Err("请至少选择一个需要监控的 AWS 区域".into());
@@ -501,7 +536,15 @@ impl LightsailClient {
         }
     }
 
-    /// 发起一次签名调用（失败重试 1 次，重试必重签）。
+    fn credential_secrets(&self) -> Vec<&str> {
+        let mut out = vec![self.access_key_id.as_str(), self.secret_access_key.as_str()];
+        if let Some(token) = self.session_token.as_deref() {
+            out.push(token);
+        }
+        out
+    }
+
+    /// 发起一次签名调用（可重试错误退避重试 1 次，重试必重签）。
     async fn call(
         &self,
         region: &str,
@@ -509,6 +552,7 @@ impl LightsailClient {
         body: &str,
     ) -> Result<Value, ProviderError> {
         let mut last_error: Option<ProviderError> = None;
+        let secrets = self.credential_secrets();
 
         for attempt in 0..MAX_ATTEMPTS {
             // 每次尝试都重新取时间并重签：SigV4 的有效期只有 ±5 分钟。
@@ -533,25 +577,19 @@ impl LightsailClient {
             let request = Request::new_with_init(&signed.url, &init)
                 .map_err(|e| ProviderError::Network(format!("构造请求失败：{e}")))?;
 
-            match crate::runtime::fetch_text(request, REQUEST_TIMEOUT_MS).await {
+            let err = match crate::runtime::fetch_text(request, REQUEST_TIMEOUT_MS).await {
                 Ok((status, text)) => match parse_response(status, &text, action) {
                     Ok(value) => return Ok(value),
-                    Err(err) => {
-                        let retryable = err.is_retryable();
-                        last_error = Some(sanitize_error(
-                            err,
-                            &[&self.access_key_id, &self.secret_access_key],
-                        ));
-                        if !retryable || attempt + 1 >= MAX_ATTEMPTS {
-                            break;
-                        }
-                    }
+                    Err(err) => sanitize_error(err, &secrets),
                 },
-                Err(message) => {
-                    last_error = Some(map_network_error(message));
-                    break; // 网络层失败不值得立刻重试，交给下一轮 Cron
-                }
+                Err(message) => sanitize_error(map_network_error(message), &secrets),
+            };
+            let retryable = err.is_retryable();
+            last_error = Some(err);
+            if !retryable || attempt + 1 >= MAX_ATTEMPTS {
+                break;
             }
+            worker::Delay::from(std::time::Duration::from_millis(250 * (attempt as u64 + 1))).await;
         }
 
         let error = last_error.unwrap_or(ProviderError::Network("未知调用失败".into()));
@@ -572,91 +610,107 @@ impl LightsailClient {
     // 身份
     // -----------------------------------------------------------------------
 
-    /// 校验凭据并返回 AWS 账号 ID。
-    ///
-    /// Lightsail 没有 `GetCallerIdentity`，但 `GetRegions` 是只读且不花
-    /// 额度的调用；从响应里拿不到账号 ID 时用区域可用性作为「凭据有效」证据。
-    /// 账号 ID 缺失不影响后续采集（只用于识别「换号」）。
     /// 取真实 AWS 账号 ID。
     ///
     /// Lightsail 的任何响应里都没有账号 ID，只能问 STS。
     /// `GetCallerIdentity` 是 AWS 明确**不需要任何 IAM 权限**就能调用的接口
     /// （策略里只给 `lightsail:*` 也能用），因此不会额外要求用户授权。
     pub async fn caller_identity(&self) -> Result<String, ProviderError> {
-        // STS 是全局服务，签名 region 固定 us-east-1；
-        // 用第一个配置区域只是为了给用户一个「凭据可用」的语义关联。
         const STS_REGION: &str = "us-east-1";
         const STS_HOST: &str = "sts.amazonaws.com";
         const STS_VERSION: &str = "2011-06-15";
 
         let body = format!("Action=GetCallerIdentity&Version={STS_VERSION}");
-        let amz_date = amz_date(self.now());
-        let mut headers: Vec<(String, String)> = vec![
-            (
-                "content-type".into(),
-                "application/x-www-form-urlencoded; charset=utf-8".into(),
-            ),
-            ("host".into(), STS_HOST.into()),
-            ("x-amz-date".into(), amz_date.clone()),
-        ];
-        if let Some(token) = &self.session_token {
-            headers.push(("x-amz-security-token".into(), token.clone()));
+        let secrets = self.credential_secrets();
+        let mut last_error: Option<ProviderError> = None;
+
+        for attempt in 0..MAX_ATTEMPTS {
+            let amz_date = amz_date(self.now());
+            let mut headers: Vec<(String, String)> = vec![
+                (
+                    "content-type".into(),
+                    "application/x-www-form-urlencoded; charset=utf-8".into(),
+                ),
+                ("host".into(), STS_HOST.into()),
+                ("x-amz-date".into(), amz_date.clone()),
+            ];
+            if let Some(token) = &self.session_token {
+                headers.push(("x-amz-security-token".into(), token.clone()));
+            }
+
+            let parts = sign_v4(
+                "POST",
+                "/",
+                "",
+                &headers,
+                body.as_bytes(),
+                &self.access_key_id,
+                &self.secret_access_key,
+                STS_REGION,
+                "sts",
+                &amz_date,
+            );
+            headers.push(("authorization".into(), parts.authorization));
+
+            let out_headers = Headers::new();
+            for (name, value) in &headers {
+                out_headers
+                    .set(name, value)
+                    .map_err(|_| ProviderError::Network(format!("请求头 {name} 非法")))?;
+            }
+
+            let mut init = RequestInit::new();
+            init.with_method(Method::Post)
+                .with_headers(out_headers)
+                .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&body)));
+            let request = Request::new_with_init(&format!("https://{STS_HOST}/"), &init)
+                .map_err(|e| ProviderError::Network(format!("构造 STS 请求失败：{e}")))?;
+
+            match crate::runtime::fetch_text(request, REQUEST_TIMEOUT_MS).await {
+                Ok((200, text)) => {
+                    // STS 默认返回 XML（query 协议）。只取 Account 一个字段就够，
+                    // 为它引入完整 XML 解析器不值得。
+                    let account = extract_xml_tag(&text, "Account")
+                        .ok_or_else(|| ProviderError::Parse("STS 响应缺少 Account 字段".into()))?;
+                    let account = account.trim();
+                    if account.is_empty() || !account.chars().all(|c| c.is_ascii_digit()) {
+                        return Err(ProviderError::Parse(format!(
+                            "STS Account 字段非法：{account}"
+                        )));
+                    }
+                    return Ok(format!("aws:{account}"));
+                }
+                Ok((status, text)) => {
+                    let snippet: String = text.chars().take(200).collect();
+                    let raw_err = if status == 429 || status >= 500 {
+                        ProviderError::Api {
+                            code: format!("HTTP{status}"),
+                            message: format!("STS GetCallerIdentity 暂时不可用：{snippet}"),
+                            http: status,
+                        }
+                    } else {
+                        ProviderError::Auth(format!("STS GetCallerIdentity 返回 {status}：{snippet}"))
+                    };
+                    let err = sanitize_error(raw_err, &secrets);
+                    let retryable = err.is_retryable();
+                    last_error = Some(err);
+                    if !retryable || attempt + 1 >= MAX_ATTEMPTS {
+                        break;
+                    }
+                }
+                Err(message) => {
+                    let err = sanitize_error(map_network_error(message), &secrets);
+                    let retryable = err.is_retryable();
+                    last_error = Some(err);
+                    if !retryable || attempt + 1 >= MAX_ATTEMPTS {
+                        break;
+                    }
+                }
+            }
+            worker::Delay::from(std::time::Duration::from_millis(250 * (attempt as u64 + 1))).await;
         }
 
-        let parts = sign_v4(
-            "POST",
-            "/",
-            "",
-            &headers,
-            body.as_bytes(),
-            &self.access_key_id,
-            &self.secret_access_key,
-            STS_REGION,
-            "sts",
-            &amz_date,
-        );
-        headers.push(("authorization".into(), parts.authorization));
-
-        let out_headers = Headers::new();
-        for (name, value) in &headers {
-            out_headers
-                .set(name, value)
-                .map_err(|_| ProviderError::Network(format!("请求头 {name} 非法")))?;
-        }
-
-        let mut init = RequestInit::new();
-        init.with_method(Method::Post)
-            .with_headers(out_headers)
-            .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&body)));
-        let request = Request::new_with_init(&format!("https://{STS_HOST}/"), &init)
-            .map_err(|e| ProviderError::Network(format!("构造 STS 请求失败：{e}")))?;
-
-        let (status, text) = crate::runtime::fetch_text(request, REQUEST_TIMEOUT_MS)
-            .await
-            .map_err(map_network_error)?;
-
-        if status != 200 {
-            let error = ProviderError::Auth(format!(
-                "STS GetCallerIdentity 返回 {status}：{}",
-                text.chars().take(200).collect::<String>()
-            ));
-            return Err(sanitize_error(
-                error,
-                &[&self.access_key_id, &self.secret_access_key],
-            ));
-        }
-
-        // STS 默认返回 XML（query 协议）。只取 Account 一个字段就够，
-        // 为它引入完整 XML 解析器不值得。
-        let account = extract_xml_tag(&text, "Account")
-            .ok_or_else(|| ProviderError::Parse("STS 响应缺少 Account 字段".into()))?;
-        let account = account.trim();
-        if account.is_empty() || !account.chars().all(|c| c.is_ascii_digit()) {
-            return Err(ProviderError::Parse(format!(
-                "STS Account 字段非法：{account}"
-            )));
-        }
-        Ok(format!("aws:{account}"))
+        Err(last_error.unwrap_or_else(|| ProviderError::Network("STS 调用失败".into())))
     }
 
     // -----------------------------------------------------------------------
@@ -788,38 +842,13 @@ impl LightsailClient {
         Ok(out)
     }
 
-    /// 读取区域内「实例名 → 静态 IP 名称」映射（含分页）。
-    async fn list_static_ips(
-        &self,
-        region: &str,
-    ) -> Result<std::collections::HashMap<String, String>, ProviderError> {
-        let mut map = std::collections::HashMap::new();
-        let mut page_token: Option<String> = None;
-        for _ in 0..10 {
-            let body = match &page_token {
-                Some(token) => json!({ "pageToken": token }).to_string(),
-                None => "{}".to_string(),
-            };
-            let value = self.call(region, "GetStaticIps", &body).await?;
-            map.extend(parse_static_ips(&value));
-            match value.get("nextPageToken").and_then(Value::as_str) {
-                Some(token) if !token.is_empty() && Some(token) != page_token.as_deref() => {
-                    page_token = Some(token.to_string());
-                }
-                _ => break,
-            }
-        }
-        Ok(map)
-    }
-
     /// 更换公网 IP：分配新静态 IP → 解绑旧 → 绑定新 → 释放旧。
     ///
     /// **顺序不能变**：先分配再解绑，否则中间会出现实例没有公网 IP 的窗口。
     ///
-    /// 失败必须回滚：新分配的静态 IP 不绑定也会**继续计费**，留在那里就是
-    /// 一笔持续漏钱。所以任何一步失败都要把新 IP 释放掉。释放旧 IP 失败
-    /// 则只告警不中断 —— 旧 IP 已经解绑，实例是通的，为它让整个操作失败
-    /// 反而更糟。
+    /// 失败必须回滚：新分配的静态 IP 不绑定也会**继续计费**，所以任何一步失败
+    /// 都要释放新 IP，并在旧静态 IP 已被解绑的情况下尝试重新绑回旧 IP。
+    /// 释放旧 IP 失败则只告警不中断，但必须通过 `release_warning` 告知用户。
     pub async fn rotate_ip(
         &self,
         instance_key: &str,
@@ -828,17 +857,15 @@ impl LightsailClient {
         // 发往 AWS 的一律是真实 instanceName；带区域前缀的 key 只用于本库主键
         let (_, instance_name) = split_key(instance_key);
 
-        // 旧静态 IP 的名称**按需实时查**：巡检期不再采集它（省一次子请求），
-        // 所以这里不能依赖调用方传入 —— 库里的值可能是空的或过期的。
+        // 旧静态 IP 的名称按需实时查；查询失败必须中止，避免盲目分配导致旧静态 IP 孤儿计费。
         let old_static_ip_name = self
             .list_all_static_ips(region)
-            .await
-            .unwrap_or_default()
+            .await?
             .into_iter()
             .find(|item| item.attached_to.as_deref() == Some(instance_name))
             .map(|item| item.name);
 
-        // 读当前状态：pending 的实例换 IP 会失败，提前给出明确原因
+        // 读当前状态：过渡态或已终止实例不允许换 IP
         let current = self
             .call(
                 region,
@@ -851,9 +878,15 @@ impl LightsailClient {
             .get("state")
             .and_then(|s| s.get("name"))
             .and_then(Value::as_str)
-            .unwrap_or("");
-        if state.eq_ignore_ascii_case("pending") {
-            return Err(ProviderError::Busy("实例正在启动中，请稍后再试".to_string()));
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            state.as_str(),
+            "pending" | "starting" | "stopping" | "shutting-down" | "terminated"
+        ) {
+            return Err(ProviderError::Busy(format!(
+                "实例当前状态为 {state}，请等待状态稳定后再换 IP"
+            )));
         }
         let old_ip = instance
             .get("publicIpAddress")
@@ -861,49 +894,75 @@ impl LightsailClient {
             .filter(|ip| !ip.is_empty())
             .map(str::to_string);
 
-        // 名称要唯一且合法：光帆静态 IP 名只允许字母数字、连字符、下划线，
-        // **不能含冒号** —— 所以必须用剥离区域前缀后的真实实例名。
-        let new_name = format!("{instance_name}-sip-{}", self.now() / 1000);
+        // 名称要唯一且合法（≤255 字符，不含冒号）
+        let ts = self.now() / 1000;
+        let suffix = format!("-sip-{ts}");
+        let max_prefix = 255usize.saturating_sub(suffix.len());
+        let prefix: String = instance_name.chars().take(max_prefix).collect();
+        let new_name = format!("{prefix}{suffix}");
 
         // 分配失败时还没有任何资源被创建，无需回滚
         self.call(region, "AllocateStaticIp", &json!({ "staticIpName": new_name }).to_string())
             .await?;
 
-        // 此后任何失败都要释放新 IP
+        let mut detached_old = false;
         let result = self
             .rotate_after_allocate(
                 region,
                 instance_name,
                 &new_name,
                 old_static_ip_name.as_deref(),
+                &mut detached_old,
             )
             .await;
-        if result.is_err()
-            && let Err(cleanup) = self
+
+        if result.is_err() {
+            if let Err(cleanup) = self
                 .call(
                     region,
                     "ReleaseStaticIp",
                     &json!({ "staticIpName": new_name }).to_string(),
                 )
                 .await
-        {
-            // 回滚也失败：只能记日志提醒人工处理，否则用户永远不知道
-            // 有一个计费中的静态 IP 悬在那里。
-            log_error!(
-                "{}",
-                json!({
-                    "event": "static_ip_rollback_failed",
-                    "static_ip_name": new_name,
-                    "error": cleanup.to_string(),
-                })
-            );
+            {
+                log_error!(
+                    "{}",
+                    json!({
+                        "event": "static_ip_rollback_failed",
+                        "static_ip_name": new_name,
+                        "error": cleanup.to_string(),
+                    })
+                );
+            }
+            // 若旧静态 IP 已解绑但新 IP 绑定失败，尽力把旧 IP 绑回避免孤儿计费与断网
+            if detached_old
+                && let Some(old) = old_static_ip_name.as_deref().filter(|s| !s.is_empty())
+                && let Err(reattach) = self
+                    .call(
+                        region,
+                        "AttachStaticIp",
+                        &json!({ "staticIpName": old, "instanceName": instance_name }).to_string(),
+                    )
+                    .await
+            {
+                log_error!(
+                    "{}",
+                    json!({
+                        "event": "static_ip_reattach_rollback_failed",
+                        "static_ip_name": old,
+                        "instance": instance_name,
+                        "error": reattach.to_string(),
+                    })
+                );
+            }
         }
 
-        let new_ip = result?;
+        let (new_ip, release_warning) = result?;
         Ok(RotatedIp {
             old_ip,
             new_ip,
             static_ip_name: new_name,
+            release_warning,
         })
     }
 
@@ -914,10 +973,12 @@ impl LightsailClient {
         instance_name: &str,
         new_name: &str,
         old_static_ip_name: Option<&str>,
-    ) -> Result<Option<String>, ProviderError> {
+        detached_old: &mut bool,
+    ) -> Result<(Option<String>, Option<String>), ProviderError> {
         if let Some(old) = old_static_ip_name.filter(|name| !name.is_empty()) {
             self.call(region, "DetachStaticIp", &json!({ "staticIpName": old }).to_string())
                 .await?;
+            *detached_old = true;
         }
         self.call(
             region,
@@ -926,24 +987,25 @@ impl LightsailClient {
         )
         .await?;
 
-        // 释放旧 IP 失败不影响成败：实例已经用上新 IP，旧地址只是继续计费。
+        // 释放旧 IP 失败不影响成败：实例已经用上新 IP，但必须显式提醒用户手动释放。
+        let mut release_warning = None;
         if let Some(old) = old_static_ip_name.filter(|name| !name.is_empty())
             && let Err(err) = self
                 .call(region, "ReleaseStaticIp", &json!({ "staticIpName": old }).to_string())
                 .await
         {
+            let msg = err.short();
             log_warn!(
                 "{}",
                 json!({
                     "event": "static_ip_release_failed",
                     "static_ip_name": old,
-                    "error": err.to_string(),
+                    "error": msg,
                 })
             );
+            release_warning = Some(format!("旧静态 IP「{old}」释放失败，仍在计费，请手动处理（{msg}）"));
         }
 
-        // 绑定后实例的 publicIpAddress 未必立即刷新，读不到就返回 None，
-        // 由采集器下一轮补上 —— 绝不能在这里编一个旧值充数。
         let refreshed = self
             .call(
                 region,
@@ -952,36 +1014,27 @@ impl LightsailClient {
             )
             .await
             .ok();
-        Ok(refreshed
+        let new_ip = refreshed
             .as_ref()
             .and_then(|value| value.get("instance"))
             .and_then(|instance| instance.get("publicIpAddress"))
             .and_then(Value::as_str)
             .filter(|ip| !ip.is_empty())
-            .map(str::to_string))
+            .map(str::to_string);
+        Ok((new_ip, release_warning))
     }
 
     /// 删除实例并释放它关联的静态 IP。
     ///
-    /// **顺序至关重要**：先删实例，再释放静态 IP。反过来的话实例还挂着
-    /// 那个地址，AWS 会拒绝释放（`InvalidInputException`）。
-    ///
-    /// 关联判定不能只看 `attachedTo`：删实例后 AWS 会自动解绑，那时
-    /// `attachedTo` 已经为空，靠它就找不到要释放的地址了。所以要在**删除前**
-    /// 先记录，并且额外按命名前缀兜底 —— 换 IP 生成的名称是
-    /// `<实例名>-sip-<时间戳>`，即使绑定关系丢了也能认出来。
-    ///
-    /// 释放失败只告警不中断：实例已经删掉，为一个残留的静态 IP 让整个操作
-    /// 失败会让用户重试删除一个不存在的实例。已不存在的地址视为成功。
+    /// **顺序至关重要**：先查询静态 IP（失败则中止，避免静默留下孤儿计费）→
+    /// 删除实例 → 释放静态 IP。
     pub async fn delete_instance(
         &self,
         instance_key: &str,
         region: &str,
     ) -> Result<DeleteOutcome, ProviderError> {
         let (_, instance_name) = split_key(instance_key);
-        // 删除前记录关联的静态 IP —— 删除后 AWS 会自动解绑，
-        // 那时再查 `attachedTo` 就找不到它们了。
-        let all_static_ips = self.list_all_static_ips(region).await.unwrap_or_default();
+        let all_static_ips = self.list_all_static_ips(region).await?;
         let related = related_static_ips(&all_static_ips, instance_name);
 
         self.call(
@@ -1133,13 +1186,22 @@ impl LightsailClient {
         let day_start = now_secs.div_euclid(86_400) * 86_400;
         let period_start_secs = period.start_ms / 1000;
         let start = if full_month {
-            // 账本没覆盖月初（月中新加的实例、长时间断采）：整月拉取。
-            // 当月最多 744 个小时点，远低于 AWS 单次 1440 点上限，
-            // 且仍然是一次请求 —— 不增加子请求数。
             period_start_secs
         } else {
             (day_start - WINDOW_HOURS * 3600).max(period_start_secs)
         };
+        // UTC 每月 1 日 00:00:00 整点时 end == start，AWS 要求 startTime < endTime
+        if end <= start {
+            return Ok(UsageReading {
+                scope: QuotaScope::Instance,
+                subject: instance.key.clone(),
+                period: period.key.clone(),
+                in_bytes: 0,
+                out_bytes: 0,
+                quota_bytes: instance.monthly_quota_bytes,
+                ledger: Some(Vec::new()),
+            });
+        }
 
         let (in_result, out_result) = crate::runtime::join2(
             self.metric_series(&instance.region, instance_name, "NetworkIn", start, end),
@@ -1255,12 +1317,8 @@ fn sum_points(points: &[MetricPoint], day: &str) -> i64 {
 
 /// 解析 `GetInstanceMetricData` 响应。
 ///
-/// AWS Lightsail 的 JSON 1.1 响应把统计值**平铺**在数据点上：
-/// `{"metricName":"NetworkIn","metricData":[{"timestamp":<number 或 ISO 字符串>,
-/// "unit":"Bytes","sum":123.0,"average":..,"maximum":..,"minimum":..}]}`
-///
-/// 早期文档与部分 SDK 包装层用过嵌套的 `statistics.Sum`，这里一并兼容 ——
-/// 读错字段会静默得到 0 用量，熔断永远不会触发，所以两种都认。
+/// AWS Lightsail JSON 1.1 把统计值平铺在每个数据点上：
+/// `{"metricName":"NetworkOut","metricData":[{"timestamp":...,"unit":"Bytes","sum":123.0}]}`。
 fn parse_metric_points(value: &Value) -> Vec<MetricPoint> {
     let Some(items) = value.get("metricData").and_then(Value::as_array) else {
         return Vec::new();
@@ -1269,12 +1327,7 @@ fn parse_metric_points(value: &Value) -> Vec<MetricPoint> {
         .iter()
         .filter_map(|item| {
             let timestamp = parse_timestamp(item.get("timestamp")?)?;
-            let sum = item
-                .get("statistics")
-                .and_then(|s| s.get("Sum"))
-                .and_then(value_as_f64)
-                .or_else(|| item.get("sum").and_then(value_as_f64))
-                .unwrap_or(0.0);
+            let sum = item.get("sum").and_then(value_as_f64).unwrap_or(0.0);
             Some(MetricPoint { timestamp, sum })
         })
         .collect()
@@ -1364,12 +1417,8 @@ fn parse_instance(item: &Value, fallback_region: &str) -> Option<InstanceDescrip
         bundle_id,
         monthly_quota_bytes,
         status: parse_status(state),
-        // Lightsail 的公网 IPv4 字段是 `publicIpAddress`。
-        // `ipv4Address` 是早期文档与部分 SDK 包装层用的名字，这里两者都认，
-        // 避免凭一个来源就把自己钉死在可能不存在的字段上。
         public_ip: item
             .get("publicIpAddress")
-            .or_else(|| item.get("ipv4Address"))
             .and_then(Value::as_str)
             .filter(|ip| !ip.is_empty())
             .map(str::to_string),
@@ -1381,13 +1430,10 @@ fn parse_instance(item: &Value, fallback_region: &str) -> Option<InstanceDescrip
             .map(str::to_string),
         // 光帆没有抢占式实例
         spot: false,
-        // 巡检期只用 `GetInstances` 自带的 `isStaticIp`，不再为它多发一次请求。
-        // 静态 IP 的**名称**在巡检期用不到（换 IP / 删实例时按需实时查）。
         static_ip: item
             .get("isStaticIp")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        static_ip_name: None,
     })
 }
 
@@ -1435,7 +1481,8 @@ pub fn related_static_ips(items: &[StaticIp], instance_name: &str) -> Vec<String
             continue;
         }
         let is_ours = item.name.starts_with(&format!("{instance_name}-sip-"))
-            || item.name.starts_with(&format!("{instance_name}-ip"));
+            || item.name == format!("{instance_name}-ip")
+            || item.name.starts_with(&format!("{instance_name}-ip-"));
         if is_ours && !related.contains(&item.name) {
             related.push(item.name.clone());
         }
@@ -1443,32 +1490,6 @@ pub fn related_static_ips(items: &[StaticIp], instance_name: &str) -> Vec<String
     related.sort();
     related.dedup();
     related
-}
-
-/// 解析 `GetStaticIps` 响应，返回「实例名 → 静态 IP 名称」映射。
-///
-/// 只收 `isAttached` 的条目：未绑定的静态 IP 虽然在计费，但不属于任何实例。
-fn parse_static_ips(value: &Value) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
-    let Some(items) = value.get("staticIps").and_then(Value::as_array) else {
-        return map;
-    };
-    for item in items {
-        let attached = item.get("isAttached").and_then(Value::as_bool).unwrap_or(false);
-        if !attached {
-            continue;
-        }
-        let (Some(instance), Some(name)) = (
-            item.get("attachedTo").and_then(Value::as_str),
-            item.get("name").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        if !instance.is_empty() && !name.is_empty() {
-            map.insert(instance.to_string(), name.to_string());
-        }
-    }
-    map
 }
 
 /// 读取 `networking.monthlyTransfer.gbPerMonthAllocated`（GB）并换算成字节。
@@ -1596,7 +1617,10 @@ fn sanitize_error(mut error: ProviderError, credentials: &[&str]) -> ProviderErr
             *code = "unavailable".into();
         }
     }
-    if let ProviderError::Parse(message) | ProviderError::Network(message) = &mut error {
+    if let ProviderError::Parse(message)
+        | ProviderError::Network(message)
+        | ProviderError::Auth(message) = &mut error
+    {
         clean(message, credentials);
     }
     error
@@ -1938,28 +1962,13 @@ mod tests {
         assert_eq!(points[2].sum, 0.0, "缺少 sum 时按 0 计");
     }
 
-    /// 早期文档与部分 SDK 包装层用嵌套的 `statistics.Sum`，必须继续兼容。
-    fn parse_metric_points_still_accepts_nested_statistics() {
-        let value = json!({
-            "metricName": "NetworkOut",
-            "metricData": [
-                { "timestamp": 1_796_860_800i64, "unit": "Bytes", "statistics": { "Sum": 1024.0 } },
-                { "timestamp": "2026-12-10T01:00:00Z", "statistics": { "Sum": 2048 } }
-            ]
-        });
-        let points = parse_metric_points(&value);
-        assert_eq!(points.len(), 2);
-        assert_eq!(points[0].sum, 1024.0);
-        assert_eq!(points[1].sum, 2048.0);
-    }
-
     #[test]
     fn parse_metric_points_handles_empty_and_garbage() {
         assert!(parse_metric_points(&json!({})).is_empty());
         assert!(parse_metric_points(&json!({ "metricData": [] })).is_empty());
         // 无法解析时间戳的点被丢弃，不污染求和
         let points = parse_metric_points(&json!({
-            "metricData": [{ "timestamp": "not-a-date", "statistics": { "Sum": 5 } }]
+            "metricData": [{ "timestamp": "not-a-date", "sum": 5 }]
         }));
         assert!(points.is_empty());
     }
@@ -2048,6 +2057,7 @@ mod tests {
         assert_eq!(backfill_days(true, period.start_ms, &period), 0);
     }
 
+    #[test]
     fn lookback_window_covers_a_week() {
         assert_eq!(WINDOW_HOURS, 24 * 7, "窗口应覆盖 7 个整日以补采漏掉的日期");
         // 7 天 = 168 个小时点，远低于 AWS 单次 1440 点的上限，
@@ -2138,59 +2148,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_static_ips_only_keeps_attached() {
-        let value = json!({
-            "staticIps": [
-                { "name": "web-sip", "isAttached": true, "attachedTo": "web-1", "ipAddress": "54.0.0.1" },
-                // 未绑定的静态 IP 仍在计费，但不属于任何实例
-                { "name": "idle-sip", "isAttached": false, "attachedTo": null, "ipAddress": "54.0.0.2" },
-                // 缺字段的脏数据不能让它 panic
-                { "name": "broken" },
-                { "isAttached": true, "attachedTo": "web-2" }
-            ]
-        });
-        let map = parse_static_ips(&value);
-        assert_eq!(map.len(), 1);
-        assert_eq!(map.get("web-1").map(String::as_str), Some("web-sip"));
-        assert!(!map.contains_key("web-2"), "缺 name 的条目应被跳过");
-    }
-
-    #[test]
-    fn parse_static_ips_tolerates_missing_array() {
-        assert!(parse_static_ips(&json!({})).is_empty());
-        assert!(parse_static_ips(&json!({ "staticIps": null })).is_empty());
-    }
-
-    #[test]
-    /// 巡检期只认 `GetInstances` 自带的 `isStaticIp`，
-    /// 静态 IP 名称在巡检期不填（换 IP / 删实例时按需实时查）。
     fn parse_instance_reads_static_ip_flag_from_instances_response() {
         let with_flag = json!({
             "name": "web-1", "state": { "name": "running" }, "isStaticIp": true
         });
         let instance = parse_instance(&with_flag, "us-east-1").unwrap();
         assert!(instance.static_ip, "isStaticIp=true 应被识别");
-        assert!(
-            instance.static_ip_name.is_none(),
-            "巡检期不查名称，避免多一次子请求"
-        );
 
         let without = json!({ "name": "web-2", "state": { "name": "running" } });
         let instance = parse_instance(&without, "us-east-1").unwrap();
         assert!(!instance.static_ip, "缺字段时按动态 IP 处理");
-    }
-
-    #[test]
-    fn parse_instance_accepts_legacy_ipv4_field() {
-        // 个别 SDK 包装层仍返回 `ipv4Address`，不能因此丢掉公网 IP
-        let item = json!({
-            "name": "legacy",
-            "state": { "name": "running" },
-            "location": { "regionName": "us-east-1" },
-            "ipv4Address": "54.0.0.9"
-        });
-        let instance = parse_instance(&item, "us-east-1").unwrap();
-        assert_eq!(instance.public_ip.as_deref(), Some("54.0.0.9"));
     }
 
     #[test]
@@ -2334,12 +2301,7 @@ mod tests {
         assert!(normalized.validate().is_ok());
     }
 
-    #[test]
-    /// 前缀兜底的边界：已绑定在别的实例上的静态 IP 绝不能被释放。
-    ///
-    /// 命名规律只是启发式 —— 一台真实在用的实例如果恰好叫 `web-1`，
-    /// 它的静态 IP `web-1-ip` 会被 `web` 的前缀匹配撞上。释放它会让
-    /// 那台实例直接失去公网地址。
+    /// 前缀兜底的边界：已绑定在别的实例上、或仅字母前缀重叠（如 `web-ipsec`）的静态 IP 绝不能被释放。
     #[test]
     fn delete_prefix_fallback_skips_ips_attached_elsewhere() {
         let items = vec![
@@ -2352,6 +2314,11 @@ mod tests {
                 name: "web-ip".into(),
                 ip_address: "52.1.0.2".into(),
                 attached_to: Some("web-1".into()), // 别人的，不能动
+            },
+            StaticIp {
+                name: "web-ipsec".into(),
+                ip_address: "52.1.0.4".into(),
+                attached_to: None, // 不是 -ip 或 -ip- 结尾，不能误删
             },
             StaticIp {
                 name: "web-other-sip-1".into(),

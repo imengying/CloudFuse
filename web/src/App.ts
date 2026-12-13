@@ -5,49 +5,69 @@
  *
  *   app-shell
  *   ├ topbar        品牌 · 刷新/设置/日志/设备/退出
- *   ├ metric-strip  汇总（账号数 / 最长配额占用 / 超限数）
+ *   ├ metric-strip  汇总（账号数 / 运行实例 / 本账期用量 / 超限数）
  *   ├ error-banner  概览失败提示
  *   └ account-grid  账号卡片
  *
- * 渲染策略：外壳构建一次，各区块按 `update(state)` 增量刷新，
- * 避免轮询时重建整棵树（会丢失滚动位置与焦点）。
+ * 渲染策略：外壳构建一次，各区块按 `updateShell(state)` 增量刷新，
+ * 且仅在概览数据/加载/错误状态变化时重建卡片，避免 Toast 提示打断用户
+ * 正在展开的 IP 或按钮焦点。
  */
 
-import { api, type AccountOverview, type OverviewSummary } from '@/api/client'
+import {
+  api,
+  onUnauthorized,
+  type AccountOverview,
+  type OverviewResponse,
+  type OverviewSummary,
+} from '@/api/client'
 import type { AppState } from '@/lib/store'
 import { clearToasts, store, toast } from '@/lib/store'
-import { el, iconSvg, iconButton } from '@/lib/dom'
+import { el, iconButton, iconSvg } from '@/lib/dom'
 import { icons, type IconNode } from '@/lib/icons'
-import { bootstrap, loadOverview, logout, refreshAll, reportError, runJob } from '@/lib/actions'
+import {
+  bootstrap,
+  handleUnauthorized,
+  loadOverview,
+  logout,
+  refreshAll,
+  reportError,
+  runJob,
+} from '@/lib/actions'
 import { currentTheme, THEME_EVENT, toggleTheme } from '@/lib/theme'
 import { accountCard, type AccountCardHandlers } from '@/components/AccountCard'
 import { openCreateAccount, openEditAccount } from '@/components/AccountForm'
 import { openQuotaEditor } from '@/components/QuotaEditor'
 import { openScheduleEditor } from '@/components/ScheduleEditor'
-import { openHistory } from '@/components/HistoryModal'
 import { openSettings } from '@/components/SettingsModal'
 import { openLogs } from '@/components/LogPanel'
 import { openDevices } from '@/components/SessionDevices'
 import { renderLogin } from '@/components/LoginModal'
 import { renderToasts } from '@/components/ToastStack'
-import { onUnauthorized } from '@/api/client'
-import { handleUnauthorized } from '@/lib/actions'
 
 const POLL_MS = 60_000
 
 export class App {
   private readonly root: HTMLElement
+  private readonly toastRoot: HTMLElement
   private grid: HTMLElement | null = null
   private metricStrip: HTMLElement | null = null
   private errorBanner: HTMLElement | null = null
-  private toasts: HTMLElement | null = null
+  private refreshButton: HTMLButtonElement | null = null
   private pollTimer: number | null = null
+  private logoutConfirmTimer: number | null = null
+  private cleanupThemeListener: (() => void) | null = null
+  private cleanupLogin: (() => void) | null = null
   private lastPhase: AppState['phase'] | null = null
+  private lastLoginSiteKey = ''
+  private lastOverview: OverviewResponse | null = null
+  private lastOverviewLoading = false
+  private lastOverviewError = ''
 
   private readonly handlers: AccountCardHandlers = {
     onEdit: (account) => this.editAccount(account),
     onQuotaEdit: (account, quota) => {
-      const settings = store.get().settings
+      const settings = this.requireSettings()
       if (!settings) return
       openQuotaEditor(account, quota, settings, () => void loadOverview())
     },
@@ -57,7 +77,7 @@ export class App {
       void this.deleteInstance(account, instanceKey),
     onSchedule: (account, instanceKey) => {
       const instance = account.instances.find((item) => item.key === instanceKey)
-      const settings = store.get().settings
+      const settings = this.requireSettings()
       if (!instance || !settings) return
       openScheduleEditor(account, instance, settings.timezone, () => void loadOverview())
     },
@@ -66,6 +86,8 @@ export class App {
 
   constructor(root: HTMLElement) {
     this.root = root
+    this.toastRoot = el('div', { class: 'toast-stack' })
+    document.body.append(this.toastRoot)
     onUnauthorized(handleUnauthorized)
     store.subscribe((state) => this.onStateChange(state))
   }
@@ -74,12 +96,11 @@ export class App {
     this.lastPhase = store.get().phase
     this.switchPhase(store.get())
     void bootstrap()
-    this.schedulePoll()
 
     document.addEventListener('visibilitychange', () => {
       if (this.pollTimer !== null) window.clearTimeout(this.pollTimer)
       this.pollTimer = null
-      if (!document.hidden) void this.poll()
+      if (!document.hidden && store.get().phase === 'ready') void this.poll()
     })
     window.addEventListener('beforeunload', () => {
       if (this.pollTimer !== null) window.clearTimeout(this.pollTimer)
@@ -90,7 +111,7 @@ export class App {
   private schedulePoll(): void {
     if (this.pollTimer !== null) window.clearTimeout(this.pollTimer)
     this.pollTimer = null
-    if (document.hidden) return
+    if (document.hidden || store.get().phase !== 'ready') return
     this.pollTimer = window.setTimeout(() => {
       this.pollTimer = null
       void this.poll()
@@ -112,8 +133,13 @@ export class App {
       this.switchPhase(state)
     } else if (state.phase === 'ready') {
       this.updateShell(state)
+    } else if (state.phase === 'unauthenticated') {
+      const nextSiteKey = state.session?.turnstile_site_key ?? ''
+      if (nextSiteKey !== this.lastLoginSiteKey) {
+        this.switchPhase(state)
+      }
     }
-    if (this.toasts) renderToasts(this.toasts, [...state.toasts])
+    renderToasts(this.toastRoot, [...state.toasts])
   }
 
   private switchPhase(state: Readonly<AppState>): void {
@@ -123,10 +149,12 @@ export class App {
       return
     }
     if (state.phase === 'unauthenticated') {
-      renderLogin(this.root, state.session?.turnstile_site_key ?? '')
+      this.lastLoginSiteKey = state.session?.turnstile_site_key ?? ''
+      this.cleanupLogin = renderLogin(this.root, this.lastLoginSiteKey, state.bootError)
       return
     }
     this.renderShell(state)
+    this.schedulePoll()
   }
 
   // -------------------------------------------------------------------------
@@ -134,14 +162,12 @@ export class App {
   // -------------------------------------------------------------------------
 
   private renderShell(state: Readonly<AppState>): void {
-    const toasts = el('div', { class: 'toast-stack' })
-    this.toasts = toasts
-
     const refreshButton = iconButton({
       label: '刷新全部',
       icon: icons.refresh,
       onClick: () => void refreshAll(),
     })
+    this.refreshButton = refreshButton
 
     const themeButton = iconButton({
       label: '切换主题',
@@ -152,9 +178,38 @@ export class App {
         if (icon) icon.replaceWith(iconSvg(next === 'dark' ? icons.sun : icons.moon, 18))
       },
     })
-    window.addEventListener(THEME_EVENT, () => {
+    const onThemeChange = (): void => {
       const icon = themeButton.querySelector('svg')
       if (icon) icon.replaceWith(iconSvg(currentTheme() === 'dark' ? icons.sun : icons.moon, 18))
+    }
+    window.addEventListener(THEME_EVENT, onThemeChange)
+    this.cleanupThemeListener = () => window.removeEventListener(THEME_EVENT, onThemeChange)
+
+    let armedLogout = false
+    const logoutButton = iconButton({
+      label: '退出登录',
+      icon: icons.logout,
+      onClick: () => {
+        if (!armedLogout) {
+          armedLogout = true
+          logoutButton.classList.add('icon-button--danger')
+          logoutButton.setAttribute('data-tip', '再次点击确认退出')
+          logoutButton.setAttribute('aria-label', '再次点击确认退出')
+          if (this.logoutConfirmTimer !== null) window.clearTimeout(this.logoutConfirmTimer)
+          this.logoutConfirmTimer = window.setTimeout(() => {
+            armedLogout = false
+            logoutButton.classList.remove('icon-button--danger')
+            logoutButton.setAttribute('data-tip', '退出登录')
+            logoutButton.setAttribute('aria-label', '退出登录')
+            this.logoutConfirmTimer = null
+          }, 4000)
+          return
+        }
+        if (this.logoutConfirmTimer !== null) window.clearTimeout(this.logoutConfirmTimer)
+        this.logoutConfirmTimer = null
+        armedLogout = false
+        void logout()
+      },
     })
 
     const metrics = el('div', { class: 'metric-strip' })
@@ -174,7 +229,6 @@ export class App {
         el(
           'div',
           { class: 'brand' },
-          // 标志与 favicon 是同一份 SVG：改一处不会两边不一致
           el('img', {
             class: 'brand-mark',
             src: '/favicon.svg',
@@ -194,7 +248,7 @@ export class App {
           iconButton({ label: '日志', icon: icons.activity, onClick: openLogs }),
           iconButton({ label: '登录设备', icon: icons.devices, onClick: openDevices }),
           themeButton,
-          iconButton({ label: '退出登录', icon: icons.logout, onClick: () => void logout() }),
+          logoutButton,
         ),
       ),
       metrics,
@@ -204,41 +258,68 @@ export class App {
         'button',
         {
           class: 'fab',
+          type: 'button',
           'aria-label': '添加账号',
+          'data-tip': '添加云账号',
           on: { click: () => this.createAccount() },
         },
         iconSvg(icons.plus, 20),
       ),
-      toasts,
     )
     this.root.replaceChildren(shell)
-    this.updateShell(state)
+    this.updateShell(state, true)
   }
 
-  private updateShell(state: Readonly<AppState>): void {
+  private updateShell(state: Readonly<AppState>, force = false): void {
     if (!this.grid || !this.metricStrip || !this.errorBanner) return
-    const overview = state.overview
+
+    if (this.refreshButton) {
+      const busy = state.refreshingAll || state.overviewLoading
+      this.refreshButton.disabled = busy
+      this.refreshButton.classList.toggle('is-spinning', busy)
+    }
+
+    const overviewChanged =
+      force ||
+      state.overview !== this.lastOverview ||
+      state.overviewLoading !== this.lastOverviewLoading ||
+      state.overviewError !== this.lastOverviewError
+
+    if (!overviewChanged) return
+
+    const overviewDataChanged = force || state.overview !== this.lastOverview
+    this.lastOverview = state.overview
+    this.lastOverviewLoading = state.overviewLoading
+    this.lastOverviewError = state.overviewError
 
     if (state.overviewError) {
       this.errorBanner.hidden = false
       this.errorBanner.replaceChildren(
         el('span', { text: `加载失败：${state.overviewError}` }),
-        el('button', { class: 'button button--ghost button--small', text: '重试', on: { click: () => void loadOverview() } }),
+        el('button', {
+          class: 'button button--ghost button--small',
+          type: 'button',
+          text: '重试',
+          on: { click: () => void loadOverview() },
+        }),
       )
     } else {
       this.errorBanner.hidden = true
     }
 
+    const overview = state.overview
     if (!overview) {
       if (!state.overviewLoading) {
-        this.grid.replaceChildren(el('p', { class: 'empty-hint', text: '还没有云账号。点击右下角按钮开始。' }))
+        this.grid.replaceChildren(
+          el('p', { class: 'empty-hint', text: '还没有云账号。点击右下角按钮开始。' }),
+        )
       }
       return
     }
 
-    this.metricStrip.replaceChildren(
-      ...metricCells(overview.summary, state.overviewLoading),
-    )
+    this.metricStrip.replaceChildren(...metricCells(overview.summary, state.overviewLoading))
+
+    if (!overviewDataChanged) return
 
     if (overview.accounts.length === 0) {
       this.grid.replaceChildren(
@@ -254,10 +335,19 @@ export class App {
   private teardown(): void {
     if (this.pollTimer !== null) window.clearTimeout(this.pollTimer)
     this.pollTimer = null
+    if (this.logoutConfirmTimer !== null) window.clearTimeout(this.logoutConfirmTimer)
+    this.logoutConfirmTimer = null
+    this.cleanupThemeListener?.()
+    this.cleanupThemeListener = null
+    this.cleanupLogin?.()
+    this.cleanupLogin = null
     this.grid = null
     this.metricStrip = null
     this.errorBanner = null
-    this.toasts = null
+    this.refreshButton = null
+    this.lastOverview = null
+    this.lastOverviewLoading = false
+    this.lastOverviewError = ''
     this.root.replaceChildren()
   }
 
@@ -310,7 +400,7 @@ export class App {
   ): Promise<void> {
     try {
       const submitted = await api.power(account.id, instanceKey, action)
-      await runJob(submitted, action === 'start' ? '已提交开机' : '已提交停机')
+      await runJob(submitted, action === 'start' ? '开机成功' : '停机成功')
     } catch (error) {
       reportError(error, '操作失败')
     }
@@ -335,7 +425,7 @@ export class App {
     if (!confirmed) return
     try {
       const submitted = await api.rotateIp(account.id, instanceKey)
-      await runJob(submitted, '已提交换 IP')
+      await runJob(submitted, '换 IP 完成')
     } catch (error) {
       reportError(error, '换 IP 失败')
     }
@@ -356,13 +446,10 @@ export class App {
     const confirmed = window.confirm(
       `确定要删除实例「${name}」吗？\n\n` +
         '这台实例会被永久销毁，数据无法恢复。\n' +
-        (instance?.static_ip
-          ? '它绑定的静态 IP 会一并释放。\n'
-          : '') +
+        (instance?.static_ip ? '它绑定的静态 IP 会一并释放。\n' : '') +
         (instance?.public_ip ? `\n当前公网 IP：${instance.public_ip}` : ''),
     )
     if (!confirmed) return
-    // 二次确认：输入实例名
     const typed = window.prompt(`请输入实例名「${name}」以确认删除：`)
     if (typed?.trim() !== name) {
       toast('实例名不一致，已取消删除', 'warn')
@@ -370,7 +457,7 @@ export class App {
     }
     try {
       const submitted = await api.deleteInstance(account.id, instanceKey)
-      await runJob(submitted, '已提交删除')
+      await runJob(submitted, '实例已删除')
     } catch (error) {
       reportError(error, '删除实例失败')
     }
@@ -379,16 +466,10 @@ export class App {
   private openSettings(): void {
     const settings = this.requireSettings()
     if (!settings) return
-    openSettings(
-      settings,
-      () => void loadOverview(),
-      openDevices,
-      openLogs,
-    )
+    openSettings(settings, () => void loadOverview(), openDevices, openLogs)
   }
 }
 
-/** 顶部汇总：账号数 / 最高占用 / 超限数。 */
 /**
  * 顶栏四格汇总。
  *
@@ -426,7 +507,11 @@ function metricCells(summary: OverviewSummary, loading: boolean): HTMLElement[] 
       label: '本账期用量',
       value: dash(summary.used_human),
       suffix: '',
-      sub: loading ? '' : summary.worst_subject ? `最高 ${summary.worst_percent_text}：${summary.worst_subject}` : '暂无采样',
+      sub: loading
+        ? ''
+        : summary.worst_subject
+          ? `最高 ${summary.worst_percent_text}：${summary.worst_subject}`
+          : '暂无采样',
     }),
     cell({
       icon: icons.alert,
@@ -454,7 +539,7 @@ function cell(options: {
     el(
       'div',
       { class: 'metric-body' },
-      el('label', { class: 'metric-label', text: options.label }),
+      el('span', { class: 'metric-label', text: options.label }),
       el(
         'strong',
         { class: 'metric-value' },
@@ -465,5 +550,3 @@ function cell(options: {
     ),
   )
 }
-
-export { openHistory }

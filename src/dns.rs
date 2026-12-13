@@ -7,8 +7,8 @@
 //!
 //! | Provider | 想让它「有记录」的条件 |
 //! |---|---|
-//! | `aliyun_cdt` | 实例运行中且有公网 IP |
-//! | `aws_lightsail` | 本账期未超限（超限即摘除，因为光帆不能停机） |
+//! | `aliyun_cdt` | 实例运行中、有公网 IPv4 且本账期未超限 |
+//! | `aws_lightsail` | 实例运行中、有公网 IPv4 且本账期未超限 |
 //!
 //! 调度器只计算一个「期望状态」（`published` / `withdrawn`），
 //! 本模块负责把 Cloudflare 侧拉齐到该状态。这样两家云共用一份实现，
@@ -269,12 +269,14 @@ impl DnsRecordState {
         }
     }
 
-    /// 当前状态是否还对应这个分组与记录名。
+    /// 当前状态是否还对应这个分组、Zone 与记录名。
     ///
-    /// 换了分组或改了记录名，旧记录必须先在**旧 Zone** 里删掉，
+    /// 换了分组、改了分组 Zone/后缀或改了记录名，旧记录必须先在**旧 Zone** 里删掉，
     /// 否则会留下一条永远没人回收的 A 记录。
-    pub fn matches(&self, group_id: i64, name: &str) -> bool {
-        self.group_id == Some(group_id) && self.name.eq_ignore_ascii_case(name)
+    pub fn matches(&self, group_id: i64, zone_id: &str, name: &str) -> bool {
+        self.group_id == Some(group_id)
+            && self.zone_id.eq_ignore_ascii_case(zone_id)
+            && self.name.eq_ignore_ascii_case(name)
     }
 
     /// 当前是否已经处于期望状态（无需任何调用）。
@@ -299,6 +301,7 @@ impl DnsRecordState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsRecord {
     pub id: String,
+    pub content: String,
     /// 记录存在但 TTL / 代理模式与期望不符，需要修正。
     pub needs_update: bool,
 }
@@ -404,46 +407,42 @@ impl CloudflareDns<'_> {
         Ok(value.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    /// 查找指定域名 + IP 的 A 记录。
-    pub async fn find(&self, name: &str, ip: &str) -> Result<Option<DnsRecord>, String> {
+    /// 查找指定域名的全部 A 记录（不过滤 content，避免已有旧 IP 记录时重复 POST）。
+    pub async fn find_by_name(&self, name: &str) -> Result<Vec<DnsRecord>, String> {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("type", "A")
             .append_pair("name", name)
-            .append_pair("content", ip)
             .append_pair("per_page", "100")
             .finish();
         let result = self.call(Method::Get, &format!("?{query}"), None).await?;
         let Some(records) = result.as_array() else {
             return Err("Cloudflare DNS 记录列表格式错误".into());
         };
-        let matches: Vec<&Value> = records
-            .iter()
-            .filter(|record| {
-                record["type"] == "A"
-                    && record["name"].as_str().is_some_and(|value| {
-                        value
-                            .trim_end_matches('.')
-                            .eq_ignore_ascii_case(name.trim_end_matches('.'))
-                    })
-                    && record["content"] == ip
-            })
-            .collect();
-        if matches.len() > 1 {
-            return Err("同一域名和 IP 存在多条 A 记录，请先在 Cloudflare 清理重复记录".into());
+        let mut out = Vec::new();
+        for record in records {
+            if record["type"] != "A" {
+                continue;
+            }
+            let same_name = record["name"].as_str().is_some_and(|value| {
+                value
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(name.trim_end_matches('.'))
+            });
+            if !same_name {
+                continue;
+            }
+            let id = record["id"]
+                .as_str()
+                .ok_or_else(|| "Cloudflare DNS 记录缺少 ID".to_string())?;
+            let content = record["content"].as_str().unwrap_or_default().to_string();
+            out.push(DnsRecord {
+                id: id.to_owned(),
+                content,
+                needs_update: record["ttl"].as_u64() != Some(u64::from(TTL))
+                    || record["proxied"].as_bool() != Some(false),
+            });
         }
-        matches
-            .first()
-            .map(|record| {
-                record["id"]
-                    .as_str()
-                    .map(|id| DnsRecord {
-                        id: id.to_owned(),
-                        needs_update: record["ttl"].as_u64() != Some(u64::from(TTL))
-                            || record["proxied"].as_bool() != Some(false),
-                    })
-                    .ok_or_else(|| "Cloudflare DNS 记录缺少 ID".to_string())
-            })
-            .transpose()
+        Ok(out)
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), String> {
@@ -453,6 +452,9 @@ impl CloudflareDns<'_> {
     }
 
     /// 创建或更新记录，返回记录 ID。
+    ///
+    /// 若指定了 `id` 但 Cloudflare 返回 404 / 81044（记录已在外部被手工删除），
+    /// 自动回退为 `POST` 重建，避免卡死在 404 循环里。
     pub async fn publish(&self, id: Option<&str>, name: &str, ip: &str) -> Result<String, String> {
         let body = json!({
             "type": "A",
@@ -461,13 +463,20 @@ impl CloudflareDns<'_> {
             "ttl": TTL,
             "proxied": false,
         });
-        let result = self
-            .call(
-                if id.is_some() { Method::Patch } else { Method::Post },
-                &id.map(|id| format!("/{id}")).unwrap_or_default(),
-                Some(body),
-            )
-            .await?;
+        let result = if let Some(record_id) = id {
+            match self
+                .call(Method::Patch, &format!("/{record_id}"), Some(body.clone()))
+                .await
+            {
+                Ok(value) => value,
+                Err(err) if err.contains("HTTP 404") || err.contains("错误码 81044") => {
+                    self.call(Method::Post, "", Some(body)).await?
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            self.call(Method::Post, "", Some(body)).await?
+        };
         result["id"]
             .as_str()
             .map(str::to_owned)

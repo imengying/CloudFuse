@@ -126,8 +126,6 @@ export interface InstanceInfo {
   private_ip: string | null
   /** 公网 IPv4 是否为静态 IP：只有静态 IP 停机再开机后不变。 */
   static_ip: boolean
-  /** 静态 IP 名称（光帆），换 IP 时用于解绑旧地址。 */
-  static_ip_name: string | null
   /** 以下字段只在能力允许时出现 */
   spot?: boolean
   keep_alive?: boolean
@@ -169,8 +167,10 @@ export interface QuotaInfo {
   tone: 'unknown' | 'ok' | 'warn' | 'danger'
   /** 百分比文本（一位小数）；额度未知时为 null。 */
   percent_text: string | null
-  /** 额度在表单里的 GB 数值，直接回填输入框。 */
+  /** 额度在表单里的 GB 数值（自动推导或覆盖后的生效值）。 */
   quota_gb: number | null
+  /** 用户手动覆盖的额度（GB）；null 表示跟随套餐自动识别。 */
+  quota_override_gb: number | null
   sample_status: 'ok' | 'stale' | 'error'
   sample_error: string | null
   sampled_at: number | null
@@ -188,6 +188,8 @@ export interface QuotaInfo {
   /** 实际会发布的完整域名；未选分组时为 null。 */
   dns_record_name: string | null
   threshold_fired: boolean
+  /** 本账期是否已被超限停机熔断锁定（禁止开机）。 */
+  threshold_blocked: boolean
   dns: DnsInfo | null
 }
 
@@ -290,6 +292,8 @@ export type JobType =
   | 'verify_account'
   | 'start_instance'
   | 'stop_instance'
+  | 'rotate_ip'
+  | 'delete_instance'
   | 'dns_sync'
   | 'notify_test'
   | 'daily_report'
@@ -324,6 +328,9 @@ export interface UsageHistoryResponse {
   scope: QuotaScope
   subject: string
   label: string
+  period: string
+  quota_bytes: number | null
+  threshold_bytes: number
   hourly: UsageSample[]
   daily: UsageSample[]
   period_label: string
@@ -497,7 +504,7 @@ export const api = {
       config: Record<string, unknown>
       enabled: boolean
     },
-  ) => request<{ updated: boolean }>(`/accounts/${id}`, { ...json(body), method: 'PUT' }),
+  ) => request<{ updated: boolean; job_id?: string | null }>(`/accounts/${id}`, { ...json(body), method: 'PUT' }),
   deleteAccount: (id: number) =>
     request<{ deleted: boolean }>(`/accounts/${id}`, { method: 'DELETE' }),
   refreshAccount: (id: number) =>
@@ -591,8 +598,11 @@ export const api = {
   // 设备
   revokeSession: (sid: string) =>
     request<{ removed: boolean }>(`/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' }),
+  revokeOtherSessions: () =>
+    request<{ removed: number }>('/sessions', { method: 'DELETE' }),
 
-  clearEvents: () => request<{ removed: number }>('/events', { method: 'DELETE' }),
+  clearEvents: (query = '') =>
+    request<{ removed: number }>(`/events${query}`, { method: 'DELETE' }),
 }
 
 // ---------------------------------------------------------------------------

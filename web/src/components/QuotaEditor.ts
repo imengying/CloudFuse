@@ -2,14 +2,15 @@
  * 配额与阈值编辑器
  * ============================================================================
  * **超限动作的候选项完全来自 `provider.allowed_over_limit_actions`**。
- *
- * 支持启停的厂商会多出「停机并通知」；不支持的厂商下这一项
- * 根本不会被创建成 `<option>`。
- * 后端还会再校验一次（403 capability_unsupported），
- * 所以即使有人手工构造请求也无法越权。
  */
 
-import { api, type AccountOverview, type ProviderMeta, type QuotaInfo, type SettingsResponse } from '@/api/client'
+import {
+  api,
+  type AccountOverview,
+  type ProviderMeta,
+  type QuotaInfo,
+  type SettingsResponse,
+} from '@/api/client'
 import { can } from '@/lib/capabilities'
 import { el } from '@/lib/dom'
 import { reportError, runJob } from '@/lib/actions'
@@ -23,6 +24,12 @@ import {
   textInput,
   toggle,
 } from '@/components/Modal'
+
+/** 从 subject 派生默认 DNS 标签：去掉 `region:` 前缀。 */
+export function defaultDnsLabel(subject: string): string {
+  const sep = subject.indexOf(':')
+  return sep === -1 ? subject : subject.slice(sep + 1)
+}
 
 /** 打开配额规则编辑器。 */
 export function openQuotaEditor(
@@ -43,17 +50,24 @@ export function openQuotaEditor(
   }
   const target = quota
 
-  // 初值直接取后端下发的 GB 数值：前端不做字节换算
   const thresholdGb = textInput(target.threshold_bytes > 0 ? String(target.threshold_gb) : '0', {
     type: 'number',
+    min: '0',
+    step: 'any',
     placeholder: '0 表示不告警',
   })
-  const quotaGb = textInput(target.quota_gb !== null ? String(target.quota_gb) : '', {
-    type: 'number',
-    placeholder: '留空使用套餐默认值',
-  })
+  // 只回填显式覆盖值（quota_override_gb），避免误把自动识别的套餐额度锁死
+  const quotaGb = textInput(
+    target.quota_override_gb !== null ? String(target.quota_override_gb) : '',
+    {
+      type: 'number',
+      min: '0',
+      step: 'any',
+      placeholder:
+        target.quota_gb !== null ? `默认 ${target.quota_gb} GB，留空自动识别` : '留空使用套餐默认值',
+    },
+  )
 
-  // 候选项与文案都来自后端 —— 前端不再维护第二份标签表
   const actionOptions = provider.allowed_over_limit_actions.map(({ value, label }) => ({
     value,
     label,
@@ -63,8 +77,6 @@ export function openQuotaEditor(
   const alertToggle = toggle('达到阈值时发送通知', target.alert_enabled)
 
   // ---- DDNS ----
-  // 分组只来自设置里已建好的列表：实例侧不新建 Zone，
-  // 避免在「给一台机器开联动」时被迫填一堆凭据。
   const dnsToggle = can(provider.capabilities, 'dns_linkage')
     ? toggle('开启 DDNS（Cloudflare A 记录）', target.dns_enabled)
     : null
@@ -75,9 +87,9 @@ export function openQuotaEditor(
     [{ value: '', label: groupOptions.length ? '请选择分组' : '尚无可用分组' }, ...groupOptions],
     target.dns_group_id !== null ? String(target.dns_group_id) : '',
   )
-  // 记录名留空 = 用实例名，这是「点了开关就能用」的关键
+  const fallbackLabel = defaultDnsLabel(target.subject)
   const labelInput = textInput(target.dns_label, {
-    placeholder: target.subject,
+    placeholder: fallbackLabel,
   })
   const dnsHint = el('p', { class: 'field-hint' })
 
@@ -87,7 +99,7 @@ export function openQuotaEditor(
     groupSelect.disabled = !wanted
     labelInput.disabled = !wanted
     if (!wanted) {
-      dnsHint.textContent = '关闭时不会发布任何记录；已有记录会在下次巡检时摘除。'
+      dnsHint.textContent = '关闭时不会发布任何记录；已有记录会在保存并巡检后自动摘除。'
       return
     }
     if (!group) {
@@ -96,7 +108,7 @@ export function openQuotaEditor(
         : '请先在「设置 → DDNS 分组」里新建一个分组。'
       return
     }
-    const label = labelInput.value.trim() || target.subject
+    const label = labelInput.value.trim() || fallbackLabel
     dnsHint.textContent = `将发布为 ${label}.${group.suffix}（仅 DNS，TTL 300）`
   }
   dnsToggle?.querySelector('input')?.addEventListener('change', syncDnsUI)
@@ -107,31 +119,33 @@ export function openQuotaEditor(
     'div',
     {},
     el('h3', { class: 'form-title', text: target.label }),
-    el('p', { class: 'field-hint', text: `账期口径：${provider.period_label} · 当前已用 ${target.used_human}` }),
+    el('p', {
+      class: 'field-hint',
+      text: `账期口径：${provider.period_label} · 当前已用 ${target.used_human}`,
+    }),
     field('告警阈值（GB）', thresholdGb, '填 0 关闭告警与自动化动作'),
-    // 配额覆盖：仅实例级（套餐）才有意义
     provider.capabilities.quota_scope === 'instance'
       ? field(
-          '套餐月度额度（GB）',
+          '套餐月度额度覆盖（GB）',
           quotaGb,
           target.quota_bytes === null
             ? '未能识别套餐，请手动填写；不同区域额度可能不同'
-            : '留空则使用按套餐与区域推导的值',
+            : '留空则按套餐与区域自动识别；填写非空值将覆盖默认额度',
         )
       : null,
     field('超限动作', actionSelect, capabilityHint(provider)),
     alertToggle,
     dnsToggle,
     dnsToggle ? field('DDNS 分组', groupSelect, '只能选设置里已建好的分组') : null,
-    dnsToggle ? field('记录名', labelInput, '留空则使用实例名；会成为 <记录名>.<分组后缀>') : null,
+    dnsToggle ? field('记录名', labelInput, `留空则使用「${fallbackLabel}」；完整域名为 <记录名>.<分组后缀>`) : null,
     dnsToggle ? dnsHint : null,
   )
   syncDnsUI()
 
-  // 「立即同步」让用户改完不用等下一轮 Cron（5 分钟）就能看到生效
   const syncButton = dnsToggle
-    ? ghostButton('立即同步 DDNS', () => void syncDns())
+    ? ghostButton('保存并同步 DDNS', () => void syncDns())
     : null
+  const saveButton = primaryButton('保存', () => void save(true))
 
   const footer = el(
     'div',
@@ -139,75 +153,93 @@ export function openQuotaEditor(
     syncButton ?? el('span', {}),
     el('span', { class: 'spacer' }),
     ghostButton('取消', () => modal.close()),
-    primaryButton('保存', () => void save()),
+    saveButton,
   )
 
   const modal = openModal('配额与阈值', body, footer)
 
-  async function syncDns(): Promise<void> {
-    if (!(dnsToggle?.querySelector('input')?.checked ?? false)) {
-      toast('请先开启 DDNS', 'warn')
-      return
-    }
-    if (groupSelect.value === '') {
-      toast('请先选择分组并保存', 'warn')
-      return
-    }
-    try {
-      const job = await api.dnsSync(account.id)
-      await runJob(job, 'DDNS 已同步')
-      onSaved()
-    } catch (error) {
-      reportError(error, '同步失败')
-    }
-  }
+  let busy = false
 
-  async function save(): Promise<void> {
-    // 只提交 GB 数值，换算与校验都在服务端完成（单位口径全项目一处）
+  function buildPayload() {
     const thresholdValue = Number(thresholdGb.value || 0)
     if (!Number.isFinite(thresholdValue) || thresholdValue < 0) {
       toast('阈值不合法', 'warn')
-      return
+      return null
     }
     const overrideRaw = quotaGb.value.trim()
     const isInstanceScope = provider.capabilities.quota_scope === 'instance'
     const overrideValue = isInstanceScope && overrideRaw !== '' ? Number(overrideRaw) : null
     if (overrideValue !== null && (!Number.isFinite(overrideValue) || overrideValue < 0)) {
       toast('套餐额度不合法', 'warn')
-      return
+      return null
     }
-
     const dnsEnabled = dnsToggle?.querySelector('input')?.checked ?? false
     const groupId = groupSelect.value === '' ? null : Number(groupSelect.value)
-    // 开了却没好选分组：与其静默不发布，不如当场拦住
     if (dnsEnabled && groupId === null) {
       toast('开启 DDNS 需要先选择一个分组', 'warn')
-      return
+      return null
     }
+    return {
+      scope: target.scope,
+      subject: target.subject,
+      label: target.label,
+      quota_override_gb: overrideValue,
+      threshold_gb: thresholdValue,
+      over_limit_action: actionSelect.value,
+      alert_enabled: alertToggle.querySelector('input')?.checked ?? true,
+      dns_enabled: dnsEnabled,
+      dns_group_id: dnsEnabled ? groupId : null,
+      dns_label: labelInput.value.trim(),
+    }
+  }
 
+  async function save(closeAfter: boolean): Promise<boolean> {
+    if (busy) return false
+    const payload = buildPayload()
+    if (!payload) return false
+    busy = true
+    saveButton.disabled = true
+    if (syncButton) syncButton.disabled = true
     try {
-      await api.saveQuotaRule(account.id, {
-        scope: target.scope,
-        subject: target.subject,
-        label: target.label,
-        quota_override_gb: overrideValue,
-        threshold_gb: thresholdValue,
-        over_limit_action: actionSelect.value,
-        alert_enabled: alertToggle.querySelector('input')?.checked ?? true,
-        dns_enabled: dnsEnabled,
-        dns_group_id: dnsEnabled ? groupId : null,
-        dns_label: labelInput.value.trim(),
-      })
-      toast('已保存', 'ok')
+      await api.saveQuotaRule(account.id, payload)
+      if (closeAfter) {
+        toast('已保存', 'ok')
+        modal.close()
+        onSaved()
+      }
+      return true
+    } catch (error) {
+      reportError(error, '保存失败')
+      return false
+    } finally {
+      busy = false
+      saveButton.disabled = false
+      if (syncButton) syncButton.disabled = false
+    }
+  }
+
+  async function syncDns(): Promise<void> {
+    // 先落库当前编辑的开关 / 分组 / 记录名，再立刻触发 Cloudflare 同步（支持发布也支持关闭后的摘除）
+    const ok = await save(false)
+    if (!ok) return
+    busy = true
+    saveButton.disabled = true
+    if (syncButton) syncButton.disabled = true
+    try {
+      const job = await api.dnsSync(account.id)
+      await runJob(job, 'DDNS 已同步')
       modal.close()
       onSaved()
     } catch (error) {
-      reportError(error, '保存失败')
+      reportError(error, '同步失败')
+    } finally {
+      busy = false
+      saveButton.disabled = false
+      if (syncButton) syncButton.disabled = false
     }
   }
 }
 
-/** 把「这个厂商为什么没有停机选项」讲清楚。 */
 function capabilityHint(provider: ProviderMeta): string {
   const caps = provider.capabilities
   const parts: string[] = ['仅通知：只推送，不改变任何资源']

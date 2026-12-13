@@ -109,7 +109,11 @@ fn error_response(status: u16, message: impl Into<String>) -> worker::Result<Res
 }
 
 fn error_with_code(status: u16, message: impl Into<String>, code: &str) -> worker::Result<Response> {
-    json_response(&ApiErrorBody::with_code(message, code), status, None)
+    let mut response = json_response(&ApiErrorBody::with_code(message, code), status, None)?;
+    if status == 401 {
+        let _ = response.headers_mut().set("X-Auth-Required", "1");
+    }
+    Ok(response)
 }
 
 // ===========================================================================
@@ -370,10 +374,7 @@ struct InstanceOut {
     public_ipv6_masked: Option<String>,
     private_ip: Option<String>,
     /// 公网 IPv4 是否为静态 IP：只有静态 IP 停机再开机后不变。
-    /// 前端据此提示「开机后 IP 会变」还是「IP 保持不变」。
     static_ip: bool,
-    /// 静态 IP 名称（光帆），换 IP 时用于解绑旧地址。
-    static_ip_name: Option<String>,
     /// 电源相关字段只在能力允许时下发（前端无需再判断）。
     #[serde(skip_serializing_if = "Option::is_none")]
     spot: Option<bool>,
@@ -423,8 +424,10 @@ struct QuotaOut {
     tone: &'static str,
     /// 百分比展示文本（一位小数）；额度未知时为 `None`。
     percent_text: Option<String>,
-    /// 额度在表单里的 GB 数值（两位小数）—— 直接回填输入框，不再换算。
+    /// 生效额度（GB，自动识别或手动覆盖）。
     quota_gb: Option<f64>,
+    /// 用户显式填写的手动额度覆盖（GB）；未设置时为 `None`，避免表单保存时把自动识别值误写死。
+    quota_override_gb: Option<f64>,
     sample_status: String,
     sample_error: Option<String>,
     sampled_at: Option<i64>,
@@ -442,7 +445,9 @@ struct QuotaOut {
     /// 实际会发布的完整域名（未选分组时为 `None`）。
     dns_record_name: Option<String>,
     threshold_fired: bool,
-    /// DNS 状态（仅实例级主体）。
+    /// 是否处于流量熔断停机锁定态（禁止开机）。
+    threshold_blocked: bool,
+    /// DNS 状态。
     dns: Option<DnsOut>,
 }
 
@@ -745,15 +750,18 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
                             label: "需要监控的区域",
                             kind: "multi_select",
                             max: Some(provider::lightsail::MAX_REGIONS),
-                            hint: Some("逐区域轮询会消耗 Workers 子请求配额"),
-                            options: Vec::new(),
+                            hint: Some("逐区域轮询会消耗 Workers 子请求配额（最多 8 个）"),
+                            options: provider::lightsail::KNOWN_REGIONS
+                                .iter()
+                                .map(|(value, label)| SelectOption { value, label })
+                                .collect(),
                         },
                         ConfigField {
-                            key: "default_threshold_bytes",
-                            label: "默认阈值（字节）",
+                            key: "default_threshold_gb",
+                            label: "新实例默认阈值（GB）",
                             kind: "number",
                             max: None,
-                            hint: Some("0 表示不告警"),
+                            hint: Some("十进制 GB，0 表示不自动设置阈值"),
                             options: Vec::new(),
                         },
                         ConfigField {
@@ -803,7 +811,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
         };
 
         let quotas_out =
-            build_quotas(&caps, &instances, &rules, &usage, &dns_groups, &dns_records);
+            build_quotas(provider, &caps, &instances, &rules, &usage, &dns_groups, &dns_records);
         out.push(OverviewAccount {
             id: account.id,
             name: account.name.clone(),
@@ -865,12 +873,10 @@ fn instance_out(instance: &InstanceRow, caps: &Capabilities) -> InstanceOut {
         public_ipv6_masked: instance.public_ipv6.as_deref().map(view::mask_address),
         private_ip: instance.private_ip.clone(),
         static_ip: instance.static_ip != 0,
-        static_ip_name: instance.static_ip_name.clone(),
         spot: caps.spot_keep_alive.then(|| instance.is_spot()),
         keep_alive: caps.spot_keep_alive.then(|| instance.keep_alive_enabled()),
-        // `stop_mode` 是阿里云专有的计费语义（节省停机 / 普通停机）。
-        // 光帆虽然也支持停机，但没有这个选项 —— 不能因为能力变真就跟着下发。
-        stop_mode: (caps.instance_power && caps.quota_scope == provider::QuotaScope::Account)
+        stop_mode: caps
+            .scheduled_power
             .then(|| instance.stop_mode.clone())
             .flatten(),
         schedule: caps.scheduled_power.then(|| ScheduleOut {
@@ -888,6 +894,7 @@ fn instance_out(instance: &InstanceRow, caps: &Capabilities) -> InstanceOut {
 }
 
 fn build_quotas(
+    provider: ProviderId,
     caps: &Capabilities,
     instances: &[InstanceRow],
     rules: &[QuotaRuleRow],
@@ -922,16 +929,13 @@ fn build_quotas(
             .and_then(|rule| OverLimitAction::parse(&rule.over_limit_action))
             .unwrap_or(OverLimitAction::NotifyOnly);
 
-        // DDNS 绑定：分组 + 记录名（留空则按实例名派生）
+        // DDNS 绑定：分组 + 记录名（留空则按主体基名派生）
         let bound_group = rule
             .and_then(|rule| rule.dns_group_id)
             .and_then(|id| dns_groups.iter().find(|group| group.id == id));
         let dns_label = rule.map(|rule| rule.dns_label.clone()).unwrap_or_default();
         let label_for_record = if dns_label.trim().is_empty() {
-            // 剥掉区域前缀：主键是 `region:name`，而 DNS 记录名里出现冒号
-            // 既不合法，也会让用户看到 `us-east-1-dns-2` 这种意外的名字。
-            let (_, instance_name) = provider::lightsail::split_key(&row.subject);
-            dns::instance_label_to_record(instance_name)
+            dns::instance_label_to_record(provider.dns_subject_base(&row.subject))
         } else {
             dns_label.clone()
         };
@@ -941,6 +945,7 @@ fn build_quotas(
             .find(|record| record.scope == row.scope && record.subject == row.subject);
 
         let percent = provider::quota::usage_percent(row.used_bytes, row.quota_bytes);
+        let fired = row.threshold_fired_this_period();
         out.push(QuotaOut {
             scope: scope.as_str(),
             subject: row.subject.clone(),
@@ -967,6 +972,10 @@ fn build_quotas(
             tone: view::tone_for_percent(percent).as_str(),
             percent_text: view::percent_text(percent),
             quota_gb: row.quota_bytes.map(view::bytes_to_gb),
+            quota_override_gb: rule
+                .and_then(|r| r.quota_override_bytes)
+                .filter(|b| *b > 0)
+                .map(view::bytes_to_gb),
             sample_status: row.sample_status.clone(),
             sample_error: row.sample_error.clone(),
             sampled_at: row.sampled_at,
@@ -979,7 +988,8 @@ fn build_quotas(
             dns_group_id: bound_group.map(|group| group.id),
             dns_label,
             dns_record_name: dns_record_name.clone(),
-            threshold_fired: row.threshold_fired_this_period(),
+            threshold_fired: fired,
+            threshold_blocked: fired && action == OverLimitAction::StopAndNotify,
             dns: dns_record_name.map(|name| DnsOut {
                 group_name: bound_group.map(|group| group.name.clone()).unwrap_or_default(),
                 name,
@@ -1202,54 +1212,78 @@ fn default_true() -> bool {
     true
 }
 
-/// 校验并加密凭据。
+/// 校验并加密凭据。返回 `(ciphertext, changed)`。
+///
+/// 修改账号时支持局部更新：若只改了 AccessKey ID / Session Token 或只改了 Secret，
+/// 会解密旧凭据合并未修改的字段后重新加密，不再静默丢弃用户的修改。
 fn build_credentials(
     provider: ProviderId,
     input: &HashMap<String, String>,
     crypto: &Crypto,
     previous: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let get = |key: &str| {
         input
             .get(key)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     };
+    let has_any_update = input.values().any(|v| !v.trim().is_empty());
+
+    // 修改账号且所有凭据字段留空：直接沿用旧密文
+    if !has_any_update
+        && let Some(prev) = previous
+    {
+        return Ok((prev.to_string(), false));
+    }
 
     let plaintext = match provider {
         ProviderId::AliyunCdt => {
+            let prev = previous
+                .and_then(|enc| provider::decrypt_credentials(crypto, provider, enc).ok())
+                .and_then(|c| match c {
+                    provider::Credentials::Aliyun(a) => Some(a),
+                    _ => None,
+                });
             let access_key_id = get("access_key_id")
+                .or_else(|| prev.as_ref().map(|p| p.access_key_id.clone()))
                 .ok_or_else(|| "请填写 AccessKey ID".to_string())?;
-            // 留空表示沿用旧密文
-            let Some(access_key_secret) = get("access_key_secret") else {
-                return previous
-                    .map(str::to_string)
-                    .ok_or_else(|| "请填写 AccessKey Secret".to_string());
-            };
+            let access_key_secret = get("access_key_secret")
+                .or_else(|| prev.as_ref().map(|p| p.access_key_secret.clone()))
+                .ok_or_else(|| "请填写 AccessKey Secret".to_string())?;
             serde_json::json!({
                 "access_key_id": access_key_id,
                 "access_key_secret": access_key_secret,
             })
         }
         ProviderId::AwsLightsail => {
-            let access_key_id = get("access_key_id").ok_or_else(|| "请填写 Access Key ID".to_string())?;
-            let Some(secret_access_key) = get("secret_access_key") else {
-                return previous
-                    .map(str::to_string)
-                    .ok_or_else(|| "请填写 Secret Access Key".to_string());
-            };
+            let prev = previous
+                .and_then(|enc| provider::decrypt_credentials(crypto, provider, enc).ok())
+                .and_then(|c| match c {
+                    provider::Credentials::Lightsail(l) => Some(l),
+                    _ => None,
+                });
+            let access_key_id = get("access_key_id")
+                .or_else(|| prev.as_ref().map(|p| p.access_key_id.clone()))
+                .ok_or_else(|| "请填写 Access Key ID".to_string())?;
+            let secret_access_key = get("secret_access_key")
+                .or_else(|| prev.as_ref().map(|p| p.secret_access_key.clone()))
+                .ok_or_else(|| "请填写 Secret Access Key".to_string())?;
+            let session_token = get("session_token")
+                .or_else(|| prev.and_then(|p| p.session_token));
             let mut value = serde_json::json!({
                 "access_key_id": access_key_id,
                 "secret_access_key": secret_access_key,
             });
-            if let Some(token) = get("session_token") {
+            if let Some(token) = session_token {
                 value["session_token"] = serde_json::Value::String(token);
             }
             value
         }
     };
-    provider::encrypt_credentials(crypto, provider, &plaintext.to_string())
-        .map_err(|e| e.short())
+    let enc = provider::encrypt_credentials(crypto, provider, &plaintext.to_string())
+        .map_err(|e| e.short())?;
+    Ok((enc, true))
 }
 
 /// 校验并归一化 provider 配置。
@@ -1282,7 +1316,7 @@ async fn handle_create_account(app: &AppCtx, mut req: Request) -> worker::Result
     if name.is_empty() || name.chars().count() > 64 {
         return error_response(400, "账号名称不能为空且不超过 64 字");
     }
-    let credentials = match build_credentials(provider, &input.credentials, &app.crypto, None) {
+    let (credentials, _) = match build_credentials(provider, &input.credentials, &app.crypto, None) {
         Ok(value) => value,
         Err(err) => return error_response(400, err),
     };
@@ -1336,7 +1370,7 @@ async fn handle_update_account(
     if name.is_empty() || name.chars().count() > 64 {
         return error_response(400, "账号名称不能为空且不超过 64 字");
     }
-    let credentials = match build_credentials(
+    let (credentials, creds_changed) = match build_credentials(
         provider,
         &input.credentials,
         &app.crypto,
@@ -1349,23 +1383,57 @@ async fn handle_update_account(
         Ok(value) => value,
         Err(err) => return error_response(400, err),
     };
+    let config_changed = config != previous.provider_config;
+    let now = now_ms();
 
     app.db
         .update_account(
             id,
             name,
-            Some(&credentials),
+            creds_changed.then_some(credentials.as_str()),
             &config,
             input.enabled,
-            now_ms(),
+            now,
         )
         .await?;
-    json_response(&serde_json::json!({ "updated": true }), 200, None)
+
+    // 凭据或云配置变动时自动重新校验与采集，避免旧错误/旧身份残留
+    let job_id = if creds_changed || config_changed {
+        if creds_changed {
+            let _ = app.db.reset_account_verification(id, now).await;
+        }
+        let jid = random_id()?;
+        let task = jobs::JobTask::VerifyAccount { account_id: id };
+        let payload = serde_json::to_string(&task).unwrap_or_default();
+        app.db
+            .create_job(&jid, Some(id), task.job_type().as_str(), Some(&payload), now)
+            .await?;
+        let _ = tasks::enqueue_job(&app.env, &jid).await;
+        Some(jid)
+    } else {
+        None
+    };
+
+    json_response(
+        &serde_json::json!({ "updated": true, "job_id": job_id }),
+        200,
+        None,
+    )
 }
 
 async fn handle_delete_account(app: &AppCtx, id: i64) -> worker::Result<Response> {
     if app.db.get_account(id).await?.is_none() {
         return error_response(404, "账号不存在");
+    }
+    // 对齐 CDT-Monitor：删除账号前先摘除该账号下所有已发布的 Cloudflare A 记录，避免孤儿解析。
+    if let Err(err) =
+        scheduler::withdraw_all_account_dns_before_delete(&app.db, &app.crypto, id).await
+    {
+        return error_with_code(
+            502,
+            format!("清理该账号的 Cloudflare DNS 记录失败，已中止删除：{err}"),
+            "dns_cleanup_failed",
+        );
     }
     app.db.delete_account(id).await?;
     json_response(&serde_json::json!({ "deleted": true }), 200, None)
@@ -1519,25 +1587,35 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
         dns_enabled = false;
     }
 
-    // 派生名冲突校验：同一分组下两台不同区域的同名实例会派生出同一条记录，
-    // 巡检时互相覆盖（A 刚发布，B 下一轮把它改成自己的 IP）。
-    // 自定义记录名由用户负责，派生名必须由我们兜住。
+    // 记录名冲突校验（覆盖同账号与跨账号、派生名与自定义名）：
+    // 同一 DDNS 分组下两个主体若指向同一个记录名，巡检时会互相覆盖 IP。
     if dns_enabled
         && let Some(group_id) = input.dns_group_id
-        && dns_label.is_empty()
     {
-        let my_label = dns::instance_label_to_record(provider::lightsail::split_key(subject).1);
-        let existing = app.db.list_quota_rules(account_id).await.unwrap_or_default();
-        for other in existing {
-            // 同主体是「改自己的配置」，不算冲突
-            if other.scope == scope.as_str() && other.subject == subject {
+        let my_label = if dns_label.is_empty() {
+            dns::instance_label_to_record(provider.dns_subject_base(subject))
+        } else {
+            dns_label.clone()
+        };
+        let all_accounts = app.db.list_accounts().await.unwrap_or_default();
+        let all_rules = app.db.list_all_quota_rules().await.unwrap_or_default();
+        for other in all_rules {
+            if other.account_id == account_id
+                && other.scope == scope.as_str()
+                && other.subject == subject
+            {
                 continue;
             }
             if !other.dns_on() || other.dns_group_id != Some(group_id) {
                 continue;
             }
+            let other_provider = all_accounts
+                .iter()
+                .find(|a| a.id == other.account_id)
+                .and_then(|a| a.provider_id())
+                .unwrap_or(provider);
             let other_label = if other.dns_label.trim().is_empty() {
-                dns::instance_label_to_record(provider::lightsail::split_key(&other.subject).1)
+                dns::instance_label_to_record(other_provider.dns_subject_base(&other.subject))
             } else {
                 other.dns_label.trim().to_ascii_lowercase()
             };
@@ -1546,7 +1624,7 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
                     400,
                     format!(
                         "该分组下已有主体使用记录名「{my_label}」（{}）。\
-                         请为本主体填写一个自定义记录名，或换一个分组。",
+                         请为本主体填写一个不同的自定义记录名，或换一个分组。",
                         other.subject
                     ),
                     "dns_label_conflict",
@@ -1555,6 +1633,7 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
         }
     }
 
+    let now = now_ms();
     app.db
         .save_quota_rule(
             account_id,
@@ -1568,9 +1647,37 @@ async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request)
             dns_enabled,
             input.dns_group_id,
             &dns_label,
-            now_ms(),
+            now,
         )
         .await?;
+
+    // 同步更新当前快照里的有效额度，让界面立刻反映手动覆盖或恢复自动识别
+    let fallback_quota = match scope {
+        QuotaScope::Instance => app
+            .db
+            .get_instance(account_id, subject)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|i| i.monthly_quota_bytes),
+        QuotaScope::Account => match (provider, subject) {
+            (ProviderId::AliyunCdt, "domestic") => Some(20 * view::GB),
+            (ProviderId::AliyunCdt, "overseas") => Some(200 * view::GB),
+            _ => None,
+        },
+    };
+    let _ = app
+        .db
+        .sync_usage_quota_override(
+            account_id,
+            scope,
+            subject,
+            quota_override_bytes,
+            fallback_quota,
+            now,
+        )
+        .await;
+
     json_response(&serde_json::json!({ "updated": true }), 200, None)
 }
 
@@ -1854,6 +1961,7 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
     let Some(claims) = app.session_from_request(&req).await else {
         return error_with_code(401, "请先登录", "unauthenticated");
     };
+    let _ = app.db.touch_session(&claims.sid, now_ms()).await;
     // 写操作校验同源（纵深防御，SameSite=Strict 之外再挡一层）
     if !matches!(method, Method::Get) && !same_origin_ok(&req) {
         return error_with_code(403, "跨站请求被拒绝", "cross_origin");
@@ -1908,8 +2016,14 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
                 .collect();
             return ok(&models::SessionsResponse { sessions: items });
         }
+        ("sessions", Method::Delete) if segments.len() == 3 => {
+            let removed = app.db.delete_other_sessions(&claims.sid).await?;
+            return ok(&serde_json::json!({ "removed": removed }));
+        }
         ("sessions", Method::Delete) if segments.len() == 4 => {
-            let sid = segments[3];
+            let Ok(sid) = percent_decode_segment(segments[3]) else {
+                return error_response(400, "会话 ID 无效");
+            };
             if sid == claims.sid {
                 return error_with_code(
                     400,
@@ -1917,7 +2031,7 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
                     "cannot_kick_self",
                 );
             }
-            let removed = app.db.delete_session(sid).await?;
+            let removed = app.db.delete_session(&sid).await?;
             return ok(&serde_json::json!({ "removed": removed }));
         }
         ("events", Method::Get) => {
@@ -1934,9 +2048,12 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
             return ok(&serde_json::json!({ "events": app.db.list_events(&filter).await? }));
         }
         ("events", Method::Delete) => {
+            let params = query_map(&req);
             let filter = EventLogFilter {
+                account_id: params.get("account_id").and_then(|v| v.parse().ok()),
+                kind_prefix: params.get("kind").cloned(),
+                keyword: params.get("q").cloned(),
                 limit: MAX_EVENTS,
-                ..EventLogFilter::default()
             };
             let removed = app.db.clear_events(&filter).await?;
             return ok(&serde_json::json!({ "removed": removed }));
@@ -2017,27 +2134,57 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
             handle_save_quota_rule(app, account_id, req).await
         }
         (Some("instances"), _) => {
-            let Some(instance_key) = segments.get(5) else {
+            let Some(raw_key) = segments.get(5) else {
                 return error_response(400, "缺少实例 ID");
+            };
+            // 前端会对含冒号的 AWS 主键（如 `us-east-1:web-1`）做 encodeURIComponent → `%3A`
+            let Ok(instance_key) = percent_decode_segment(raw_key) else {
+                return error_response(400, "实例 ID 编码不合法");
             };
             match (segments.get(6).copied(), method.clone()) {
                 (Some("power"), Method::Post) => {
-                    handle_power(app, account_id, instance_key, req).await
+                    handle_power(app, account_id, &instance_key, req).await
                 }
                 (Some("rotate-ip"), Method::Post) => {
-                    handle_rotate_ip(app, account_id, instance_key).await
+                    handle_rotate_ip(app, account_id, &instance_key).await
                 }
                 (Some("delete"), Method::Post) => {
-                    handle_delete_instance(app, account_id, instance_key).await
+                    handle_delete_instance(app, account_id, &instance_key).await
                 }
                 (Some("schedule"), Method::Put) => {
-                    handle_schedule(app, account_id, instance_key, req).await
+                    handle_schedule(app, account_id, &instance_key, req).await
                 }
                 _ => error_response(404, "接口不存在"),
             }
         }
         _ => error_response(404, "接口不存在"),
     }
+}
+
+/// 解码单个 URL 路径段（如 `us-east-1%3Aweb-1` → `us-east-1:web-1`）。
+fn percent_decode_segment(raw: &str) -> Result<String, &'static str> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("malformed percent encoding");
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16).ok_or("bad hex")?;
+            let lo = (bytes[i + 2] as char).to_digit(16).ok_or("bad hex")?;
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == b'/' || decoded == 0 {
+                return Err("forbidden character in path segment");
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid utf-8")
 }
 
 /// 单个账号的概览切片。
@@ -2068,6 +2215,7 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
     let subject = params.get("subject").cloned().unwrap_or_default();
 
     let rule = app.db.get_quota_rule(account_id, scope, &subject).await?;
+    let usage = app.db.get_usage_row(account_id, scope, &subject).await?;
     let (hourly, daily) = app
         .db
         .usage_history(account_id, scope, &subject)
@@ -2082,9 +2230,13 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
         scope,
         subject: subject.clone(),
         label: rule
-            .map(|rule| rule.label)
+            .as_ref()
+            .map(|rule| rule.label.clone())
             .filter(|label| !label.is_empty())
             .unwrap_or(subject),
+        period: usage.as_ref().map(|u| u.period.clone()).unwrap_or_default(),
+        quota_bytes: usage.as_ref().and_then(|u| u.quota_bytes),
+        threshold_bytes: rule.as_ref().map(|r| r.threshold_bytes).unwrap_or(0),
         hourly,
         daily,
         period_label: period_label.to_string(),
@@ -2187,10 +2339,8 @@ async fn handle_update_dns_group(
             now_ms(),
         )
         .await?;
-    // Zone 或后缀改了，已发布的记录名就失效了：让下一轮收敛重建
-    if existing.zone_id != normalized.zone_id || existing.suffix != normalized.suffix {
-        app.db.forget_dns_records_for_group(id).await?;
-    }
+    // 刻意保留 dns_records 里现有的 record_id 与旧 zone_id：
+    // 下轮收敛发现 state.matches(...) 为假时，才能去旧 Zone 准确删除旧记录，再在新 Zone 创建。
     ok(&serde_json::json!({ "updated": true }))
 }
 
@@ -2494,6 +2644,12 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
 
 #[event(scheduled)]
 pub async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    if let Ok(advanced) = Db::new(&env).get_setting(setting_key::ADVANCED).await {
+        let config: models::AdvancedConfig = advanced
+            .and_then(|raw| serde_json::from_str::<models::AdvancedConfig>(&raw).ok())
+            .unwrap_or_default();
+        logging::init_from_config(Some(&config.normalized().log_level));
+    }
     if let Err(err) = tasks::dispatch_cron(&env, event.schedule() as i64).await {
         log_error!(
             "{}",
@@ -2599,7 +2755,9 @@ mod tests {
         assert!(build_credentials(ProviderId::AwsLightsail, &input, &crypto, None).is_err());
 
         input.insert("secret_access_key".to_string(), "secret".to_string());
-        let encrypted = build_credentials(ProviderId::AwsLightsail, &input, &crypto, None).unwrap();
+        let (encrypted, changed) =
+            build_credentials(ProviderId::AwsLightsail, &input, &crypto, None).unwrap();
+        assert!(changed);
         // 密文必须绑定到 aws_lightsail，不能被阿里云解开
         assert!(
             crypto
@@ -2609,17 +2767,51 @@ mod tests {
     }
 
     #[test]
-    fn credentials_fall_back_to_previous_when_secret_blank() {
+    fn credentials_support_blank_reuse_and_partial_merge() {
         let crypto = Crypto::new(
             MasterKey::parse("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
                 .unwrap(),
         );
-        let previous = "existing-ciphertext";
-        let mut input = HashMap::new();
-        input.insert("access_key_id".to_string(), "LTAI".to_string());
-        // 未填 secret → 沿用旧密文
-        let result = build_credentials(ProviderId::AliyunCdt, &input, &crypto, Some(previous)).unwrap();
-        assert_eq!(result, previous);
+        let mut init = HashMap::new();
+        init.insert("access_key_id".to_string(), "AKIA_OLD".to_string());
+        init.insert("secret_access_key".to_string(), "SECRET_OLD".to_string());
+        let (previous, _) =
+            build_credentials(ProviderId::AwsLightsail, &init, &crypto, None).unwrap();
+
+        // 全留空 → 沿用旧密文
+        let (reused, changed) =
+            build_credentials(ProviderId::AwsLightsail, &HashMap::new(), &crypto, Some(&previous))
+                .unwrap();
+        assert_eq!(reused, previous);
+        assert!(!changed);
+
+        // 只改 access_key_id，不改 secret → 合并旧 secret 并重新加密
+        let mut partial = HashMap::new();
+        partial.insert("access_key_id".to_string(), "AKIA_NEW".to_string());
+        let (merged, changed) =
+            build_credentials(ProviderId::AwsLightsail, &partial, &crypto, Some(&previous))
+                .unwrap();
+        assert!(changed);
+        let decrypted =
+            provider::decrypt_credentials(&crypto, ProviderId::AwsLightsail, &merged).unwrap();
+        match decrypted {
+            provider::Credentials::Lightsail(c) => {
+                assert_eq!(c.access_key_id, "AKIA_NEW");
+                assert_eq!(c.secret_access_key, "SECRET_OLD");
+            }
+            _ => panic!("expected lightsail credentials"),
+        }
+    }
+
+    #[test]
+    fn percent_decode_segment_decodes_colon_and_rejects_slash() {
+        assert_eq!(
+            percent_decode_segment("us-east-1%3Aweb-1").unwrap(),
+            "us-east-1:web-1"
+        );
+        assert_eq!(percent_decode_segment("i-bp123").unwrap(), "i-bp123");
+        assert!(percent_decode_segment("a%2Fb").is_err());
+        assert!(percent_decode_segment("bad%2").is_err());
     }
 
     #[test]
@@ -2680,7 +2872,6 @@ mod tests {
             private_ip: None,
             spot: 1,
             static_ip: 0,
-            static_ip_name: None,
             keep_alive: 1,
             stop_mode: Some("StopCharging".into()),
             schedule_mode: Some("advanced".into()),
@@ -2730,7 +2921,15 @@ mod tests {
             threshold_action_done: 0,
             updated_at: 1,
         }];
-        let quotas = build_quotas(&caps, &[], &[], &usage, &[], &[]);
+        let quotas = build_quotas(
+            ProviderId::AwsLightsail,
+            &caps,
+            &[],
+            &[],
+            &usage,
+            &[],
+            &[],
+        );
         assert_eq!(quotas.len(), 1);
         assert_eq!(quotas[0].percent, None, "配额未知时不能算百分比");
         assert_eq!(quotas[0].used_human, "500 B");

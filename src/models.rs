@@ -17,13 +17,6 @@ use crate::provider::{
     Capabilities, InstanceStatus, OverLimitAction, ProviderId, QuotaScope,
 };
 
-/// 1 GiB 的字节数。
-///
-/// 项目对外统一使用十进制 GB（与云厂商账单一致）；GiB 只在少数
-/// 「内存 / 磁盘」语境下使用，保留常量避免各处重复写 1024^3。
-#[allow(dead_code)]
-pub const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-
 // ===========================================================================
 // 时间
 // ===========================================================================
@@ -139,29 +132,8 @@ pub fn local_minutes_of_day(ms: i64, tz: &str) -> u32 {
 }
 
 // ===========================================================================
-// 单位换算与展示
+// 单位换算与展示（字节↔GB 换算统一在 crate::view）
 // ===========================================================================
-
-/// 字节 → GB（十进制，与云厂商账单口径一致）。
-#[allow(dead_code)]
-pub fn bytes_to_gb(bytes: i64) -> f64 {
-    bytes.max(0) as f64 / 1_000_000_000.0
-}
-
-/// 字节 → GiB
-#[allow(dead_code)]
-pub fn bytes_to_gib(bytes: i64) -> f64 {
-    bytes.max(0) as f64 / GIB
-}
-
-/// GB → 字节（十进制）。
-#[allow(dead_code)]
-pub fn gb_to_bytes(gb: f64) -> i64 {
-    if !gb.is_finite() || gb <= 0.0 {
-        return 0;
-    }
-    (gb * 1_000_000_000.0) as i64
-}
 
 /// 人类可读的流量文案，例如 `3.42 GB`。
 pub fn human_bytes(bytes: i64) -> String {
@@ -253,8 +225,6 @@ pub struct InstanceRow {
     pub spot: i64,
     /// 公网 IPv4 是否为静态 IP（0/1）。
     pub static_ip: i64,
-    /// 静态 IP 名称（光帆），换 IP 时用于解绑旧地址。
-    pub static_ip_name: Option<String>,
     pub keep_alive: i64,
     pub stop_mode: Option<String>,
     pub schedule_mode: Option<String>,
@@ -420,6 +390,9 @@ pub struct UsageHistoryResponse {
     pub scope: QuotaScope,
     pub subject: String,
     pub label: String,
+    pub period: String,
+    pub quota_bytes: Option<i64>,
+    pub threshold_bytes: i64,
     pub hourly: Vec<UsageSample>,
     pub daily: Vec<UsageSample>,
     pub period_label: String,
@@ -908,9 +881,6 @@ mod tests {
 
     #[test]
     fn byte_conversions_and_formatting() {
-        assert_eq!(gb_to_bytes(1.0), 1_000_000_000);
-        assert_eq!(gb_to_bytes(-1.0), 0);
-        assert!((bytes_to_gb(1_500_000_000) - 1.5).abs() < 1e-9);
         assert_eq!(human_bytes(999), "999 B");
         assert_eq!(human_bytes(1_500), "1.50 KB");
         assert_eq!(human_bytes(2_500_000_000), "2.50 GB");
@@ -1066,7 +1036,6 @@ mod tests {
             private_ip: None,
             spot: 0,
             static_ip: 0,
-            static_ip_name: None,
             keep_alive: 0,
             stop_mode: None,
             schedule_mode: None,

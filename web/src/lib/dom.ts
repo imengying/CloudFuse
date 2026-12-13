@@ -185,7 +185,7 @@ export function brandLockup(centered = false): HTMLElement {
     'div',
     { class: `brand-lockup${centered ? ' brand-lockup--center' : ''}` },
     el('span', { class: 'brand-mark' }, iconSvg(icons.cloud, 21)),
-    el('b', { text: 'CDT Monitor' }),
+    el('b', { text: 'CloudFuse' }),
   )
 }
 

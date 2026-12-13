@@ -1010,10 +1010,8 @@ fn parse_instance(item: &Value, fallback_region: &str) -> InstanceDescriptor {
         public_ipv6,
         private_ip,
         spot,
-        // 阿里云 CDT 的熔断手段是摘 DNS 而非停机，IP 换不换都由 DNS 跟进，
-        // 因此这里不区分静态 / 动态。
+        // 阿里云 CDT 不使用光帆静态 IP 生命周期，此处固定 false。
         static_ip: false,
-        static_ip_name: None,
     }
 }
 
@@ -1051,7 +1049,8 @@ fn parse_rpc_response(
     let value: Value = serde_json::from_str(trimmed).map_err(|e| ProviderError::Parse(format!("{action} 响应不是 JSON：{e}")))?;
 
     // 阿里云错误响应：{ "Code": "...", "Message": "...", "RequestId": "..." }
-    let is_error = !(200..300).contains(&status) || value.get("Code").is_some();
+    // BSS 等接口成功时也会返回 "Code": "200" / "OK" / "Success"，不可误判为错误。
+    let is_error = !(200..300).contains(&status) || is_error_payload(&value);
     if is_error {
         let code = value
             .get("Code")
@@ -1060,6 +1059,7 @@ fn parse_rpc_response(
             .to_string();
         let message = value
             .get("Message")
+            .or_else(|| value.get("ErrorMessage"))
             .and_then(Value::as_str)
             .or_else(|| value.get("Recommend").and_then(Value::as_str))
             .unwrap_or("阿里云未返回错误说明")
@@ -1071,6 +1071,23 @@ fn parse_rpc_response(
         });
     }
     Ok(value)
+}
+
+/// 判断 RPC 响应体是否为业务错误。
+///
+/// 个别接口（例如 BSS `QueryAccountBalance`）成功时也会带 `"Code": "200"`，
+/// 只把非成功语义且含错误描述（或明确异常 Code）的对象判为错误。
+fn is_error_payload(value: &Value) -> bool {
+    let Some(code_str) = value.get("Code").and_then(Value::as_str) else {
+        return false;
+    };
+    if matches!(code_str, "200" | "OK" | "Success" | "success") {
+        return false;
+    }
+    value.get("Message").is_some()
+        || value.get("ErrorMessage").is_some()
+        || value.get("Recommend").is_some()
+        || !code_str.is_empty()
 }
 
 /// 把网络层错误归一到有限几种可读文本，避免把 URL / 凭据带进日志。
@@ -1125,7 +1142,10 @@ fn sanitize_error(mut error: ProviderError, credentials: &[&str]) -> ProviderErr
             *code = "unavailable".into();
         }
     }
-    if let ProviderError::Parse(message) | ProviderError::Network(message) = &mut error {
+    if let ProviderError::Parse(message)
+        | ProviderError::Network(message)
+        | ProviderError::Auth(message) = &mut error
+    {
         clean(message, credentials);
     }
     error

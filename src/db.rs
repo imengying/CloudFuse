@@ -342,10 +342,12 @@ impl Db {
             "DELETE FROM quota_rules WHERE account_id = ?",
             "DELETE FROM dns_records WHERE account_id = ?",
             "DELETE FROM instances WHERE account_id = ?",
+            "DELETE FROM event_logs WHERE account_id = ?",
             "DELETE FROM accounts WHERE id = ?",
         ] {
             self.exec(sql, &[j_i64(id)]).await?;
         }
+        let _ = self.delete_dedupe_for_account(id).await;
         Ok(())
     }
 
@@ -376,6 +378,18 @@ impl Db {
         self.exec(
             "UPDATE accounts SET cloud_account_id = ? WHERE id = ?",
             &[j_text(cloud_id), j_i64(id)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 凭据或关键配置更新后重置校验状态，等待 VerifyAccount 重新核实。
+    pub async fn reset_account_verification(&self, id: i64, now: i64) -> worker::Result<()> {
+        self.exec(
+            "UPDATE accounts SET cloud_account_id = NULL, verified_at = NULL, last_error = NULL,
+                    updated_at = ?
+             WHERE id = ?",
+            &[j_i64(now), j_i64(id)],
         )
         .await?;
         Ok(())
@@ -449,9 +463,9 @@ impl Db {
         self.exec(
             "INSERT INTO instances
                (account_id, instance_key, name, region, zone, bundle_id, monthly_quota_bytes,
-                status, public_ip, public_ipv6, private_ip, spot, static_ip, static_ip_name,
+                status, public_ip, public_ipv6, private_ip, spot, static_ip,
                 raw_json, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(account_id, instance_key) DO UPDATE SET
                 name = excluded.name,
                 region = excluded.region,
@@ -464,7 +478,7 @@ impl Db {
                 private_ip = excluded.private_ip,
                 spot = excluded.spot,
                 static_ip = excluded.static_ip,
-                static_ip_name = excluded.static_ip_name,
+                transition_until = NULL,
                 raw_json = excluded.raw_json,
                 updated_at = excluded.updated_at",
             &[
@@ -481,7 +495,6 @@ impl Db {
                 j_opt_text(descriptor.private_ip.as_deref()),
                 j_bool(descriptor.spot),
                 j_bool(descriptor.static_ip),
-                j_opt_text(descriptor.static_ip_name.as_deref()),
                 j_text(raw_json),
                 j_i64(now),
             ],
@@ -533,10 +546,12 @@ impl Db {
             self.exec(sql, &[j_i64(account_id), j_text(instance_key)])
                 .await?;
         }
+        let _ = self
+            .delete_dedupe_for_subject(account_id, QuotaScope::Instance, instance_key)
+            .await;
         Ok(())
     }
 
-    /// 更新实例的电源状态（含过渡态到期时间）。
     /// 换 IP 之后更新实例的地址与静态 IP 标记。
     ///
     /// `new_ip` 传 `None` 表示「实例还没刷新」—— 这时**不能**把库里的旧 IP
@@ -547,20 +562,17 @@ impl Db {
         instance_key: &str,
         new_ip: Option<&str>,
         static_ip: bool,
-        static_ip_name: Option<&str>,
         now: i64,
     ) -> worker::Result<()> {
         self.exec(
             "UPDATE instances SET
                 public_ip = COALESCE(?, public_ip),
                 static_ip = ?,
-                static_ip_name = COALESCE(?, static_ip_name),
                 updated_at = ?
              WHERE account_id = ? AND instance_key = ?",
             &[
                 j_opt_text(new_ip),
                 j_bool(static_ip),
-                j_opt_text(static_ip_name),
                 j_i64(now),
                 j_i64(account_id),
                 j_text(instance_key),
@@ -924,7 +936,7 @@ impl Db {
         Ok(())
     }
 
-    /// 清除阈值状态（用户手动恢复或本账期判定已不再超限）。
+    /// 清除阈值状态并释放对应去重键，使调高阈值后本账期再次超限时能正常触发。
     pub async fn clear_threshold(
         &self,
         account_id: i64,
@@ -937,6 +949,35 @@ impl Db {
                updated_at = ?
              WHERE account_id = ? AND scope = ? AND subject = ?",
             &[
+                j_i64(now),
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+            ],
+        )
+        .await?;
+        let _ = self
+            .delete_dedupe_for_subject(account_id, scope, subject)
+            .await;
+        Ok(())
+    }
+
+    /// 保存规则时同步更新当前快照里的有效配额，让界面立即看到新的额度/百分比。
+    pub async fn sync_usage_quota_override(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        quota_override_bytes: Option<i64>,
+        fallback_bytes: Option<i64>,
+        now: i64,
+    ) -> worker::Result<()> {
+        let effective = quota_override_bytes.filter(|v| *v > 0).or(fallback_bytes);
+        self.exec(
+            "UPDATE usage_current SET quota_bytes = ?, updated_at = ?
+             WHERE account_id = ? AND scope = ? AND subject = ?",
+            &[
+                j_opt_i64(effective),
                 j_i64(now),
                 j_i64(account_id),
                 j_text(scope.as_str()),
@@ -1328,19 +1369,56 @@ impl Db {
         Ok(())
     }
 
-    /// 分组换了 Zone / 后缀：已发布记录名失效，清掉状态让下轮重建。
-    ///
-    /// 只清状态不删记录 —— 旧 Zone 里的 A 记录会在下次收敛时按
-    /// 「记录名不匹配」的路径被删除（那时才知道该去哪个 Zone 删）。
-    pub async fn forget_dns_records_for_group(&self, group_id: i64) -> worker::Result<()> {
-        self.exec(
-            "UPDATE dns_records SET record_id = NULL, published_ip = NULL,
-                    pending_ip = NULL, desired_state = 'unknown'
-             WHERE group_id = ?",
-            &[j_i64(group_id)],
-        )
-        .await?;
-        Ok(())
+    /// 读取某账号全部 `dns_records` 完整状态（用于删号、关闭 DDNS 时摘除旧记录）。
+    pub async fn list_dns_records_full(
+        &self,
+        account_id: i64,
+    ) -> worker::Result<Vec<(QuotaScope, String, crate::dns::DnsRecordState)>> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            scope: String,
+            subject: String,
+            group_id: Option<i64>,
+            zone_id: String,
+            name: String,
+            record_id: Option<String>,
+            published_ip: Option<String>,
+            desired_state: String,
+            pending_ip: Option<String>,
+            missing_once: i64,
+            last_error: Option<String>,
+            updated_at: i64,
+        }
+        let rows: Vec<Row> = self
+            .query(
+                "SELECT scope, subject, group_id, zone_id, name, record_id, published_ip,
+                        desired_state, pending_ip, missing_once, last_error, updated_at
+                 FROM dns_records WHERE account_id = ?",
+                &[j_i64(account_id)],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                let scope = QuotaScope::parse(&row.scope)?;
+                Some((
+                    scope,
+                    row.subject,
+                    crate::dns::DnsRecordState {
+                        group_id: row.group_id,
+                        zone_id: row.zone_id,
+                        name: row.name,
+                        record_id: row.record_id,
+                        published_ip: row.published_ip,
+                        desired_state: crate::dns::DesiredState::parse(&row.desired_state),
+                        pending_ip: row.pending_ip,
+                        missing_once: row.missing_once != 0,
+                        last_error: row.last_error,
+                        updated_at: row.updated_at,
+                    },
+                ))
+            })
+            .collect())
     }
 
     /// 统计每个分组被多少主体使用（设置界面要提示「删除会解绑 N 个实例」）。
@@ -1478,11 +1556,62 @@ impl Db {
     }
 
     // =======================================================================
-    // event_logs（审计 + 告警去重）
+    // dedupe_keys（独立于 event_logs 的原子去重表）
     // =======================================================================
 
-    /// 写一条事件。`dedupe_key` 冲突时**不写入**，返回 `false`
-    /// —— 这就是「恰好一次」告警的原子实现。
+    /// 原子占位。返回 `true` 表示首次占用成功。
+    pub async fn claim_dedupe_key(&self, key: &str, now: i64) -> worker::Result<bool> {
+        let changed = self
+            .exec(
+                "INSERT OR IGNORE INTO dedupe_keys (key, created_at) VALUES (?, ?)",
+                &[j_text(key), j_i64(now)],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    /// 释放单个去重键（例如通知渠道发送失败时回滚，允许下轮重试）。
+    pub async fn release_dedupe_key(&self, key: &str) -> worker::Result<()> {
+        self.exec("DELETE FROM dedupe_keys WHERE key = ?", &[j_text(key)])
+            .await?;
+        Ok(())
+    }
+
+    /// 释放某主体的阈值与告警去重键（解除熔断 / 删除实例时调用）。
+    pub async fn delete_dedupe_for_subject(
+        &self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+    ) -> worker::Result<()> {
+        let s = scope.as_str();
+        let fired = format!("threshold_fired:{account_id}:{s}:{subject}:%");
+        let alert = format!("alert_sent:%:{account_id}:{s}:{subject}:%");
+        self.exec(
+            "DELETE FROM dedupe_keys WHERE key LIKE ? OR key LIKE ?",
+            &[j_text(&fired), j_text(&alert)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_dedupe_for_account(&self, account_id: i64) -> worker::Result<()> {
+        let fired = format!("threshold_fired:{account_id}:%");
+        let alert = format!("alert_sent:%:{account_id}:%");
+        let collect = format!("collect_failed:{account_id}:%");
+        self.exec(
+            "DELETE FROM dedupe_keys WHERE key LIKE ? OR key LIKE ? OR key LIKE ?",
+            &[j_text(&fired), j_text(&alert), j_text(&collect)],
+        )
+        .await?;
+        Ok(())
+    }
+
+    // =======================================================================
+    // event_logs（纯审计日志，清空不影响去重状态）
+    // =======================================================================
+
+    /// 写一条审计日志。
     #[allow(clippy::too_many_arguments)]
     pub async fn add_event(
         &self,
@@ -1490,63 +1619,26 @@ impl Db {
         scope: &str,
         subject: &str,
         kind: &str,
-        dedupe_key: Option<&str>,
         period: &str,
         detail: &str,
         now: i64,
-    ) -> worker::Result<bool> {
-        // 用 `INSERT OR IGNORE` 而不是 `ON CONFLICT(dedupe_key) DO NOTHING`：
-        // dedupe_key 上是**部分**唯一索引（WHERE dedupe_key IS NOT NULL），
-        // SQLite 要求 ON CONFLICT 的目标把 WHERE 子句一并写出才能匹配，
-        // 否则整条语句直接报错 —— 而那会让所有告警静默失败。
-        let changed = self
-            .exec(
-                "INSERT OR IGNORE INTO event_logs
-                   (account_id, scope, subject, kind, dedupe_key, period, detail, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                &[
-                    j_opt_i64(account_id),
-                    j_text(scope),
-                    j_text(subject),
-                    j_text(kind),
-                    j_opt_text(dedupe_key),
-                    j_text(period),
-                    j_text(&truncate(detail, 1_000)),
-                    j_i64(now),
-                ],
-            )
-            .await?;
-        Ok(changed > 0)
-    }
-
-    /// 某类事件最近一次的发生时间（用于冷却判断）。
-    pub async fn last_event_at(
-        &self,
-        account_id: Option<i64>,
-        kind: &str,
-    ) -> worker::Result<Option<i64>> {
-        #[derive(serde::Deserialize)]
-        struct AtRow {
-            created_at: i64,
-        }
-        Ok(match account_id {
-            Some(id) => self
-                .query_first::<AtRow>(
-                    "SELECT created_at FROM event_logs
-                     WHERE kind = ? AND account_id = ? ORDER BY created_at DESC LIMIT 1",
-                    &[j_text(kind), j_i64(id)],
-                )
-                .await?
-                .map(|row| row.created_at),
-            None => self
-                .query_first::<AtRow>(
-                    "SELECT created_at FROM event_logs
-                     WHERE kind = ? ORDER BY created_at DESC LIMIT 1",
-                    &[j_text(kind)],
-                )
-                .await?
-                .map(|row| row.created_at),
-        })
+    ) -> worker::Result<()> {
+        self.exec(
+            "INSERT INTO event_logs
+               (account_id, scope, subject, kind, period, detail, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            &[
+                j_opt_i64(account_id),
+                j_text(scope),
+                j_text(subject),
+                j_text(kind),
+                j_text(period),
+                j_text(&truncate(detail, 1_000)),
+                j_i64(now),
+            ],
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn list_events(
@@ -1590,27 +1682,29 @@ impl Db {
     }
 
     pub async fn clear_events(&self, filter: &EventLogFilter) -> worker::Result<usize> {
-        match (filter.account_id, filter.kind_prefix.as_deref()) {
-            (Some(id), Some(prefix)) if !prefix.is_empty() => {
-                self.exec(
-                    "DELETE FROM event_logs WHERE account_id = ? AND kind LIKE ?",
-                    &[j_i64(id), j_text(&format!("{prefix}%"))],
-                )
-                .await
-            }
-            (Some(id), _) => {
-                self.exec("DELETE FROM event_logs WHERE account_id = ?", &[j_i64(id)])
-                    .await
-            }
-            (None, Some(prefix)) if !prefix.is_empty() => {
-                self.exec(
-                    "DELETE FROM event_logs WHERE kind LIKE ?",
-                    &[j_text(&format!("{prefix}%"))],
-                )
-                .await
-            }
-            (None, _) => self.exec("DELETE FROM event_logs", &[]).await,
+        let mut clauses: Vec<String> = Vec::new();
+        let mut params: Vec<JsValue> = Vec::new();
+        if let Some(id) = filter.account_id {
+            clauses.push("account_id = ?".into());
+            params.push(j_i64(id));
         }
+        if let Some(prefix) = filter.kind_prefix.as_deref().filter(|v| !v.is_empty()) {
+            clauses.push("kind LIKE ?".into());
+            params.push(j_text(&format!("{prefix}%")));
+        }
+        if let Some(keyword) = filter.keyword.as_deref().filter(|v| !v.is_empty()) {
+            clauses.push(
+                "instr(lower(kind || ' ' || detail || ' ' || subject || ' ' || coalesce((SELECT name FROM accounts WHERE accounts.id = event_logs.account_id), '')), lower(?)) > 0"
+                    .into(),
+            );
+            params.push(j_text(keyword));
+        }
+        let sql = if clauses.is_empty() {
+            "DELETE FROM event_logs".to_string()
+        } else {
+            format!("DELETE FROM event_logs WHERE {}", clauses.join(" AND "))
+        };
+        self.exec(&sql, &params).await
     }
 
     // =======================================================================
@@ -1687,13 +1781,17 @@ impl Db {
         Ok(())
     }
 
-    /// 回收超时的 running 任务（进程崩溃 / 超时），**明确置失败而不重放**。
+    /// 回收超时的 running 任务（进程崩溃 / 超时）与长时间未消费的 pending 任务，
+    /// **明确置失败而不重放**。
+    ///
+    /// `running` 超时 2 分钟即回收；`pending` 留 10 分钟（大于 5 分钟 Cron 补偿间隔），
+    /// 避免在 Cron 补偿重投前把刚排队失败的任务提前杀死。
     pub async fn recover_jobs(&self, now: i64) -> worker::Result<usize> {
         self.exec(
             "UPDATE jobs SET status = 'failed', error_msg = '任务执行超时，已中止', finished_at = ?
-             WHERE status IN ('pending', 'running')
-               AND COALESCE(started_at, created_at) < ?",
-            &[j_i64(now), j_i64(now - 120_000)],
+             WHERE (status = 'running' AND COALESCE(started_at, created_at) < ?)
+                OR (status = 'pending' AND created_at < ?)",
+            &[j_i64(now), j_i64(now - 120_000), j_i64(now - 600_000)],
         )
         .await
     }
@@ -1824,6 +1922,11 @@ impl Db {
             > 0)
     }
 
+    pub async fn delete_other_sessions(&self, current_sid: &str) -> worker::Result<usize> {
+        self.exec("DELETE FROM sessions WHERE sid <> ?", &[j_text(current_sid)])
+            .await
+    }
+
     // =======================================================================
     // locks
     // =======================================================================
@@ -1907,6 +2010,13 @@ impl Db {
                 &[j_i64(log_cutoff)],
             )
             .await?;
+
+        // 去重键保留 65 天（覆盖跨月账期与上月残留），不影响当前账期防重
+        self.exec(
+            "DELETE FROM dedupe_keys WHERE created_at < ?",
+            &[j_i64(now - 65 * DAY_MS)],
+        )
+        .await?;
 
         self.exec("DELETE FROM sessions WHERE expires_at <= ?", &[j_i64(now)])
             .await?;

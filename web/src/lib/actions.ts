@@ -40,20 +40,41 @@ export async function login(
 }
 
 export async function logout(): Promise<void> {
+  const prevSiteKey = store.get().session?.turnstile_site_key ?? ''
   try {
     await api.logout()
   } finally {
     store.reset()
-    store.update({ phase: 'unauthenticated' })
+    store.update({
+      phase: 'unauthenticated',
+      session: { authenticated: false, turnstile_site_key: prevSiteKey },
+    })
+    void refreshUnauthenticatedSession()
   }
 }
 
-/** 会话失效：立刻回到登录页，不做多余请求。 */
+/** 会话失效：立刻回到登录页，保留 Turnstile 配置并刷新会话元数据。 */
 export function handleUnauthorized(): void {
   if (store.get().phase === 'unauthenticated') return
+  const prevSiteKey = store.get().session?.turnstile_site_key ?? ''
   store.reset()
-  store.update({ phase: 'unauthenticated' })
+  store.update({
+    phase: 'unauthenticated',
+    session: { authenticated: false, turnstile_site_key: prevSiteKey },
+  })
   toast('登录已失效，请重新登录', 'warn')
+  void refreshUnauthenticatedSession()
+}
+
+async function refreshUnauthenticatedSession(): Promise<void> {
+  try {
+    const session = await api.session(false)
+    if (store.get().phase === 'unauthenticated' && !session.authenticated) {
+      store.update({ session })
+    }
+  } catch {
+    // 保留旧的 turnstile_site_key，不干扰登录页
+  }
 }
 
 export async function loadOverview(): Promise<void> {
@@ -86,18 +107,19 @@ export async function loadSettings(): Promise<void> {
  * 任务失败时把后端错误原样抛出，让调用方决定提示文案；
  * 这里只负责「轮询 + 刷新概览」。
  */
-export async function runJob(submitted: AcceptedJob, successText: string): Promise<void> {
+export async function runJob(submitted: AcceptedJob, successText: string): Promise<boolean> {
   try {
     const job = await waitForJob(submitted.job_id)
     if (job.status === 'success') {
       toast(job.result_msg || successText, 'ok')
       await loadOverview()
-    } else {
-      toast(job.error_msg || '任务执行失败', 'danger')
+      return true
     }
+    toast(job.error_msg || '任务执行失败', 'danger')
+    return false
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    toast(message, 'danger')
+    reportError(error, '任务执行失败')
+    return false
   }
 }
 

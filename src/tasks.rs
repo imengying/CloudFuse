@@ -72,13 +72,14 @@ pub async fn dispatch_cron(env: &Env, scheduled_at: i64) -> Result<()> {
     }
 
     // 维护任务：日报到期 或 需要清理
+    let global_tz = timezone(env).await?;
     let report_due = {
         let config: crate::models::DailyReportConfig = db
             .get_setting(crate::models::setting_key::DAILY_REPORT)
             .await?
             .and_then(|raw| serde_json::from_str::<crate::models::DailyReportConfig>(&raw).ok())
             .unwrap_or_default();
-        crate::scheduler::report_due(&config, now).is_some()
+        crate::scheduler::report_due(&config, now, &global_tz).is_some()
     };
     queue
         .send(TaskMessage::Maintenance { report_due })
@@ -177,23 +178,42 @@ pub async fn consume(env: &Env, message: &TaskMessage) -> Result<()> {
                     "events": report.events,
                 })
             );
-            if *report_due
-                && let Some(message) = crate::scheduler::build_daily_report(&db, now_ms(), &tz).await
-            {
-                let outcome = gate.send(message).await;
-                if outcome.any_success() {
-                    let date = crate::models::local_date(now_ms(), &tz);
-                    // 记录已发送日期，避免窗口内重复推送
-                    if let Ok(Some(raw)) = db.get_setting(crate::models::setting_key::DAILY_REPORT).await
-                        && let Ok(mut config) =
-                            serde_json::from_str::<crate::models::DailyReportConfig>(&raw)
+            if *report_due {
+                let now = now_ms();
+                let mut config: crate::models::DailyReportConfig = db
+                    .get_setting(crate::models::setting_key::DAILY_REPORT)
+                    .await?
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                if let Some(date) = crate::scheduler::report_due(&config, now, &tz) {
+                    let report_tz = if config.timezone.trim().is_empty() {
+                        tz.as_str()
+                    } else {
+                        config.timezone.as_str()
+                    };
+                    if let Some(message) =
+                        crate::scheduler::build_daily_report(&db, now, report_tz).await
                     {
-                        config.last_sent_date = Some(date);
-                        if let Ok(json) = serde_json::to_string(&config) {
+                        let outcome = gate.send(message).await;
+                        if outcome.any_success() {
+                            config.last_sent_date = Some(date.clone());
+                            if let Ok(json) = serde_json::to_string(&config) {
+                                let _ = db
+                                    .set_setting(
+                                        crate::models::setting_key::DAILY_REPORT,
+                                        &json,
+                                        now_ms(),
+                                    )
+                                    .await;
+                            }
                             let _ = db
-                                .set_setting(
-                                    crate::models::setting_key::DAILY_REPORT,
-                                    &json,
+                                .add_event(
+                                    None,
+                                    "",
+                                    "",
+                                    "daily_report",
+                                    &date,
+                                    &format!("日报已推送（{date}）"),
                                     now_ms(),
                                 )
                                 .await;

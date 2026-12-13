@@ -106,37 +106,21 @@ impl JobTask {
             | JobTask::DnsSync { account_id } => Some(*account_id),
         }
     }
+}
 
-    /// 任务互斥锁名。同一实例的启停共用一把锁，避免并发指令。
-    ///
-    /// 目前互斥由调度器内的 `locks` 表调用完成；保留此方法是为了让
-    /// 「任务 → 锁」的映射只有一个来源，便于将来把锁下沉到 jobs 层。
-    #[allow(dead_code)]
-    pub fn lock_name(&self) -> Option<String> {
-        match self {
-            JobTask::RefreshAll { .. } => Some("job:refresh_all".into()),
-            JobTask::RefreshAccount { account_id }
-            | JobTask::VerifyAccount { account_id }
-            | JobTask::DnsSync { account_id } => Some(format!("job:refresh:{account_id}")),
-            // 换 IP 与启停共用实例锁：两者都会改 IP / 状态，并发会互相踩
-            JobTask::Power {
-                account_id,
-                instance_key,
-                ..
-            }
-            | JobTask::RotateIp {
-                account_id,
-                instance_key,
-                ..
-            }
-            | JobTask::DeleteInstance {
-                account_id,
-                instance_key,
-                ..
-            } => Some(format!("job:instance:{account_id}:{instance_key}")),
-            JobTask::NotifyTest { .. } | JobTask::DailyReport => None,
-        }
+/// 实例级操作互斥锁（与定时/熔断/保活共用同一把锁 `instance:<acct>:<key>`）。
+async fn acquire_instance_lock(db: &Db, account_id: i64, instance_key: &str) -> Result<(String, String), String> {
+    let lock = format!("instance:{account_id}:{instance_key}");
+    let owner = crate::crypto::random_hex(8).map_err(|e| e.to_string())?;
+    let ttl = crate::scheduler::INSTANCE_LOCK_TTL_MINUTES * 60_000;
+    if !db
+        .acquire_lock(&lock, &owner, now_ms(), ttl)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("该实例正在执行其它操作，请稍后重试".into());
     }
+    Ok((lock, owner))
 }
 
 /// 执行一个任务。返回用户可读的结果摘要。
@@ -261,58 +245,86 @@ pub async fn execute(
                     runtime.provider.display_name()
                 ));
             }
-            let instance = db
-                .get_instance(*account_id, instance_key)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "实例不存在".to_string())?;
+            let (lock, owner) = acquire_instance_lock(&db, *account_id, instance_key).await?;
+            let result = async {
+                let instance = db
+                    .get_instance(*account_id, instance_key)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "实例不存在".to_string())?;
 
-            let power: crate::provider::PowerAction = (*action).into();
-            runtime
-                .client
-                .set_power(
-                    instance_key,
-                    power,
-                    &instance.region,
-                    instance.stop_mode_enum(),
-                )
-                .await
-                .map_err(|e| e.short())?;
-
-            let next = match power {
-                crate::provider::PowerAction::Start => {
-                    crate::provider::InstanceStatus::Starting
+                let power: crate::provider::PowerAction = (*action).into();
+                // 对齐 CDT-Monitor：抢占式保活启用时禁止手动关机；本账期熔断停机后禁止手动开机。
+                if matches!(power, crate::provider::PowerAction::Stop)
+                    && runtime.capabilities.spot_keep_alive
+                    && instance.keep_alive_enabled()
+                {
+                    return Err("抢占式保活已启用，请先关闭保活后再手动关机".into());
                 }
-                crate::provider::PowerAction::Stop => crate::provider::InstanceStatus::Stopping,
-            };
-            let _ = db
-                .set_instance_status(
-                    *account_id,
-                    instance_key,
-                    crate::db::status_key(&next),
-                    Some(now_ms() + 180_000),
-                    now_ms(),
-                )
-                .await;
-            let _ = db
-                .add_event(
-                    Some(*account_id),
-                    crate::provider::QuotaScope::Instance.as_str(),
-                    instance_key,
-                    "manual_power",
-                    None,
-                    "",
-                    match power {
-                        crate::provider::PowerAction::Start => "手动开机",
-                        crate::provider::PowerAction::Stop => "手动停机",
-                    },
-                    now_ms(),
-                )
-                .await;
-            Ok(match power {
-                crate::provider::PowerAction::Start => "已下发开机指令".into(),
-                crate::provider::PowerAction::Stop => "已下发停机指令".into(),
-            })
+                if matches!(power, crate::provider::PowerAction::Start)
+                    && crate::scheduler::is_threshold_stop_blocked(
+                        &db,
+                        runtime.provider,
+                        *account_id,
+                        instance_key,
+                        &instance.region,
+                    )
+                    .await
+                {
+                    return Err(
+                        "本账期已触发流量熔断停机，禁止开机；请调高或关闭阈值并刷新，或等待下个账期"
+                            .into(),
+                    );
+                }
+
+                runtime
+                    .client
+                    .set_power(
+                        instance_key,
+                        power,
+                        &instance.region,
+                        instance.stop_mode_enum(),
+                    )
+                    .await
+                    .map_err(|e| e.short())?;
+
+                let next = match power {
+                    crate::provider::PowerAction::Start => {
+                        crate::provider::InstanceStatus::Starting
+                    }
+                    crate::provider::PowerAction::Stop => crate::provider::InstanceStatus::Stopping,
+                };
+                let _ = db
+                    .set_instance_status(
+                        *account_id,
+                        instance_key,
+                        crate::db::status_key(&next),
+                        Some(now_ms() + 180_000),
+                        now_ms(),
+                    )
+                    .await;
+                let _ = db
+                    .add_event(
+                        Some(*account_id),
+                        crate::provider::QuotaScope::Instance.as_str(),
+                        instance_key,
+                        "manual_power",
+                        "",
+                        match power {
+                            crate::provider::PowerAction::Start => "手动开机",
+                            crate::provider::PowerAction::Stop => "手动停机",
+                        },
+                        now_ms(),
+                    )
+                    .await;
+                Ok(match power {
+                    crate::provider::PowerAction::Start => "已下发开机指令".into(),
+                    crate::provider::PowerAction::Stop => "已下发停机指令".into(),
+                })
+            }
+            .await;
+            let _ = db.release_lock(&lock, &owner).await;
+            result
         }
         JobTask::RotateIp {
             account_id,
@@ -331,52 +343,77 @@ pub async fn execute(
                     runtime.provider.display_name()
                 ));
             }
-            let instance = db
-                .get_instance(*account_id, instance_key)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "实例不存在".to_string())?;
+            let (lock, owner) = acquire_instance_lock(&db, *account_id, instance_key).await?;
+            let result = async {
+                let instance = db
+                    .get_instance(*account_id, instance_key)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "实例不存在".to_string())?;
 
-            let rotated = runtime
-                .client
-                .rotate_ip(instance_key, &instance.region)
-                .await
-                .map_err(|e| e.short())?;
+                let rotated = runtime
+                    .client
+                    .rotate_ip(instance_key, &instance.region)
+                    .await
+                    .map_err(|e| e.short())?;
 
-            // 立即把已知信息落库：静态 IP 标记与名称必须更新，否则下一次换 IP
-            // 会拿旧名称去解绑，失败后新 IP 悬空计费。新 IP 可能还读不到，
-            // 那就交给下一轮采集 —— 不在这里编造。
-            let _ = db
-                .update_instance_ip(
-                    *account_id,
-                    instance_key,
-                    rotated.new_ip.as_deref(),
-                    true,
-                    Some(&rotated.static_ip_name),
-                    now_ms(),
-                )
-                .await;
-            let _ = db
-                .add_event(
-                    Some(*account_id),
-                    crate::provider::QuotaScope::Instance.as_str(),
-                    instance_key,
-                    "manual_rotate_ip",
-                    None,
-                    "",
-                    &format!(
-                        "手动换 IP：{} → {}",
-                        rotated.old_ip.as_deref().unwrap_or("无"),
-                        rotated.new_ip.as_deref().unwrap_or("（待采集）"),
-                    ),
-                    now_ms(),
-                )
-                .await;
-            Ok(format!(
-                "已更换公网 IP：{} → {}",
-                rotated.old_ip.as_deref().unwrap_or("无"),
-                rotated.new_ip.as_deref().unwrap_or("（实例刷新后可见）"),
-            ))
+                let _ = db
+                    .update_instance_ip(
+                        *account_id,
+                        instance_key,
+                        rotated.new_ip.as_deref(),
+                        true,
+                        now_ms(),
+                    )
+                    .await;
+
+                // 换完 IP 立即同步 DDNS（如果拿到了新 IP），避免等待 5 分钟 Cron
+                let mut dns_note = None;
+                if rotated.new_ip.is_some() && runtime.capabilities.dns_linkage {
+                    let mut dns_report = crate::scheduler::CronReport::default();
+                    match crate::scheduler::reconcile_account_dns(
+                        &db,
+                        &crypto,
+                        &account,
+                        &runtime,
+                        &mut dns_report,
+                    )
+                    .await
+                    {
+                        Ok(changed) if changed > 0 => dns_note = Some("已同步 DDNS".to_string()),
+                        Ok(_) => {}
+                        Err(err) => dns_note = Some(format!("DDNS 同步失败（后续巡检重试）：{err}")),
+                    }
+                }
+
+                let mut summary = format!(
+                    "已更换公网 IP：{} → {}",
+                    rotated.old_ip.as_deref().unwrap_or("无"),
+                    rotated.new_ip.as_deref().unwrap_or("（实例刷新后可见）"),
+                );
+                if let Some(note) = dns_note {
+                    summary.push_str(&format!("；{note}"));
+                }
+                if let Some(warn) = &rotated.release_warning {
+                    summary.push_str(&format!("；⚠️ {warn}"));
+                }
+
+                let _ = db
+                    .add_event(
+                        Some(*account_id),
+                        crate::provider::QuotaScope::Instance.as_str(),
+                        instance_key,
+                        "manual_rotate_ip",
+                        "",
+                        &summary,
+                        now_ms(),
+                    )
+                    .await;
+                Ok(summary)
+            }
+            .await;
+            let _ = db.release_lock(&lock, &owner).await;
+            result
         }
         JobTask::DeleteInstance {
             account_id,
@@ -395,65 +432,69 @@ pub async fn execute(
                     runtime.provider.display_name()
                 ));
             }
-            let instance = db
-                .get_instance(*account_id, instance_key)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "实例不存在".to_string())?;
+            let (lock, owner) = acquire_instance_lock(&db, *account_id, instance_key).await?;
+            let result = async {
+                let instance = db
+                    .get_instance(*account_id, instance_key)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "实例不存在".to_string())?;
 
-            // 1) 先摘 DNS：实例删掉后就没人认领那条 A 记录了
-            let dns_note = match crate::scheduler::withdraw_dns_before_delete(
-                &db, &crypto, *account_id, instance_key,
-            )
-            .await
-            {
-                Ok(Some(name)) => Some(format!("已摘除 DNS 记录 {name}")),
-                Ok(None) => None,
-                // 摘除失败必须停下：否则会留下指向已删除实例的记录
-                Err(err) => return Err(format!("摘除 DNS 记录失败，已中止删除：{err}")),
-            };
-
-            // 2) 删除实例并释放静态 IP
-            let outcome = runtime
-                .client
-                .delete_instance(instance_key, &instance.region)
-                .await
-                .map_err(|e| e.short())?;
-
-            // 3) 清理本地数据（配置 / 用量 / 历史 / DNS 状态）
-            db.delete_instance_data(*account_id, instance_key)
-                .await
-                .map_err(|e| e.to_string())?;
-
-            let mut notes = vec!["实例已删除".to_string()];
-            if let Some(note) = dns_note {
-                notes.push(note);
-            }
-            if !outcome.released_static_ips.is_empty() {
-                notes.push(format!(
-                    "已释放静态 IP：{}",
-                    outcome.released_static_ips.join("、")
-                ));
-            }
-            if !outcome.failed_static_ips.is_empty() {
-                notes.push(format!(
-                    "⚠️ 以下静态 IP 释放失败，仍在计费，请手动处理：{}",
-                    outcome.failed_static_ips.join("、")
-                ));
-            }
-            let _ = db
-                .add_event(
-                    Some(*account_id),
-                    crate::provider::QuotaScope::Instance.as_str(),
-                    instance_key,
-                    "manual_delete_instance",
-                    None,
-                    "",
-                    &notes.join("；"),
-                    now_ms(),
+                // 1) 先摘 DNS：实例删掉后就没人认领那条 A 记录了
+                let dns_note = match crate::scheduler::withdraw_dns_before_delete(
+                    &db, &crypto, *account_id, instance_key,
                 )
-                .await;
-            Ok(notes.join("；"))
+                .await
+                {
+                    Ok(Some(name)) => Some(format!("已摘除 DNS 记录 {name}")),
+                    Ok(None) => None,
+                    Err(err) => return Err(format!("摘除 DNS 记录失败，已中止删除：{err}")),
+                };
+
+                // 2) 删除实例并释放静态 IP
+                let outcome = runtime
+                    .client
+                    .delete_instance(instance_key, &instance.region)
+                    .await
+                    .map_err(|e| e.short())?;
+
+                // 3) 清理本地数据（配置 / 用量 / 历史 / DNS 状态 / 去重键）
+                db.delete_instance_data(*account_id, instance_key)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                let mut notes = vec!["实例已删除".to_string()];
+                if let Some(note) = dns_note {
+                    notes.push(note);
+                }
+                if !outcome.released_static_ips.is_empty() {
+                    notes.push(format!(
+                        "已释放静态 IP：{}",
+                        outcome.released_static_ips.join("、")
+                    ));
+                }
+                if !outcome.failed_static_ips.is_empty() {
+                    notes.push(format!(
+                        "⚠️ 以下静态 IP 释放失败，仍在计费，请手动处理：{}",
+                        outcome.failed_static_ips.join("、")
+                    ));
+                }
+                let _ = db
+                    .add_event(
+                        Some(*account_id),
+                        crate::provider::QuotaScope::Instance.as_str(),
+                        instance_key,
+                        "manual_delete_instance",
+                        "",
+                        &notes.join("；"),
+                        now_ms(),
+                    )
+                    .await;
+                Ok(notes.join("；"))
+            }
+            .await;
+            let _ = db.release_lock(&lock, &owner).await;
+            result
         }
         JobTask::DnsSync { account_id } => {
             let account = db
@@ -466,57 +507,17 @@ pub async fn execute(
             if !runtime.capabilities.dns_linkage {
                 return Err("当前云厂商不支持 DNS 联动".into());
             }
-            let rules = db.list_quota_rules(*account_id).await.map_err(|e| e.to_string())?;
-            let usage = db.list_usage(*account_id).await.map_err(|e| e.to_string())?;
-            let instances = db
-                .list_instances(*account_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut changed = 0;
-            for instance in &instances {
-                let rule = rules.iter().find(|rule| {
-                    rule.scope == crate::provider::QuotaScope::Instance.as_str()
-                        && rule.subject == instance.instance_key
-                });
-                // 必须选了分组才会发布：只开开关不选分组 = 还没决定发到哪
-                let Some(binding) = crate::scheduler::load_dns_binding(
-                    &db,
-                    *account_id,
-                    crate::provider::QuotaScope::Instance,
-                    &instance.instance_key,
-                )
-                .await
-                else {
-                    continue;
-                };
-                let (group, label) = binding;
-                let token = crate::scheduler::decrypt_dns_token(&crypto, &group)?;
-                let row = usage.iter().find(|row| {
-                    row.scope == crate::provider::QuotaScope::Instance.as_str()
-                        && row.subject == instance.instance_key
-                });
-                let want = crate::scheduler::dns_wants_published(
-                    &runtime.capabilities,
-                    instance,
-                    row,
-                    rule,
-                );
-                match crate::scheduler::reconcile_dns(
-                    &db,
-                    &crypto,
-                    *account_id,
-                    instance,
-                    want,
-                    &group,
-                    &label,
-                    &token,
-                )
-                .await
-                {
-                    Ok(message) if message != "DNS 已是最新" => changed += 1,
-                    Ok(_) => {}
-                    Err(err) => return Err(err),
-                }
+            let mut report = crate::scheduler::CronReport::default();
+            let changed = crate::scheduler::reconcile_account_dns(
+                &db,
+                &crypto,
+                &account,
+                &runtime,
+                &mut report,
+            )
+            .await?;
+            if report.retry_needed {
+                return Err(report.notes.join("；"));
             }
             Ok(format!("DNS 同步完成，{changed} 条记录有变更"))
         }

@@ -4,10 +4,10 @@
 
 首批支持两家云：
 
-| 厂商 | 配额粒度 | 流量监控 | 余额 | 开机/停机 | 定时开关机 | 阈值自动停机 | DNS 熔断 | 换 IP | 删除实例 | 配额查询 | 告警 |
-| --- | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| 阿里云 CDT | 账号级共享 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ✅ |
-| AWS 光帆 | 实例级套餐 | ✅ | ❌ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 厂商 | 配额粒度 | 流量监控 | 余额 | 开机/停机 | 定时开关机 | 阈值自动停机 | DNS 熔断 | 换 IP | 删除实例 | 告警 |
+| --- | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
+| 阿里云 CDT | 账号级共享 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ |
+| AWS 光帆 | 实例级套餐 | ✅ | ❌ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 「❌」不是没做完 —— 是这些厂商**本来就没有**对应能力（光帆不提供账户余额，
 也没有定时开关机的语义）。能力矩阵是唯一事实来源：后端按它校验，
@@ -22,9 +22,9 @@
 
 - **后端**：Rust `stable` + `edition 2024`，编译为 Wasm（`worker-build`）。
 - **前端**：Bun + TypeScript 严格模式 + 原生 DOM + 按需加载的 ECharts。
-  没有 React / Vue / Tailwind，首屏 JS 约 **15 KB gzip**。
-- **数据**：Cloudflare D1（15 张表，单一 `0001_init.sql`）+ Queues + Cron。
-  历史与日志保留 32 天、任务记录 7 天，由每轮 Cron 的维护任务清理。
+  没有 React / Vue / Tailwind，首屏 JS **≤ 24 KiB gzip**。
+- **数据**：Cloudflare D1（16 张表，单一 `0001_init.sql`）+ Queues + Cron。
+  历史与日志保留 32 天、任务记录 7 天、告警去重键独立存储，由每轮 Cron 的维护任务清理。
 - **零云厂商 SDK**：阿里云 RPC V1 签名与 AWS SigV4 都是手写实现，
   包体积与冷启动都可控（Wasm 约 **1.3 MB**）。
 - **凭据**：AES-256-GCM，AAD 绑定 `cloudfuse/v1/<provider>/<purpose>`，
@@ -131,7 +131,7 @@
 
 ### AWS 光帆
 
-1. 创建 IAM 用户，授予监控与启停所需的最小策略：
+1. 创建 IAM 用户，按需授予 Lightsail 最小权限策略（监控 + 启停 + 换 IP + 删除实例）：
 
 ```json
 {
@@ -141,9 +141,16 @@
       "Effect": "Allow",
       "Action": [
         "lightsail:GetInstances",
+        "lightsail:GetInstance",
         "lightsail:GetInstanceMetricData",
         "lightsail:StartInstance",
-        "lightsail:StopInstance"
+        "lightsail:StopInstance",
+        "lightsail:GetStaticIps",
+        "lightsail:AllocateStaticIp",
+        "lightsail:DetachStaticIp",
+        "lightsail:AttachStaticIp",
+        "lightsail:ReleaseStaticIp",
+        "lightsail:DeleteInstance"
       ],
       "Resource": "*"
     }
@@ -151,14 +158,16 @@
 }
 ```
 
-> 只在配置「超限自动停机」或手动点「停止」时才会调用 `StartInstance` /
-> `StopInstance`；只想告警的话可以从策略里去掉这两条。
-
-> **停机后公网 IPv4 会变**：光帆停机释放 IPv4、开机重新分配，IPv6 则固定不变。
-> 面板会在停机状态提示这一点；如果你拿旧 IP 写了白名单或 DNS，记得开机后同步。
+> - **仅监控与告警**：只需要 `GetInstances` 与 `GetInstanceMetricData`。
+> - **启停 / 超限自动停机**：额外需要 `StartInstance`、`StopInstance`。
+> - **一键换 IP**：额外需要 `GetInstance`、`GetStaticIps`、`AllocateStaticIp`、`DetachStaticIp`、`AttachStaticIp`、`ReleaseStaticIp`。
+> - **删除实例（含释放关联静态 IP）**：额外需要 `DeleteInstance`、`GetStaticIps`、`ReleaseStaticIp`。
 >
-> 也不需要显式授予 STS：`sts:GetCallerIdentity` **不需要任何 IAM 权限**即可调用，
-> 用于识别「这是哪个 AWS 账号」（Lightsail 的任何响应里都没有账号 ID）。
+> **指标保留期说明**：AWS Lightsail 原生指标最长保留 **14 天**；面板会将每日用量幂等写入本地 D1 账本（`usage_ledger`），只要持续巡检即可完整累计整月流量。
+>
+> **停机后公网 IPv4 会变**：光帆未绑定静态 IP 的实例停机释放 IPv4、开机重新分配，IPv6 固定不变。面板会在停机状态按是否为静态 IP 分别提示。
+>
+> 无需显式授予 STS：`sts:GetCallerIdentity` **不需要任何 IAM 权限**即可调用，用于识别 AWS 账号 ID。
 
 2. 在面板里填 Access Key / Secret（STS 临时凭据可额外填 Session Token），
    并勾选需要监控的区域（最多 8 个）。
@@ -194,10 +203,10 @@ bun run test          # 完整链路（下文全部）
 
 | 命令 | 覆盖 |
 | --- | --- |
-| `cargo test` | 144 个单测：AES-GCM 与 AAD、阿里云 RPC V1 官方签名样例、**AWS SigV4 官方测试向量**、能力矩阵逐项断言、bundle 额度按区域减半、日账本归集、Cron、日报 |
-| `bun run test:worker` | Miniflare 集成：真实 D1 + 全量拦截出站。含「AWS 电源接口 403 且零出站请求」、账本幂等、跨月归零、告警恰好一次、采集失败不写 0 |
-| `bun run test:web` | 前端能力矩阵回归：AWS 卡片里不存在电源/余额/定时控件；组件源码禁止出现厂商字符串比较 |
-| `bun run check:bundle` | 体积闸门：Wasm ≤ 4 MiB（gzip ≤ 1.4 MiB）、首屏 JS ≤ 180 KiB gzip、Worker 包 ≤ 64 MiB |
+| `cargo test` | 189 个单测：AES-GCM 与 AAD、阿里云 RPC V1 签名与 BSS 解析、**AWS SigV4 官方测试向量**、能力矩阵、套餐额度与区域半额度、日账本归集、Cron、日报、部分凭据合并与路径解码 |
+| `bun run test:worker` | Miniflare 集成：真实 D1 + 全量拦截出站。含阿里云/AWS 全链路、熔断停机与锁定、账本幂等、部分区域失败保护、DDNS 发布/摘除/换 IP 联动、去重表隔离、会话管理 |
+| `bun run test:web` | 前端能力矩阵与组件回归：能力驱动 DOM 渲染、熔断/保活按钮保护、时间轴槽位增量计算、禁止组件出现厂商字符串分支 |
+| `bun run check:bundle` | 体积闸门：Wasm ≤ 1540 KiB（gzip ≤ 540 KiB）、首屏 JS ≤ 24 KiB gzip、Worker 包 ≤ 64 MiB |
 | `bun run check:config` | 配置自检：禁止云厂商 SDK、禁止前端框架、绑定与 Cron 一致性 |
 
 ---
@@ -210,7 +219,7 @@ src/
 ├─ provider/         ★ 厂商差异只允许出现在这里
 │  ├─ mod.rs         ProviderId / Capabilities / ProviderClient
 │  ├─ aliyun.rs      RPC V1 签名 + CDT / ECS / BSS
-│  ├─ lightsail.rs   SigV4 + GetInstances / GetInstanceMetricData
+│  ├─ lightsail.rs   SigV4 + 实例/指标/启停/换 IP/删除与 STS 校验
 │  └─ quota.rs       套餐额度推导（含区域半额度）
 ├─ collector.rs      统一采集：发现 → 读取 → 幂等落库
 ├─ view.rs           ★ 展示计算（色阶 / 条宽 / 遮罩 / 阈值刻度）

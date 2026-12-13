@@ -67,6 +67,35 @@ impl ProviderId {
         }
     }
 
+    /// 把配额主体或实例键归一化为可读的 DNS 派生基名（不含区域前缀）。
+    ///
+    /// 厂商主键编码规则必须收敛在 provider 层，禁止上层直接调用某家厂商的 split 函数。
+    pub fn dns_subject_base(self, subject: &str) -> &str {
+        match self {
+            ProviderId::AliyunCdt => subject,
+            ProviderId::AwsLightsail => lightsail::split_key(subject).1,
+        }
+    }
+
+    /// 给定一台实例，返回其对应的配额主体 `(scope, subject)`。
+    ///
+    /// * 阿里云 CDT（账号级）：按实例地域映射到 `domestic` / `overseas` 流量池；
+    /// * AWS 光帆（实例级）：直接以 `instance_key` 为主体。
+    pub fn instance_quota_subject(self, instance_key: &str, region: &str) -> (QuotaScope, String) {
+        match self {
+            ProviderId::AliyunCdt => {
+                let r = region.trim().to_ascii_lowercase();
+                let pool = if r.starts_with("cn-") && r != "cn-hongkong" {
+                    "domestic"
+                } else {
+                    "overseas"
+                };
+                (QuotaScope::Account, pool.to_string())
+            }
+            ProviderId::AwsLightsail => (QuotaScope::Instance, instance_key.to_string()),
+        }
+    }
+
     /// 能力矩阵。**新增能力时必须补齐两个分支**，否则编译失败。
     pub const fn capabilities(self) -> Capabilities {
         match self {
@@ -292,12 +321,8 @@ pub struct InstanceDescriptor {
     pub spot: bool,
     /// 公网 IPv4 是否为静态 IP。
     ///
-    /// 只有静态 IP 在停机再开机后保持不变。DDNS 需要它来判断
-    /// 「开机后 IP 变了」是真实变更还是采集噪声。
+    /// 只有静态 IP 在停机再开机后保持不变。
     pub static_ip: bool,
-    /// 静态 IP 的名称（仅光帆有；阿里云为空）。
-    /// 换 IP 时要靠它解绑旧地址。
-    pub static_ip_name: Option<String>,
 }
 
 /// 实例状态。厂商原始状态字符串在 [`InstanceStatus::raw`] 里保留。
@@ -443,10 +468,13 @@ impl ProviderError {
                 // 时间戳过期/格式不对：重试会重新生成时间戳并重签，能自行恢复。
                 // 本机时钟漂移时这是**唯一**能靠重试救回来的错误。
                 let detail = format!("{code} {}", message.to_ascii_lowercase());
-                let timestamp_error = detail.contains("timestamp")
+                let timestamp_error = (detail.contains("timestamp")
                     && (detail.contains("expired")
                         || detail.contains("notsupplied")
-                        || detail.contains("missing"));
+                        || detail.contains("missing")))
+                    || code == "requestexpired"
+                    || (code == "invalidsignatureexception"
+                        && (detail.contains("expired") || detail.contains("not yet current")));
                 // CDT 的空明细是接口异步计量导致的瞬态结果，
                 // 重试才有意义（`query_cdt_traffic` 的「连续 3 次」依赖它）。
                 code == "invalidtrafficdetails"
@@ -736,6 +764,8 @@ pub struct RotatedIp {
     /// 换完立即读到的 IP；为空表示实例还没刷新，采集器下一轮会拿到。
     pub new_ip: Option<String>,
     pub static_ip_name: String,
+    /// 旧静态 IP 释放失败时的告警文案（非空表示该静态 IP 仍在计费）。
+    pub release_warning: Option<String>,
 }
 
 /// 账期。由 Provider 的计费口径决定，与面板时区无关。
@@ -1048,22 +1078,6 @@ mod tests {
             ledger: None,
         };
         assert_eq!(reading.used_bytes(), 350);
-    }
-
-    // -----------------------------------------------------------------------
-    // 区域套餐池（光帆的真实计费单位）
-    // -----------------------------------------------------------------------
-
-    fn inst(key: &str, region: &str, bundle: &str, quota: Option<i64>) -> InstanceDescriptor {
-        InstanceDescriptor {
-            key: key.into(),
-            name: key.into(),
-            region: region.into(),
-            bundle_id: Some(bundle.into()),
-            monthly_quota_bytes: quota,
-            status: InstanceStatus::Running,
-            ..InstanceDescriptor::default()
-        }
     }
 
     #[test]

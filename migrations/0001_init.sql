@@ -35,8 +35,7 @@ CREATE TABLE settings (
 --   aws_lightsail {"access_key_id","secret_access_key","session_token"?}
 -- provider_config 是非敏感配置（可安全下发前端）：
 --   aliyun_cdt    {"site":"china|intl","region_id":"cn-hongkong","instance_id":"i-xxx"?}
---   aws_lightsail {"regions":["us-east-1"],"default_threshold_bytes":0,
---                  "instance_quota_overrides":{"name":bytes}}
+--   aws_lightsail {"regions":["us-east-1"],"default_threshold_gb":0,"monitored_instances":[]}
 -- ---------------------------------------------------------------------------
 CREATE TABLE accounts (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,10 +85,7 @@ CREATE TABLE instances (
   private_ip          TEXT,
   spot                INTEGER NOT NULL DEFAULT 0,
   -- 公网 IPv4 是否为静态 IP：只有静态 IP 停机再开机后不变。
-  -- DDNS 靠它区分「IP 真的变了」与「采集噪声」。
   static_ip           INTEGER NOT NULL DEFAULT 0,
-  -- 静态 IP 名称（光帆）。换 IP 时用于解绑旧地址。
-  static_ip_name      TEXT,
   keep_alive          INTEGER NOT NULL DEFAULT 0,
   stop_mode           TEXT    CHECK (stop_mode IS NULL OR stop_mode IN ('StopCharging', 'KeepCharging')),
   -- simple = 每日 HH:MM（schedule_*_time），advanced = 五字段 Cron（schedule_*_cron）
@@ -267,13 +263,7 @@ CREATE TABLE dns_records (
 );
 
 -- ---------------------------------------------------------------------------
--- event_logs：审计日志 + 告警去重 / 冷却
---
--- dedupe_key 上的部分唯一索引让 INSERT OR IGNORE 成为原子的「恰好一次」：
---   threshold_fired:<acct>:<scope>:<subject>:<period>
---   alert_sent:<channel>:<acct>:<scope>:<subject>:<period>
---   collect_failed:<acct>:<day>          （按天冷却）
--- 冷却另用 (kind, account_id, created_at) 索引取最近一条。
+-- event_logs：审计日志（用户可清空，绝不影响去重与冷却状态）
 -- ---------------------------------------------------------------------------
 CREATE TABLE event_logs (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -281,15 +271,25 @@ CREATE TABLE event_logs (
   scope       TEXT    NOT NULL DEFAULT '',
   subject     TEXT    NOT NULL DEFAULT '',
   kind        TEXT    NOT NULL,
-  dedupe_key  TEXT,
   period      TEXT    NOT NULL DEFAULT '',
   detail      TEXT    NOT NULL DEFAULT '',
   created_at  INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX idx_event_logs_dedupe
-  ON event_logs (dedupe_key) WHERE dedupe_key IS NOT NULL;
-CREATE INDEX idx_event_logs_cooldown ON event_logs (kind, account_id, created_at DESC);
 CREATE INDEX idx_event_logs_recent ON event_logs (created_at DESC);
+CREATE INDEX idx_event_logs_account ON event_logs (account_id, created_at DESC);
+
+-- ---------------------------------------------------------------------------
+-- dedupe_keys：原子去重与冷却表（独立于 event_logs，清空日志不会导致重复告警/熔断）
+--   threshold_fired:<acct>:<scope>:<subject>:<period>
+--   alert_sent:<channel>:<acct>:<scope>:<subject>:<period>
+--   collect_failed:<acct>:<hour_bucket>
+--   health_stalled:<hour_bucket>
+-- ---------------------------------------------------------------------------
+CREATE TABLE dedupe_keys (
+  key        TEXT PRIMARY KEY,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_dedupe_keys_created ON dedupe_keys (created_at);
 
 -- ---------------------------------------------------------------------------
 -- jobs：任务状态机（202 Accepted + 轮询）
@@ -344,7 +344,7 @@ INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
   ('schema_version',  '1', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('timezone',        'UTC+8', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('daily_report',    '{"enabled":false,"time":"09:00","timezone":"UTC+8"}', CAST(strftime('%s','now') AS INTEGER) * 1000),
-  ('advanced',        '{"log_level":"error","job_lock_ttl_ms":600000,"session_ttl_ms":604800000,"history_hourly_keep":25,"history_daily_keep":31}', CAST(strftime('%s','now') AS INTEGER) * 1000),
+  ('advanced',        '{"log_level":"error","job_lock_ttl_ms":600000,"session_ttl_ms":604800000}', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('telegram',        '{"enabled":false,"token_enc":null,"chat_id":null}', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('bark',            '{"enabled":false,"server_url":"https://api.day.app","device_key_enc":null,"normal_level":"active","alert_level":"critical"}', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('turnstile',       '{"enabled":false,"site_key":null,"secret_enc":null}', CAST(strftime('%s','now') AS INTEGER) * 1000);

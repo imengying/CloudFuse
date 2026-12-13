@@ -157,6 +157,8 @@ globalRecord.window = Object.assign(globalRecord.window ?? {}, {
 const { can, CAPABILITY_BOOLEAN_KEYS, REQUIRED_CAPABILITY_KEYS, assertCapabilitiesShape } =
   await import('@/lib/capabilities')
 const { accountCard } = await import('@/components/AccountCard')
+const { defaultDnsLabel } = await import('@/components/QuotaEditor')
+const { buildTimelineSlots } = await import('@/components/HistoryModal')
 const { humanBytes } = await import('@/api/client')
 type AccountOverview = import('@/api/client').AccountOverview
 
@@ -237,7 +239,6 @@ function aliyunAccount(): AccountOverview {
         public_ipv6_masked: null,
         private_ip: '10.0.0.1',
         static_ip: false,
-        static_ip_name: null,
         spot: true,
         keep_alive: true,
         stop_mode: 'StopCharging',
@@ -278,6 +279,7 @@ function aliyunAccount(): AccountOverview {
         tone: 'ok',
         percent_text: '6.0%',
         quota_gb: 200,
+        quota_override_gb: null,
         sample_status: 'ok',
         sample_error: null,
         sampled_at: Date.now(),
@@ -291,6 +293,7 @@ function aliyunAccount(): AccountOverview {
         dns_label: '',
         dns_record_name: 'overseas.lightsail.example.com',
         threshold_fired: false,
+        threshold_blocked: false,
         dns: null,
       },
     ],
@@ -325,7 +328,6 @@ function awsAccount(): AccountOverview {
         public_ipv6_masked: null,
         private_ip: '172.26.0.5',
         static_ip: false,
-        static_ip_name: null,
         // 后端在 AWS 下不会下发这些字段（stop_mode / schedule / keep_alive）
       },
     ],
@@ -355,6 +357,7 @@ function awsAccount(): AccountOverview {
         tone: 'ok',
         percent_text: '10.0%',
         quota_gb: 1000,
+        quota_override_gb: null,
         sample_status: 'ok',
         sample_error: null,
         sampled_at: Date.now(),
@@ -368,6 +371,7 @@ function awsAccount(): AccountOverview {
         dns_label: '',
         dns_record_name: 'web-1.lightsail.example.com',
         threshold_fired: false,
+        threshold_blocked: false,
         dns: {
           group_name: '主站',
           name: 'web-1.lightsail.example.com',
@@ -600,13 +604,12 @@ test('停机提示按静态 IP 区分文案', () => {
       public_ip: '54.0.0.1',
       public_ip_masked: '54.0.*.*',
       static_ip: false,
-      static_ip_name: null,
     },
   ]
   let text = (accountCard(stopped, noopHandlers) as unknown as StubNode).deepText
   assert.ok(text.includes('开机后会分配新的 IPv4'), '动态 IP 停机要提示会换地址')
 
-  stopped.instances = [{ ...stopped.instances[0], static_ip: true, static_ip_name: 'web-sip' }]
+  stopped.instances = [{ ...stopped.instances[0]!, static_ip: true }]
   const card = accountCard(stopped, noopHandlers) as unknown as StubNode
   text = card.deepText
   assert.ok(text.includes('静态 IP 保留'), '静态 IP 停机必须说明地址不变')
@@ -681,8 +684,89 @@ test('未开启 DDNS 时不渲染徽标', () => {
   const account = awsAccount()
   account.quotas[0]!.dns_enabled = false
   const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
-  assert.ok(!text.includes('lightssail'), '未开启时不该出现域名')
+  assert.ok(!text.includes('lightsail.example.com'), '未开启时不该出现域名')
   assert.ok(!text.includes('DDNS 未选分组'), '未开启也不该出现该提示')
+})
+
+test('阿里云停机不显示光帆动态 IPv4 提示', () => {
+  const account = aliyunAccount()
+  account.instances[0]!.status = 'stopped'
+  account.instances[0]!.status_label = '已停止'
+  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(!text.includes('新的 IPv4'), '阿里云停机不得误报光帆的换 IPv4 提示')
+})
+
+test('简易定时模式按钮正确显示为「定时」', () => {
+  const account = aliyunAccount()
+  account.instances[0]!.keep_alive = false
+  account.instances[0]!.schedule = {
+    mode: 'simple',
+    start_time: '08:00',
+    stop_time: '23:00',
+    start_cron: null,
+    stop_cron: null,
+    last_run_at: null,
+  }
+  const card = accountCard(account, noopHandlers) as unknown as StubNode
+  const btn = card.querySelectorAll('button').find((b) => b.textContent === '定时')
+  assert.ok(btn, 'simple 模式配置了时间时应显示「定时」而不是「设定时」')
+})
+
+test('熔断锁定与保活状态正确禁用电源按钮', () => {
+  const aws = awsAccount()
+  aws.instances[0]!.status = 'stopped'
+  aws.instances[0]!.status_label = '已停止'
+  aws.quotas[0]!.threshold_blocked = true
+  const awsCard = accountCard(aws, noopHandlers) as unknown as StubNode
+  const startBtn = awsCard.querySelectorAll('button').find((b) => b.textContent === '启动')
+  assert.ok(startBtn?.disabled, '触发超限停机熔断时启动按钮应禁用')
+
+  const aliyun = aliyunAccount()
+  aliyun.instances[0]!.keep_alive = true
+  const aliyunCard = accountCard(aliyun, noopHandlers) as unknown as StubNode
+  const stopBtn = aliyunCard.querySelectorAll('button').find((b) => b.textContent === '停止')
+  assert.ok(stopBtn?.disabled, '开启保活时停止按钮应禁用')
+})
+
+test('DDNS 摘除与错误徽标正确渲染', () => {
+  const account = awsAccount()
+  account.quotas[0]!.dns = {
+    group_name: '主站',
+    name: 'web-1.lightsail.example.com',
+    published_ip: null,
+    desired_state: 'withdrawn',
+    last_error: 'Cloudflare 403',
+  }
+  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
+  assert.ok(text.includes('DNS 已摘除'), '应显示已摘除状态')
+  assert.ok(text.includes('DDNS 异常'), '有 last_error 时应显示异常徽标')
+})
+
+test('defaultDnsLabel 正确剥离区域前缀', () => {
+  assert.equal(defaultDnsLabel('us-east-1:web-1'), 'web-1')
+  assert.equal(defaultDnsLabel('overseas'), 'overseas')
+})
+
+test('buildTimelineSlots 生成固定槽位且跨账期不误算增量', () => {
+  const now = Date.UTC(2026, 11, 13, 12, 30, 0)
+  const h10 = Date.UTC(2026, 11, 13, 10, 15, 0)
+  const h11 = Date.UTC(2026, 11, 13, 11, 20, 0)
+  const h12 = Date.UTC(2026, 11, 13, 12, 10, 0)
+  const slots = buildTimelineSlots(
+    [
+      { recorded_at: h10, used_bytes: 500, quota_bytes: 1000, period: '2026-11' },
+      { recorded_at: h11, used_bytes: 100, quota_bytes: 1000, period: '2026-12' },
+      { recorded_at: h12, used_bytes: 250, quota_bytes: 1000, period: '2026-12' },
+    ],
+    'hourly',
+    now,
+  )
+  assert.equal(slots.length, 25)
+  assert.equal(slots[22]!.usedBytes, 500)
+  assert.equal(slots[23]!.usedBytes, 100)
+  assert.equal(slots[23]!.deltaBytes, null, '跨账期不得计算增量')
+  assert.equal(slots[24]!.usedBytes, 250)
+  assert.equal(slots[24]!.deltaBytes, 150, '同账期相邻点应算出增量')
 })
 
 /**

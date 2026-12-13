@@ -25,11 +25,16 @@ export function openModal(
   title: string,
   content: HTMLElement,
   footer?: HTMLElement,
+  options?: { onClose?: () => void },
 ): ModalHandle {
   const dialog = el('dialog', { class: 'modal' })
+  let closed = false
 
   const close = (): void => {
-    dialog.close()
+    if (closed) return
+    closed = true
+    options?.onClose?.()
+    if (dialog.open) dialog.close()
     dialog.remove()
   }
 
@@ -38,7 +43,12 @@ export function openModal(
     { class: 'modal-head' },
     el('h2', { text: title }),
     (() => {
-      const button = el('button', { class: 'icon-button', 'aria-label': '关闭', on: { click: close } })
+      const button = el('button', {
+        class: 'icon-button',
+        type: 'button',
+        'aria-label': '关闭',
+        on: { click: close },
+      })
       button.append(iconSvg(icons.close, 16))
       return button
     })(),
@@ -112,7 +122,14 @@ export function dangerButton(text: string, onClick: () => void): HTMLButtonEleme
 /** 输入框。 */
 export function textInput(
   value: string,
-  options: { type?: string; placeholder?: string; autocomplete?: string } = {},
+  options: {
+    type?: string
+    placeholder?: string
+    autocomplete?: string
+    min?: string | number
+    max?: string | number
+    step?: string | number
+  } = {},
 ): HTMLInputElement {
   return el('input', {
     class: 'input',
@@ -120,6 +137,9 @@ export function textInput(
     value,
     placeholder: options.placeholder ?? '',
     autocomplete: options.autocomplete ?? 'off',
+    min: options.min,
+    max: options.max,
+    step: options.step,
   })
 }
 

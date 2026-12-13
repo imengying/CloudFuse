@@ -17,22 +17,22 @@ fn bundle_monthly_gb(bundle_id: &str) -> Option<f64> {
     // AWS 文档：Nano 1 TB / Micro 2 TB / Small 3 TB / Medium 4 TB /
     //          Large 5 TB / XLarge 6 TB / 2XLarge 7 TB。
     let tb = match id.as_str() {
-        // Linux / Unix 套餐
-        "nano_2_0" | "nano_3_0" => 1.0,
-        "micro_2_0" | "micro_3_0" => 2.0,
-        "small_2_0" | "small_3_0" => 3.0,
-        "medium_2_0" | "medium_3_0" => 4.0,
-        "large_2_0" | "large_3_0" => 5.0,
-        "xlarge_2_0" | "xlarge_3_0" => 6.0,
-        "2xlarge_2_0" | "2xlarge_3_0" => 7.0,
+        // Linux / Unix 套餐（含双栈 _1_0/_2_0/_3_0 与纯 IPv6 *_ipv6_3_0）
+        "nano_1_0" | "nano_2_0" | "nano_3_0" | "nano_ipv6_3_0" => 1.0,
+        "micro_1_0" | "micro_2_0" | "micro_3_0" | "micro_ipv6_3_0" => 2.0,
+        "small_1_0" | "small_2_0" | "small_3_0" | "small_ipv6_3_0" => 3.0,
+        "medium_1_0" | "medium_2_0" | "medium_3_0" | "medium_ipv6_3_0" => 4.0,
+        "large_1_0" | "large_2_0" | "large_3_0" | "large_ipv6_3_0" => 5.0,
+        "xlarge_1_0" | "xlarge_2_0" | "xlarge_3_0" | "xlarge_ipv6_3_0" => 6.0,
+        "2xlarge_1_0" | "2xlarge_2_0" | "2xlarge_3_0" | "2xlarge_ipv6_3_0" => 7.0,
         // Windows 套餐：流量额度与同级 Linux 相同，只是价格不同
-        "nano_win_2_0" | "nano_win_3_0" => 1.0,
-        "micro_win_2_0" | "micro_win_3_0" => 2.0,
-        "small_win_2_0" | "small_win_3_0" => 3.0,
-        "medium_win_2_0" | "medium_win_3_0" => 4.0,
-        "large_win_2_0" | "large_win_3_0" => 5.0,
-        "xlarge_win_2_0" | "xlarge_win_3_0" => 6.0,
-        "2xlarge_win_2_0" | "2xlarge_win_3_0" => 7.0,
+        "nano_win_1_0" | "nano_win_2_0" | "nano_win_3_0" => 1.0,
+        "micro_win_1_0" | "micro_win_2_0" | "micro_win_3_0" => 2.0,
+        "small_win_1_0" | "small_win_2_0" | "small_win_3_0" => 3.0,
+        "medium_win_1_0" | "medium_win_2_0" | "medium_win_3_0" => 4.0,
+        "large_win_1_0" | "large_win_2_0" | "large_win_3_0" => 5.0,
+        "xlarge_win_1_0" | "xlarge_win_2_0" | "xlarge_win_3_0" => 6.0,
+        "2xlarge_win_1_0" | "2xlarge_win_2_0" | "2xlarge_win_3_0" => 7.0,
         _ => return None,
     };
     Some(tb * 1000.0)

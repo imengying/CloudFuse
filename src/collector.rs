@@ -30,8 +30,11 @@ pub const BALANCE_REFRESH_INTERVAL_MS: i64 = 30 * 60_000;
 /// 一次采集的结果。
 #[derive(Debug, Clone, Default)]
 pub struct CollectOutcome {
-    /// 是否成功（至少用量拿到）。
+    /// 是否成功（至少拿到部分有效用量）。
     pub success: bool,
+    /// 本轮发现与用量是否**完整**（无区域失败、无单实例指标失败）。
+    /// 只有 `complete == true` 时才允许清理消失主体的阈值状态。
+    pub complete: bool,
     /// 实例快照是否刷新成功。
     pub instances_fresh: bool,
     /// 每个配额主体的采样结果。
@@ -91,12 +94,10 @@ pub async fn collect_account(
     // 1. 实例发现
     // -------------------------------------------------------------------
     let mut discovery_error: Option<ProviderError> = None;
+    let mut discovery_complete = false;
     let instances: Vec<InstanceDescriptor> = match client.discover().await {
         Ok(discovered) => {
-            // 只有「拿到数据」才刷新快照。
-            // 注意不能要求 `complete`：多区域轮询时某个区域失败，
-            // 其余区域返回的实例仍然应当入库 —— 否则一个区域权限不足
-            // 就会让整个账号的实例列表变空（正是要避免的情形）。
+            discovery_complete = discovered.complete;
             outcome.instances_fresh = !discovered.instances.is_empty() || discovered.complete;
             outcome.warnings.extend(discovered.warnings);
             discovered.instances
@@ -105,9 +106,7 @@ pub async fn collect_account(
             outcome
                 .warnings
                 .push(format!("实例查询失败：{}", err.short()));
-            // 记下来：如果连库里的快照都没有，这一轮就是彻底失败
             discovery_error = Some(err);
-            // 沿用库里的快照，避免一次抖动就让卡片变空
             db.list_instances(ctx.id)
                 .await
                 .unwrap_or_default()
@@ -118,11 +117,7 @@ pub async fn collect_account(
     };
 
     if outcome.instances_fresh {
-        // 只有**完整**发现时才清理已消失的实例。
-        // 部分区域失败时，那些区域的实例只是「这次没查到」，
-        // 直接删掉会让它们在卡片上凭空消失。
-        let prune = outcome.warnings.is_empty();
-        persist_instances(db, ctx, &instances, started, prune).await;
+        persist_instances(db, ctx, &instances, started, discovery_complete).await;
     }
 
     // -------------------------------------------------------------------
@@ -176,7 +171,10 @@ pub async fn collect_account(
     {
         Ok(readings) => {
             outcome.success = true;
+            let mut usage_complete = true;
+            let mut seen_subjects = std::collections::HashSet::new();
             for reading in readings {
+                seen_subjects.insert((reading.scope, reading.subject.clone()));
                 let label = subject_label(&reading, &instances, ctx.provider);
                 // AWS 的日账本先落库，再从账本算本账期总量：
                 // 这样跨月、重投、迟到回填都不需要额外特判。
@@ -227,7 +225,10 @@ pub async fn collect_account(
                                 quota_bytes: quota,
                             });
                         }
-                        Err(err) => outcome.warnings.push(format!("账本汇总失败：{err}")),
+                        Err(err) => {
+                            usage_complete = false;
+                            outcome.warnings.push(format!("账本汇总失败：{err}"));
+                        }
                     }
                     continue;
                 }
@@ -256,6 +257,47 @@ pub async fn collect_account(
                     quota_bytes: quota,
                 });
             }
+
+            // 部分实例指标失败或部分区域发现失败：把缺失主体标 stale，不写 0，也不允许误清熔断。
+            if caps.quota_scope == QuotaScope::Instance {
+                for instance in &instances {
+                    if !seen_subjects.contains(&(QuotaScope::Instance, instance.key.clone())) {
+                        usage_complete = false;
+                        let msg = "本轮未获取到该实例的流量指标，保留上次数据";
+                        outcome
+                            .warnings
+                            .push(format!("{}：{msg}", instance.key));
+                        let _ = db
+                            .mark_usage_error(
+                                ctx.id,
+                                QuotaScope::Instance,
+                                &instance.key,
+                                msg,
+                                now_ms(),
+                            )
+                            .await;
+                    }
+                }
+                if !discovery_complete {
+                    for stored in db.list_usage(ctx.id).await.unwrap_or_default() {
+                        if stored.scope == QuotaScope::Instance.as_str()
+                            && !seen_subjects
+                                .contains(&(QuotaScope::Instance, stored.subject.clone()))
+                        {
+                            let _ = db
+                                .mark_usage_error(
+                                    ctx.id,
+                                    QuotaScope::Instance,
+                                    &stored.subject,
+                                    "所属区域本轮查询失败，保留上次数据",
+                                    now_ms(),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+            outcome.complete = discovery_complete && usage_complete;
         }
         Err(err) => {
             let message = err.short();
@@ -380,7 +422,7 @@ fn should_seed_instance_rule(provider: crate::provider::ProviderId) -> bool {
 fn default_threshold_for(ctx: &AccountContext, scope: QuotaScope) -> i64 {
     match (&ctx.config, scope) {
         (crate::provider::ProviderConfig::Lightsail(config), QuotaScope::Instance) => {
-            config.default_threshold_bytes
+            config.default_threshold_bytes()
         }
         _ => 0,
     }
@@ -504,7 +546,6 @@ fn instance_row_to_descriptor(row: crate::models::InstanceRow) -> InstanceDescri
         private_ip: row.private_ip,
         spot,
         static_ip: row.static_ip != 0,
-        static_ip_name: row.static_ip_name,
     }
 }
 
@@ -550,42 +591,24 @@ pub fn alert_dedupe_key(
     )
 }
 
-/// 采集失败告警的冷却键（按天）。
-pub fn collect_failed_dedupe_key(account_id: i64, day: &str) -> String {
-    format!("collect_failed:{account_id}:{day}")
-}
-
 /// 采集失败告警最短间隔（一小时）：避免抖动时刷屏。
 pub const COLLECT_FAILURE_COOLDOWN_MS: i64 = 60 * 60 * 1000;
 
-/// 判断是否应发出「采集失败」告警。
-pub async fn should_alert_collect_failure(db: &Db, account_id: i64, now: i64) -> bool {
-    match db.last_event_at(Some(account_id), "collect_failed").await {
-        Ok(Some(last)) => now.saturating_sub(last) >= COLLECT_FAILURE_COOLDOWN_MS,
-        Ok(None) => true,
-        Err(_) => true,
-    }
+/// 原子占位 1 小时采集失败冷却桶。返回 `true` 表示本小时尚未告警。
+pub async fn claim_collect_failure_cooldown(db: &Db, account_id: i64, now: i64) -> bool {
+    let bucket = now / COLLECT_FAILURE_COOLDOWN_MS;
+    let key = format!("collect_failed:{account_id}:{bucket}");
+    db.claim_dedupe_key(&key, now).await.unwrap_or(false)
 }
 
-/// 记录采集失败（去重键按天）。
-///
-/// 「天」按用户配置的时区切分：去重键决定同一天内只告警一次，
-/// 用写死的时区会让跨时区用户的一天从他们不预期的时刻开始。
+/// 写入采集失败审计日志（独立于冷却去重表）。
 pub async fn record_collect_failure(db: &Db, account_id: i64, detail: &str, now: i64) {
-    let tz = db
-        .get_setting(crate::models::setting_key::TIMEZONE)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| crate::models::DEFAULT_TIMEZONE.to_string());
-    let day = crate::models::local_date(now, &tz);
     let _ = db
         .add_event(
             Some(account_id),
             "",
             "",
             "collect_failed",
-            Some(&collect_failed_dedupe_key(account_id, &day)),
             "",
             detail,
             now,
@@ -689,18 +712,6 @@ mod tests {
         );
         assert_eq!(subjects.len(), 2);
         assert_eq!(subjects[0].scope, QuotaScope::Instance);
-    }
-
-    #[test]
-    fn collect_failure_key_is_per_day() {
-        assert_eq!(
-            collect_failed_dedupe_key(7, "2026-12-10"),
-            "collect_failed:7:2026-12-10"
-        );
-        assert_ne!(
-            collect_failed_dedupe_key(7, "2026-12-10"),
-            collect_failed_dedupe_key(7, "2026-12-11")
-        );
     }
 
     #[test]
