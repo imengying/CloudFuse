@@ -4,10 +4,10 @@
 
 import { icons, type IconNode } from './icons'
 
-export type Child = Node | string | number | null | undefined | false
-export type Listeners = Record<string, (event: Event) => void>
+type Child = Node | string | number | null | undefined | false
+type Listeners = Record<string, (event: Event) => void>
 
-export interface ElAttrs {
+interface ElAttrs {
   class?: string
   on?: Listeners
   text?: string

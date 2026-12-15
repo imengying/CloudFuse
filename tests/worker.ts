@@ -1,3 +1,4 @@
+import { testWorker } from './miniflare.ts'
 /**
  * Worker 集成测试（Miniflare + 真实 D1 + 全量拦截出站请求）
  * ============================================================================
@@ -14,10 +15,8 @@
  */
 
 import assert from 'node:assert/strict'
-import { readFile, mkdtemp, rm } from 'node:fs/promises'
-import { resolve } from 'node:path'
-import { tmpdir } from 'node:os'
-import { Miniflare, type Request as MiniflareRequest } from 'miniflare'
+import { readFile } from 'node:fs/promises'
+import { type Request as MiniflareRequest } from 'miniflare'
 import type { D1Database } from '@cloudflare/workers-types'
 import type { FixtureState, LightsailInstance } from './types.ts'
 
@@ -25,10 +24,13 @@ import type { FixtureState, LightsailInstance } from './types.ts'
 // 夹具
 // ---------------------------------------------------------------------------
 
+let powerGate: (() => Promise<void>) | undefined
 const state: FixtureState = {
+  powerFailed: false,
+  missingOutbound: false,
+  dnsDeleteFailed: false,
   requests: 0,
   metricCalls: 0,
-  instancesCalls: 0,
   powerCalls: 0,
   notifications: 0,
   notifyFailed: false,
@@ -96,9 +98,11 @@ async function clearAccounts(): Promise<void> {
 }
 
 function resetState(): void {
+  state.powerFailed = false
+  state.missingOutbound = false
+  state.dnsDeleteFailed = false
   state.requests = 0
   state.metricCalls = 0
-  state.instancesCalls = 0
   state.powerCalls = 0
   state.notifications = 0
   state.notifyFailed = false
@@ -124,54 +128,25 @@ function resetState(): void {
   state.ipAllocCounter = 0
 }
 
-const testDirectory = await mkdtemp(resolve(tmpdir(), 'cloudfuse-test-'))
-
-/** 今天（UTC `YYYY-MM-DD`）。 */
-function utcToday(): string {
-  return new Date().toISOString().slice(0, 10)
+/** 月初用当天的已上报指标，其他时间用昨天的整日指标。 */
+function sampleDay(now = new Date()): string {
+  const day = now.getUTCDate() === 1 ? now : new Date(now.getTime() - 86_400_000)
+  return day.toISOString().slice(0, 10)
 }
 
-/** 昨天（UTC `YYYY-MM-DD`）—— 整日已过完，适合做「当日总量」断言。 */
-function utcYesterday(): string {
-  return new Date(Date.now() - 86_400_000).toISOString().slice(0, 10)
-}
-
-/**
- * UTC 日 → 该日的小时桶指标序列。
- *
- * 只生成**已经闭合**的桶（`bucketEnd <= now`）：CloudWatch 不会返回未来的
- * 数据点，夹具若包含未来点，断言会与真实行为不符。
- *
- * 已过完的整天必然产出全部 4 个桶，因此用「昨天」做总量断言是稳定的；
- * 用「今天」则只能断言下界。
- */
 function metricSeries(day: string, bytes: number): { timestamp: number; sum: number }[] {
-  const dayStart = Date.parse(`${day}T00:00:00Z`) / 1000
-  const now = Math.floor(Date.now() / 1000)
-  const buckets = Array.from({ length: 4 }, (_, index) => ({
-    timestamp: dayStart + index * 6 * 3600,
-    sum: bytes / 4,
-  })).filter((point) => point.timestamp + 6 * 3600 <= now)
-  return buckets
+  const start = Date.parse(`${day}T00:00:00Z`) / 1000
+  const buckets = Array.from({ length: 4 }, (_, index) => start + index * 6 * 3600)
+    .filter((timestamp) => timestamp < Date.now() / 1000)
+  return buckets.map((timestamp) => ({ timestamp, sum: bytes / buckets.length }))
 }
 
-const mf = new Miniflare({
-  modules: [
-    { type: 'ESModule', path: resolve('build/index.js') },
-    { type: 'CompiledWasm', path: resolve('build/index_bg.wasm') },
-  ],
-  compatibilityDate: '2026-10-01',
-  compatibilityFlags: ['no_nodejs_global_timers'],
-  d1Databases: ['DB'],
-  kvNamespaces: [],
-  queueProducers: { TASKS: 'cloudfuse-tasks' },
-  queueConsumers: { 'cloudfuse-tasks': { maxBatchSize: 1, maxBatchTimeout: 0, retryDelay: 1 } },
-  bindings: {
+const mf = testWorker({
     MASTER_KEY: 'ab'.repeat(32),
     ADMIN_USERNAME: 'review',
     ADMIN_PASSWORD: 'test-password-only',
   },
-  outboundService: async (request: MiniflareRequest) => {
+  async (request: MiniflareRequest) => {
     state.requests += 1
     const url = new URL(request.url)
 
@@ -206,6 +181,20 @@ const mf = new Miniflare({
       const recordId = parts[6]
       const ok = (result: unknown) => Response.json({ success: true, result })
       // GET /zones/{id}：分组「测试连接」用，返回 Zone 名
+      if (request.method === 'POST' && recordId === 'batch') {
+        const { deletes } = await request.json() as { deletes: { id: string }[] }
+        assert.ok(deletes.length > 0 && deletes.length <= 200)
+        if (state.dnsDeleteFailed) {
+          return Response.json({ success: false, errors: [{ code: 10000 }] }, { status: 403 })
+        }
+        for (const { id } of deletes) {
+          const i = state.dnsRecords.findIndex((r) => r.zoneId === zoneId && r.id === id)
+          assert.ok(i >= 0)
+          state.dnsRecords.splice(i, 1)
+          state.dnsDeletes++
+        }
+        return ok({deletes})
+      }
       if (request.method === 'GET' && parts.length === 5) {
         if (state.dnsZoneDenied) {
           return new Response(
@@ -231,6 +220,9 @@ const mf = new Miniflare({
         )
       }
       if (request.method === 'DELETE') {
+        if (state.dnsDeleteFailed) {
+          return Response.json({ success: false, errors: [{ code: 10000, message: 'fixture denied' }] }, { status: 403 })
+        }
         state.dnsDeletes += 1
         const index = state.dnsRecords.findIndex((record) => record.id === recordId)
         if (index >= 0) state.dnsRecords.splice(index, 1)
@@ -321,23 +313,8 @@ const mf = new Miniflare({
         )
       }
 
-      if (target.endsWith('.GetInstances')) {
-        state.instancesCalls += 1
-        assert.equal(request.method, 'POST')
-        // 真实 API 只返回该区域的实例
-        return Response.json({
-          instances: state.lightsailInstances
-            .filter((instance) => instance.region === region)
-            .map(toLightsailJson),
-        })
-      }
-
-      if (target.endsWith('.GetRegions')) {
-        return Response.json({ regions: [{ name: 'us-east-1' }] })
-      }
-
       if (target.endsWith('.GetInstance')) {
-        state.instancesCalls += 1
+        assert.equal(request.method, 'POST')
         const { instanceName } = (await request.json()) as { instanceName: string }
         const instance = state.lightsailInstances.find(
           (item) => item.name === instanceName && item.region === region,
@@ -355,6 +332,10 @@ const mf = new Miniflare({
       // 而 IPv6 保持不变。夹具必须复现这一点，否则测不出换 IP 的行为。
       if (target.endsWith('.StopInstance') || target.endsWith('.StartInstance')) {
         state.powerCalls += 1
+        await powerGate?.()
+        if (state.powerFailed) {
+          return Response.json({ operations: [{ status: 'Failed', isTerminal: true, errorCode: 'OperationFailure' }] })
+        }
         const { instanceName } = (await request.json()) as { instanceName: string }
         const instance = state.lightsailInstances.find((item) => item.name === instanceName)
         assert.ok(instance, `未知实例 ${instanceName}`)
@@ -411,28 +392,16 @@ const mf = new Miniflare({
           `窗口不应超过 1440 个小时点，实际 ${(body.endTime - body.startTime) / 3600}`,
         )
 
-        const points: { timestamp: number; sum: number }[] = []
-        try {
-          for (const [day, traffic] of Object.entries(state.lightsailTraffic)) {
-            const bytes = body.metricName === 'NetworkIn' ? traffic.inBytes : traffic.outBytes
-            for (const point of metricSeries(day, bytes)) {
-              if (point.timestamp >= body.startTime && point.timestamp < body.endTime) {
-                points.push(point)
-              }
-            }
-          }
-        } catch (error) {
-          console.log('[debug] metric fixture threw', String(error))
-          throw error
+        if (state.missingOutbound && body.metricName === 'NetworkOut') {
+          return Response.json({ metricName: body.metricName, metricData: [] })
         }
-        return Response.json({
-          metricName: body.metricName,
-          metricData: points.map((point) => ({
-            timestamp: point.timestamp,
-            unit: 'Bytes',
-            sum: point.sum,
-          })),
+        const metricData = Object.entries(state.lightsailTraffic).flatMap(([day, traffic]) => {
+          const bytes = body.metricName === 'NetworkIn' ? traffic.inBytes : traffic.outBytes
+          return metricSeries(day, bytes)
+            .filter(({ timestamp }) => timestamp >= body.startTime && timestamp < body.endTime)
+            .map((point) => ({ ...point, unit: 'Bytes' }))
         })
+        return Response.json({ metricName: body.metricName, metricData })
       }
 
       return Response.json(
@@ -512,11 +481,12 @@ const mf = new Miniflare({
 
     throw new Error(`未拦截的出站请求：${url.origin}${url.pathname}`)
   },
-})
+)
 
 function toLightsailJson(instance: LightsailInstance) {
   return {
     name: instance.name,
+    ipAddressType: instance.bundleId.includes('_ipv6_') ? 'ipv6' : 'dualstack',
     isStaticIp: instance.isStaticIp ?? false,
     bundleId: instance.bundleId,
     // API 直接给出的权威额度（GB）。AWS Lightsail 口径 1 TB = 1024 GB（半额区域 0.5 TB = 512 GB）。
@@ -588,10 +558,13 @@ async function json<T>(response: { text(): Promise<string> }): Promise<T> {
 /** 轮询任务直到终态。 */
 async function waitJob(
   jobId: string,
-): Promise<{ status: string; result_msg: string | null; error_msg: string | null }> {
+): Promise<{ total: number; completed: number; failed: number; status: string; result_msg: string | null; error_msg: string | null }> {
   for (let attempt = 0; attempt < 60; attempt += 1) {
     const response = await call(`/api/v1/jobs/${jobId}`)
     const job = await json<{
+      total: number
+      completed: number
+      failed: number
       status: string
       result_msg: string | null
       error_msg: string | null
@@ -743,7 +716,7 @@ test('跨站写请求被拒绝', async () => {
 // 2. Provider 元数据（能力矩阵下发）
 // ===========================================================================
 
-test('/providers 下发的能力矩阵与硬性约束一致', async () => {
+test('/settings 下发的能力矩阵与硬性约束一致', async () => {
   const data = await json<{
     providers: {
       id: string
@@ -752,6 +725,7 @@ test('/providers 下发的能力矩阵与硬性约束一致', async () => {
     }[]
   }>(await call('/api/v1/settings'))
 
+  assert.equal('dns_groups' in data, false, '分组由概览提供，设置不重复加载')
   const aws = data.providers.find((item) => item.id === 'aws_lightsail')
   assert.ok(aws)
   // 光帆额度用完后继续计费，停机和超限停机是它唯一能止损的动作
@@ -781,9 +755,8 @@ test('AWS：添加账号并采集实例流量', async () => {
   state.lightsailInstances = [
     { name: 'web-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.1' },
   ]
-  // 用「UTC 昨天」的完整整日流量：窗口必然完整覆盖，断言才稳定
   state.lightsailTraffic = {
-    [utcYesterday()]: { inBytes: 30_000_000_000, outBytes: 70_000_000_000 },
+    [sampleDay()]: { inBytes: 30_000_000_000, outBytes: 70_000_000_000 },
   }
 
   const accountId = await createAccount({
@@ -798,7 +771,11 @@ test('AWS：添加账号并采集实例流量', async () => {
   })
 
   await refreshAccount(accountId)
-  assert.equal(state.instancesCalls > 0, true, '应调用 GetInstance')
+  assert.deepEqual(
+    state.lightsailCallLog.filter((entry) => !entry.endsWith(':GetInstanceMetricData')),
+    ['us-east-1:GetInstance', 'us-east-1:GetInstance'],
+    '首采和手动刷新各只应查询一次目标实例',
+  )
   // 创建账号时会做一次首采，手动刷新再采一次 → 每轮 2 个指标
   assert.equal(state.metricCalls, 4, '每轮应分别调用 NetworkIn / NetworkOut')
 
@@ -832,7 +809,7 @@ test('AWS：添加账号并采集实例流量', async () => {
 test('AWS：重复采集幂等（用量不翻倍）', async () => {
   resetState()
   state.lightsailTraffic = {
-    [utcYesterday()]: { inBytes: 10_000_000_000, outBytes: 20_000_000_000 },
+    [sampleDay()]: { inBytes: 10_000_000_000, outBytes: 20_000_000_000 },
   }
   state.lightsailInstances = [
     { name: 'web-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.1' },
@@ -865,17 +842,12 @@ test('AWS：重复采集幂等（用量不翻倍）', async () => {
 
 test('AWS：跨月数据不计入本月', async () => {
   resetState()
-  // 上月最后一天 vs 昨天：断言只有「本月」的整日被计入
   const now = new Date()
   const lastMonthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0))
   const previousMonthDay = lastMonthEnd.toISOString().slice(0, 10)
-  const yesterday = utcYesterday()
   state.lightsailTraffic = {
     [previousMonthDay]: { inBytes: 900_000_000_000, outBytes: 900_000_000_000 },
-  }
-  // 昨天可能已是本月（若今天是 2 号以后），此时应被计入
-  if (yesterday.startsWith(utcToday().slice(0, 7))) {
-    state.lightsailTraffic[yesterday] = { inBytes: 1_000_000_000, outBytes: 1_000_000_000 }
+    [sampleDay(now)]: { inBytes: 1_000_000_000, outBytes: 1_000_000_000 },
   }
   state.lightsailInstances = [
     { name: 'web-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.0.0.1' },
@@ -895,15 +867,9 @@ test('AWS：跨月数据不计入本月', async () => {
   )
   const quota = overview.accounts.find((item) => item.id === accountId)?.quotas[0]
   assert.ok(quota)
-  const expectedInMonth = yesterday.startsWith(utcToday().slice(0, 7)) ? 2_000_000_000 : 0
-  assert.equal(
-    quota.used_bytes,
-    expectedInMonth,
-    '只统计当前 UTC 当月，上月流量必须被排除',
-  )
+  assert.equal(quota.used_bytes, 2_000_000_000, '只统计当前 UTC 当月，上月流量必须被排除')
 })
 
-/** 最关键的一条：AWS 账号永远不能触发任何电源调用。 */
 /**
  * 光帆的启停是真实可用的，且必须打到实例所在区域。
  *
@@ -1213,9 +1179,8 @@ test('AWS：每日流量按天累积成多个点', async () => {
   state.lightsailInstances = [
     { name: 'daily-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
   ]
-  const yesterday = utcYesterday()
   state.lightsailTraffic = {
-    [yesterday]: { inBytes: 40_000_000_000, outBytes: 40_000_000_000 },
+    [sampleDay()]: { inBytes: 40_000_000_000, outBytes: 40_000_000_000 },
   }
 
   const accountId = await createAccount({
@@ -1471,7 +1436,7 @@ test('DDNS：实例开启联动后发布到所选分组', async () => {
       id: number
       quotas: { subject: string; dns_record_name: string | null; dns_group_id: number | null }[]
     }[]
-    dns_groups: { id: number; name: string }[]
+    dns_groups: { id: number; members: { account_id: number; record_name: string }[] }[]
   }>(await call('/api/v1/overview'))
   const quota = overview.accounts
     .find((item) => item.id === accountId)
@@ -1479,7 +1444,10 @@ test('DDNS：实例开启联动后发布到所选分组', async () => {
   assert.equal(quota?.dns_group_id, groupId)
   // 留空 = 用实例名
   assert.equal(quota?.dns_record_name, 'dns-2.blog.example.com')
-  assert.ok(overview.dns_groups.some((group) => group.id === groupId), '概览应下发分组')
+  const group = overview.dns_groups.find((item) => item.id === groupId)
+  assert.ok(group, '概览应下发分组')
+  const member = group.members.find((item) => item.account_id === accountId)
+  assert.equal(member?.record_name, quota.dns_record_name)
 
   await dnsSync(accountId)
 
@@ -2079,11 +2047,6 @@ test('清理只保留最近 32 天的历史、日志与任务', async () => {
   assert.ok(jobIds.includes('job-fresh'), '3 天前的任务必须保留')
 })
 
-/**
- * 换 IP：分配新静态 IP → 解绑旧 → 绑定新 → 释放旧。
- *
- * 顺序不能变：先分配再解绑，否则中间会出现实例没有公网 IP 的窗口。
- */
 test('换 IP 通过停机再启动更换动态公网 IPv4（不转为静态 IP，IPv6 不变）', async () => {
   resetState()
   await clearAccounts()
@@ -2537,7 +2500,7 @@ test('AWS：阈值超限自动停机、锁定手动开机，清空日志不破�
     }),
   })
 
-  const day = utcYesterday()
+  const day = sampleDay()
   state.lightsailInstances = [
     { name: 'fuse-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: '54.2.0.1' },
   ]
@@ -2658,7 +2621,7 @@ test('设置：Bark timeSensitive 往返一致、Turnstile 启用与日志按关
 test('AWS：实例采集失败时不解除熔断、不重发已摘除 DNS，并标记失联实例为 stale', async () => {
   resetState()
   await clearAccounts()
-  const day = utcYesterday()
+  const day = sampleDay()
   state.lightsailInstances = [
     { name: 'bad-1', bundleId: 'nano_3_0', state: 'running', region: 'eu-west-1', ipv4: '54.3.0.2' },
   ]
@@ -2976,7 +2939,7 @@ test('踢出其他设备保留当前会话', async () => {
 test('DDNS：AWS 光帆双栈（A + AAAA）发布、类型切换、超限同时摘除与纯 IPv6 套餐支持', async () => {
   resetState()
   await clearAccounts()
-  const day = utcYesterday()
+  const day = sampleDay()
   state.lightsailInstances = [
     {
       name: 'dual-1',
@@ -3150,6 +3113,268 @@ test('DDNS：阿里云 CDT 双栈 ECS 同时发布 A + AAAA 且删号前全部�
   assert.equal(state.dnsRecords.length, 0, '删除账号应同时摘除 A 与 AAAA 记录')
 })
 
+async function addLightsail(name: string, overrides: Partial<LightsailInstance> = {}): Promise<number> {
+  const instance = {
+    name, region: 'us-east-1', bundleId: 'nano_3_0', state: 'running', ipv4: '54.3.2.1',
+    ...overrides,
+  }
+  state.lightsailInstances.push(instance)
+  return createAccount({
+    provider: 'aws_lightsail', name, enabled: true,
+    credentials: { access_key_id: 'AKIDFIXTURE', secret_access_key: 'fixture' },
+    config: { region: instance.region, instance_name: name },
+  })
+}
+
+async function prepareLightsail(): Promise<void> {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = []
+  state.lightsailTraffic = { [sampleDay()]: { inBytes: 40e9, outBytes: 60e9 } }
+  state.stsAccount = '111122223333'
+}
+
+test('AWS 同区同套餐合计只包括已接入的同账号实例，纯 IPv6 不能换 IP', async () => {
+  await prepareLightsail()
+  const a = await addLightsail('dual')
+  const b = await addLightsail('v6', { bundleId: 'nano_ipv6_3_0', ipv4: null, ipv6: '2001:db8::9' })
+  await addLightsail('spain', { region: 'eu-south-2' })
+  await addLightsail('different', { bundleId: 'micro_3_0' })
+  state.stsAccount = '555566667777'
+  await addLightsail('other')
+  const data = await json<{ accounts: { id: number; monitored_pool: string | null }[] }>(
+    await call('/api/v1/overview'),
+  )
+  assert.deepEqual(data.accounts.filter((r) => r.monitored_pool).map((r) => r.id).sort(), [a, b].sort())
+  assert.match(data.accounts.find((r) => r.id === a)!.monitored_pool!, /2 台合计 200.00 GB \/ 2.00 TB/)
+  assert.ok(state.lightsailCallLog.includes('eu-south-2:GetInstance'))
+  const res = await call(`/api/v1/accounts/${b}/instances/us-east-1:v6/rotate-ip`, { method: 'POST' })
+  assert.equal(res.status, 400)
+  assert.equal(state.powerCalls, 0)
+})
+
+test('AWS 操作失败后重试，单向缺点保留账本和停机状态，最终确认已停机', async () => {
+  await prepareLightsail()
+  const id = await addLightsail('retry')
+  const rule = {
+    scope: 'instance', subject: 'us-east-1:retry', threshold_gb: 50,
+    over_limit_action: 'stop_and_notify', dns_enabled: false,
+  }
+  assert.equal((await setQuotaRule(id, rule)).status, 200)
+  const read = () => db.prepare('SELECT * FROM usage_current WHERE account_id=?').bind(id)
+    .first<{ used_bytes: number; threshold_fired_period: string | null; stop_state: string; sample_status: string }>()
+  state.powerFailed = true
+  await runAccountCronOnce(id)
+  assert.equal((await read())?.stop_state, 'failed')
+  assert.equal(state.powerCalls, 1)
+  state.missingOutbound = true
+  state.powerFailed = false
+  await refreshAccount(id)
+  const stale = await read()
+  assert.equal(stale?.used_bytes, 100e9)
+  assert.equal(stale?.sample_status, 'stale')
+  assert.ok(stale?.threshold_fired_period)
+  assert.equal(stale.stop_state, 'failed')
+  state.missingOutbound = false
+  const prior = state.lightsailTraffic
+  state.lightsailTraffic = {}
+  await refreshAccount(id)
+  assert.equal((await read())?.sample_status, 'stale')
+  assert.equal((await read())?.used_bytes, 100e9)
+  state.lightsailTraffic = prior
+  await runAccountCronOnce(id)
+  assert.equal(state.powerCalls, 2)
+  assert.equal((await read())?.stop_state, 'requested')
+  await runAccountCronOnce(id)
+  assert.equal((await read())?.stop_state, 'confirmed')
+  assert.equal(state.powerCalls, 2)
+  await setQuotaRule(id, { ...rule, over_limit_action: 'notify_only' })
+  assert.equal((await read())?.stop_state, 'idle')
+})
+
+test('批量刷新等待全部子任务结束并汇总错误，空账号列表直接完成', async () => {
+  await prepareLightsail()
+  const refresh = async () => {
+    const { job_id } = await json<{ job_id: string }>(await call('/api/v1/refresh', { method: 'POST' }))
+    return waitJob(job_id)
+  }
+  const empty = await refresh()
+  assert.equal(empty.status, 'success')
+  assert.equal(empty.total, 0)
+  await addLightsail('first')
+  await addLightsail('second', { region: 'us-west-2' })
+  state.deniedRegions = ['us-west-2']
+  const job = await refresh()
+  assert.equal(job.status, 'failed')
+  assert.deepEqual([job.total, job.completed, job.failed], [2, 2, 1])
+  state.deniedRegions = []
+  const next = await refresh()
+  assert.equal(next.status, 'success')
+  assert.deepEqual([next.total, next.completed, next.failed], [2, 2, 0])
+})
+
+test('DDNS 成员冲突不写入分组，远端删除失败可重试，删除完成后不重发', async () => {
+  await prepareLightsail()
+  const a = await addLightsail('group-a', { ipv6: '2001:db8::7' })
+  const b = await addLightsail('group-b')
+  const name = '冲突测试'
+  const res = await call('/api/v1/dns-groups', {
+    method: 'POST',
+    body: JSON.stringify({
+      name, zone_id: 'a'.repeat(32), suffix: 'fixture.example.com', api_token: 'fixture',
+      members: [a, b].map((account_id) => ({ account_id, dns_label: 'same' })),
+    }),
+  })
+  assert.equal(res.status, 400)
+  assert.equal(await db.prepare('SELECT id FROM dns_groups WHERE name=?').bind(name).first(), null)
+  const id = await createDnsGroup({ members: [{ account_id: a, dns_label: 'dual' }] })
+  await dnsSync(a)
+  assert.equal(state.dnsRecords.length, 2)
+  const remove = () => call(`/api/v1/dns-groups/${id}`, { method: 'DELETE' })
+  state.dnsDeleteFailed = true
+  assert.equal((await remove()).status, 502)
+  assert.ok(await db.prepare('SELECT id FROM dns_groups WHERE id=?').bind(id).first())
+  state.dnsDeleteFailed = false
+  const calls = state.dnsCalls
+  assert.equal((await remove()).status, 200)
+  assert.equal(state.dnsCalls - calls, 1, '双栈只发一次批量删除请求')
+  await dnsSync(a)
+  assert.equal(state.dnsDeletes, 2)
+  assert.equal(state.dnsRecords.length, 0)
+})
+
+test('阿里云定时校验失败不改名或阈值，超限仅通知仍允许保活', async () => {
+  resetState()
+  await clearAccounts()
+  state.ecsStatus = 'Stopped'
+  state.ecsSpot = true
+  state.cdtOverseasGb = 10
+  const body = {
+    name: 'spot', provider: 'aliyun_cdt', enabled: true,
+    credentials: { access_key_id: 'LTAI-LOCAL', access_key_secret: 'fixture' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    quota_rule: { threshold_gb: 5, over_limit_action: 'notify_only' },
+    schedule: { keep_alive: true, mode: 'simple' },
+  }
+  const id = await createAccount(body)
+  const res = await call(`/api/v1/accounts/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      ...body, credentials: {}, name: 'rejected',
+      quota_rule: { ...body.quota_rule, threshold_gb: 7 },
+      schedule: { ...body.schedule, start_time: '25:61' },
+    }),
+  })
+  assert.equal(res.status, 400)
+  assert.equal(await db.prepare('SELECT name FROM accounts WHERE id=?').bind(id).first('name'), 'spot')
+  assert.equal(await db.prepare("SELECT threshold_bytes FROM quota_rules WHERE account_id=? AND subject='overseas'")
+    .bind(id).first('threshold_bytes'), 5e9)
+  await runAccountCronOnce(id)
+  assert.equal(state.ecsStatus, 'Running')
+  assert.equal(state.powerCalls, 1)
+})
+
+async function deliver(body: object) {
+  const worker = await mf.getWorker()
+  return worker.queue('cloudfuse-tasks', [{
+    id: crypto.randomUUID(), timestamp: new Date(), attempts: 1, body,
+  }])
+}
+
+test('队列按账号与调度时间去重，过期与旧消息不采集', async () => {
+  await prepareLightsail()
+  const id = await addLightsail('cron-id')
+  const tick = Date.now()
+  const message = (scheduled_at: number) => ({ Cron: { account_id: id, scheduled_at } })
+  const before = state.metricCalls
+  await deliver(message(tick - 301_000))
+  assert.equal(state.metricCalls, before)
+  await deliver(message(tick))
+  await deliver(message(tick))
+  await deliver(message(tick - 100))
+  assert.equal(state.metricCalls - before, 2)
+  assert.equal(await db.prepare('SELECT last_cron_at FROM accounts WHERE id=?').bind(id).first('last_cron_at'), tick)
+})
+
+test('临时采集故障可重投，权限错误不反复重试', async () => {
+  await prepareLightsail()
+  const id = await addLightsail('cron-retry')
+  const message = { Cron: { account_id: id, scheduled_at: Date.now() } }
+  state.lightsailFailed = true
+  const failure = await deliver(message)
+  assert.equal(failure.retryMessages.length, 1)
+  state.lightsailFailed = false
+  const retry = await deliver(message)
+  assert.equal(retry.retryMessages.length, 0)
+  state.deniedRegions = ['us-east-1']
+  const denied = await deliver({ Cron: { account_id: id, scheduled_at: Date.now() + 1 } })
+  assert.equal(denied.retryMessages.length, 0)
+})
+
+test('电源任务互斥，租约超时等待确认，晚到成功覆盖超时状态', async () => {
+  await prepareLightsail()
+  const id = await addLightsail('leased')
+  const url = `/api/v1/accounts/${id}/instances/us-east-1:leased/power`
+  const stop = () => call(url, {method: 'POST', body: JSON.stringify({ action: 'stop' })})
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  powerGate = async () => { started.resolve(); await release.promise }
+  let jobId = ''
+  try {
+    jobId = (await json<{job_id: string}>(await stop())).job_id
+    await Promise.race([started.promise, new Promise((_, reject) => setTimeout(() => reject(new Error('电源指令未到达')), 5000))])
+    assert.equal((await stop()).status, 409)
+    const lease = await db.prepare('SELECT lease_until-started_at AS ttl FROM jobs WHERE id=?').bind(jobId).first<number>('ttl')
+    assert.ok(lease && lease >= 60_000)
+    await db.prepare('UPDATE jobs SET lease_until=0 WHERE id=?').bind(jobId).run()
+    const worker = await mf.getWorker()
+    await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: new Date(Date.now() - 310_000) })
+    assert.equal(await db.prepare('SELECT status FROM jobs WHERE id=?').bind(jobId).first('status'), 'unconfirmed')
+  } finally {
+    release.resolve()
+    powerGate = undefined
+  }
+  assert.equal((await waitJob(jobId)).status, 'success')
+  await deliver({Job: {id: jobId}})
+  assert.equal(state.powerCalls, 1)
+})
+
+test('定时补发只处理可重新收敛的任务，普通巡检降频不影响超限停机', async () => {
+  await prepareLightsail()
+  const slow = await addLightsail('slow')
+  const fast = await addLightsail('fast')
+  const res = await setQuotaRule(fast, {
+    scope: 'instance', subject: 'us-east-1:fast', threshold_gb: 800, over_limit_action: 'stop_and_notify',
+  })
+  assert.equal(res.status, 200)
+  const prior = await db.prepare("SELECT value FROM settings WHERE key='advanced'").first<string>('value')
+  assert.ok(prior)
+  try {
+    const settings = await call('/api/v1/settings', {
+      method:'PUT', body: JSON.stringify({advanced: {...JSON.parse(prior), poll_interval_minutes: 60}}),
+    })
+    assert.equal(settings.status, 200)
+    const current = await json<{enabled: number; fast: number}>(await call('/api/v1/monitoring'))
+    assert.equal(current.enabled, 2)
+    assert.equal(current.fast, 1)
+    const now = Date.now()
+    await db.prepare('UPDATE accounts SET last_cron_at=?').bind(now-1).run()
+    await db.prepare("INSERT INTO jobs (id,job_type,account_id,created_at) VALUES ('lost-command','rotate_ip',?,?)")
+      .bind(slow, now - 120_000).run()
+    const worker = await mf.getWorker()
+    await worker.scheduled({cron:'*/5 * * * *', scheduledTime:new Date(now)})
+    for (let i = 0; i < 50; i++) {
+      if (await db.prepare('SELECT last_cron_at FROM accounts WHERE id=?').bind(fast).first('last_cron_at') === now) break
+      await new Promise((resolve) => setTimeout(resolve, 80))
+    }
+    assert.equal(await db.prepare('SELECT last_cron_at FROM accounts WHERE id=?').bind(fast).first('last_cron_at'), now)
+    assert.equal(await db.prepare('SELECT last_cron_at FROM accounts WHERE id=?').bind(slow).first('last_cron_at'), now-1)
+    assert.equal(await db.prepare("SELECT status FROM jobs WHERE id='lost-command'").first('status'), 'pending')
+  } finally {
+    await db.prepare("UPDATE settings SET value=? WHERE key='advanced'").bind(prior).run()
+  }
+})
+
 // ===========================================================================
 // 5. 收尾
 // ===========================================================================
@@ -3169,7 +3394,6 @@ try {
   }
 } finally {
   await mf.dispose()
-  await rm(testDirectory, { recursive: true, force: true })
 }
 
 console.log(`\n${tests.length - failed}/${tests.length} 通过`)

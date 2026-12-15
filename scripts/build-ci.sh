@@ -19,7 +19,7 @@ cd "$ROOT"
 log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 
 log "Node: $(node --version)"
-node --input-type=module -e 'import {readFileSync} from "node:fs"; const expected = readFileSync(".node-version", "utf8").trim(); if (process.versions.node !== expected) { console.error(`需要 Node ${expected}，当前 ${process.versions.node}；请检查构建变量 NODE_VERSION`); process.exit(1) }'
+required_bun="$(node scripts/build-versions.ts)"
 
 # ---------------------------------------------------------------------------
 # 1. Bun
@@ -27,7 +27,6 @@ node --input-type=module -e 'import {readFileSync} from "node:fs"; const expecte
 export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
 export PATH="$BUN_INSTALL/bin:$PATH"
 
-required_bun="$(node -p 'const match = /^bun@(\d+\.\d+\.\d+)$/.exec(require("./package.json").packageManager); if (!match) throw Error("packageManager 需要指定精确的 Bun 版本"); match[1]')"
 if [ "$(bun --version 2>/dev/null || true)" != "$required_bun" ]; then
   log "安装项目指定的 Bun $required_bun"
   curl --proto '=https' --tlsv1.2 -fsSL https://bun.sh/install | bash -s "bun-v$required_bun"
@@ -92,6 +91,8 @@ log "安装前端依赖"
 log "TypeScript 类型检查"
 bun run typecheck:web
 bun run typecheck:tools
+bun test tests/deploy.test.ts
+bun run test:web
 
 log "Rust 单元测试与 Clippy"
 cargo test --locked

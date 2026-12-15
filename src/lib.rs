@@ -20,6 +20,11 @@
 #[macro_use]
 mod logging;
 
+mod accounts;
+mod ddns;
+use accounts::*;
+use ddns::*;
+
 mod collector;
 mod crypto;
 mod db;
@@ -29,6 +34,7 @@ mod http;
 mod jobs;
 mod models;
 mod notifier;
+mod pools;
 mod provider;
 mod view;
 mod runtime;
@@ -57,7 +63,6 @@ use crate::models::{
 use crate::provider::{
     Capabilities, OverLimitAction, ProviderId, QuotaScope,
 };
-use crate::scheduler::{CronReport, NotifyGate};
 
 // ===========================================================================
 // 常量
@@ -140,18 +145,14 @@ impl AppCtx {
         let master = MasterKey::from_env(env)
             .map_err(|err| worker::Error::RustError(err.to_string()))?;
         let db = Db::new(env);
-        let settings_map = match db.get_settings_map().await {
-            Ok(map) => map,
-            Err(err) => return Err(worker::Error::RustError(migration_hint(&err))),
-        };
+        let settings_map = db.get_settings_map().await?;
         let timezone = settings_map
             .get(setting_key::TIMEZONE)
             .cloned()
             .filter(|tz| models::is_supported_timezone(tz))
             .unwrap_or_else(|| models::DEFAULT_TIMEZONE.to_string());
-        let advanced: models::AdvancedConfig =
-            Db::json_from_map::<models::AdvancedConfig>(&settings_map, setting_key::ADVANCED)
-                .normalized();
+        let advanced = models::AdvancedConfig::from_map(&settings_map);
+        logging::set_level(logging::Level::parse(&advanced.log_level));
 
         Ok(Self {
             env: env.clone(),
@@ -325,6 +326,7 @@ struct OverviewAccount {
     balance: Option<BalanceOut>,
     instances: Vec<InstanceOut>,
     quotas: Vec<QuotaOut>,
+    monitored_pool: Option<String>,
     rules: Vec<QuotaRuleSummaryOut>,
     tags: Vec<TagOut>,
 }
@@ -457,6 +459,7 @@ struct QuotaOut {
     threshold_fired: bool,
     /// 是否处于流量熔断停机锁定态（禁止开机）。
     threshold_blocked: bool,
+    stop_state: models::StopState,
     /// DNS 状态。
     dns: Option<DnsOut>,
 }
@@ -795,6 +798,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
         usage_map.entry(row.account_id).or_default().push(row);
     }
 
+    let mut monitored_pools = pools::monitored_pools(&accounts, &instances_map, &usage_map);
     let mut out = Vec::with_capacity(accounts.len());
     for account in &accounts {
         let Some(provider) = account.provider_id() else {
@@ -838,9 +842,6 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
                     schedule_stop_cron: None,
                     last_schedule_at: None,
                     last_schedule_stop_at: None,
-                    transition_until: None,
-                    raw_json: "{}".into(),
-                    updated_at: account.updated_at,
                 });
             }
         }
@@ -873,6 +874,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
             .unwrap_or_default();
         let region_name = provider.region_display_name(&raw_region).to_string();
         out.push(OverviewAccount {
+            monitored_pool: monitored_pools.remove(&account.id),
             id: account.id,
             name: account.name.clone(),
             provider: provider.as_str(),
@@ -1094,6 +1096,7 @@ fn build_quotas(
             dns_label,
             dns_record_name: dns_record_name.clone(),
             threshold_fired: fired,
+            stop_state: row.stop_state,
             threshold_blocked: fired && action == OverLimitAction::StopAndNotify,
             dns: dns_record_name.map(|name| DnsOut {
                 group_name: bound_group.map(|group| group.name.clone()).unwrap_or_default(),
@@ -1312,336 +1315,21 @@ async fn handle_logout(app: &AppCtx, req: &Request) -> worker::Result<Response> 
     )
 }
 
-// ===========================================================================
-// 账号写操作
-// ===========================================================================
-
-#[derive(serde::Deserialize)]
-struct InlineQuotaRuleInput {
-    #[serde(default)]
-    quota_override_gb: Option<f64>,
-    #[serde(default)]
-    threshold_gb: f64,
-    #[serde(default)]
-    over_limit_action: String,
-}
-
-#[derive(serde::Deserialize)]
-struct ScheduleInput {
-    #[serde(default)]
-    keep_alive: bool,
-    #[serde(default)]
-    stop_mode: Option<String>,
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    start_time: Option<String>,
-    #[serde(default)]
-    stop_time: Option<String>,
-    #[serde(default)]
-    start_cron: Option<String>,
-    #[serde(default)]
-    stop_cron: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct AccountInput {
-    provider: String,
-    name: String,
-    #[serde(default)]
-    credentials: HashMap<String, String>,
-    #[serde(default)]
-    config: serde_json::Value,
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default)]
-    quota_rule: Option<InlineQuotaRuleInput>,
-    #[serde(default)]
-    schedule: Option<ScheduleInput>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// 校验并加密凭据。返回 `(ciphertext, changed)`。
-///
-/// 修改账号时支持局部更新：若只改了 AccessKey ID 或只改了 Secret，
-/// 会解密旧凭据合并未修改的字段后重新加密，不再静默丢弃用户的修改。
-fn build_credentials(
-    provider: ProviderId,
-    input: &HashMap<String, String>,
-    crypto: &Crypto,
-    previous: Option<&str>,
-) -> Result<(String, bool), String> {
-    let get = |key: &str| {
-        input
-            .get(key)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
-    let has_any_update = input.values().any(|v| !v.trim().is_empty());
-
-    // 修改账号且所有凭据字段留空：直接沿用旧密文
-    if !has_any_update
-        && let Some(prev) = previous
-    {
-        return Ok((prev.to_string(), false));
-    }
-
-    let plaintext = match provider {
-        ProviderId::AliyunCdt => {
-            let prev = previous
-                .and_then(|enc| provider::decrypt_credentials(crypto, provider, enc).ok())
-                .and_then(|c| match c {
-                    provider::Credentials::Aliyun(a) => Some(a),
-                    _ => None,
-                });
-            let access_key_id = get("access_key_id")
-                .or_else(|| prev.as_ref().map(|p| p.access_key_id.clone()))
-                .ok_or_else(|| "请填写 AccessKey ID".to_string())?;
-            let access_key_secret = get("access_key_secret")
-                .or_else(|| prev.as_ref().map(|p| p.access_key_secret.clone()))
-                .ok_or_else(|| "请填写 AccessKey Secret".to_string())?;
-            serde_json::json!({
-                "access_key_id": access_key_id,
-                "access_key_secret": access_key_secret,
-            })
-        }
-        ProviderId::AwsLightsail => {
-            let prev = previous
-                .and_then(|enc| provider::decrypt_credentials(crypto, provider, enc).ok())
-                .and_then(|c| match c {
-                    provider::Credentials::Lightsail(l) => Some(l),
-                    _ => None,
-                });
-            let access_key_id = get("access_key_id")
-                .or_else(|| prev.as_ref().map(|p| p.access_key_id.clone()))
-                .ok_or_else(|| "请填写 Access Key ID".to_string())?;
-            let secret_access_key = get("secret_access_key")
-                .or_else(|| prev.as_ref().map(|p| p.secret_access_key.clone()))
-                .ok_or_else(|| "请填写 Secret Access Key".to_string())?;
-            serde_json::json!({
-                "access_key_id": access_key_id,
-                "secret_access_key": secret_access_key,
-            })
-        }
-    };
-    let enc = provider::encrypt_credentials(crypto, provider, &plaintext.to_string())
-        .map_err(|e| e.short())?;
-    Ok((enc, true))
-}
-
-/// 校验并归一化 provider 配置。
-fn build_config(provider: ProviderId, raw: &serde_json::Value) -> Result<String, String> {
-    match provider {
-        ProviderId::AliyunCdt => {
-            let config: provider::aliyun::AliyunConfig = serde_json::from_value(raw.clone())
-                .map_err(|e| format!("阿里云配置格式错误：{e}"))?;
-            config.validate()?;
-            Ok(serde_json::to_string(&config.normalized()).unwrap_or_else(|_| "{}".into()))
-        }
-        ProviderId::AwsLightsail => {
-            let config: provider::lightsail::LightsailConfig = serde_json::from_value(raw.clone())
-                .map_err(|e| format!("AWS 配置格式错误：{e}"))?;
-            config.validate()?;
-            Ok(serde_json::to_string(&config.normalized()).unwrap_or_else(|_| "{}".into()))
-        }
-    }
-}
-
-async fn handle_create_account(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
-    let input: AccountInput = match read_json(&mut req).await {
-        Ok(input) => input,
-        Err(err) => return error_response(400, err),
-    };
-    let Some(provider) = ProviderId::parse(&input.provider) else {
-        return error_with_code(400, "未知的云厂商", "unknown_provider");
-    };
-    let name = input.name.trim();
-    if name.is_empty() || name.chars().count() > 64 {
-        return error_response(400, "账号名称不能为空且不超过 64 字");
-    }
-    let (credentials, _) = match build_credentials(provider, &input.credentials, &app.crypto, None) {
-        Ok(value) => value,
-        Err(err) => return error_response(400, err),
-    };
-    let config = match build_config(provider, &input.config) {
-        Ok(value) => value,
-        Err(err) => return error_response(400, err),
-    };
-
-    let now = now_ms();
-    let id = app
-        .db
-        .create_account(provider, name, &credentials, &config, input.enabled, now)
-        .await?;
-
-    if let Err(resp) = apply_inline_account_extras(
-        app,
-        id,
-        provider,
-        name,
-        &config,
-        input.quota_rule.as_ref(),
-        input.schedule.as_ref(),
-        now,
-    )
-    .await?
-    {
-        let _ = app.db.delete_account(id).await;
-        return Ok(resp);
-    }
-
-    // 立即校验凭据（异步）：让用户尽快看到「凭据无效」
-    let job_id = random_id()?;
-    let task = jobs::JobTask::VerifyAccount { account_id: id };
-    let payload = serde_json::to_string(&task).unwrap_or_default();
-    app.db
-        .create_job(&job_id, Some(id), task.job_type().as_str(), Some(&payload), now)
-        .await?;
-    if let Err(err) = tasks::enqueue_job(&app.env, &job_id).await {
-        let _ = app
-            .db
-            .finish_job_failed(&job_id, &format!("入队失败：{err}"), now_ms())
-            .await;
-        return error_response(500, format!("任务入队失败：{err}"));
-    }
-
-    json_response(
-        &serde_json::json!({ "account_id": id, "job_id": job_id }),
-        201,
-        None,
-    )
-}
-
-async fn handle_update_account(
-    app: &AppCtx,
-    id: i64,
-    mut req: Request,
-) -> worker::Result<Response> {
-    let previous = match app.db.get_account(id).await? {
-        Some(account) => account,
-        None => return error_response(404, "账号不存在"),
-    };
-    let Some(provider) = previous.provider_id() else {
-        return error_response(500, "账号的云厂商无效");
-    };
-    let input: AccountInput = match read_json(&mut req).await {
-        Ok(input) => input,
-        Err(err) => return error_response(400, err),
-    };
-    // 不允许改厂商（换厂商等于换账号，应删除重建）
-    if input.provider != provider.as_str() {
-        return error_response(400, "不支持修改云厂商，请删除后重新添加");
-    }
-    let name = input.name.trim();
-    if name.is_empty() || name.chars().count() > 64 {
-        return error_response(400, "账号名称不能为空且不超过 64 字");
-    }
-    let (credentials, creds_changed) = match build_credentials(
-        provider,
-        &input.credentials,
-        &app.crypto,
-        Some(&previous.credentials_enc),
-    ) {
-        Ok(value) => value,
-        Err(err) => return error_response(400, err),
-    };
-    let config = match build_config(provider, &input.config) {
-        Ok(value) => value,
-        Err(err) => return error_response(400, err),
-    };
-    let config_changed = config != previous.provider_config;
-    let now = now_ms();
-
-    if let Err(resp) = apply_inline_account_extras(
-        app,
-        id,
-        provider,
-        name,
-        &config,
-        input.quota_rule.as_ref(),
-        input.schedule.as_ref(),
-        now,
-    )
-    .await?
-    {
-        return Ok(resp);
-    }
-
-    app.db
-        .update_account(
-            id,
-            name,
-            creds_changed.then_some(credentials.as_str()),
-            &config,
-            input.enabled,
-            now,
-        )
-        .await?;
-
-    // 凭据或云配置变动时自动重新校验与采集，避免旧错误/旧身份残留
-    let job_id = if creds_changed || config_changed {
-        if creds_changed {
-            let _ = app.db.reset_account_verification(id, now).await;
-        }
-        let jid = random_id()?;
-        let task = jobs::JobTask::VerifyAccount { account_id: id };
-        let payload = serde_json::to_string(&task).unwrap_or_default();
-        app.db
-            .create_job(&jid, Some(id), task.job_type().as_str(), Some(&payload), now)
-            .await?;
-        if let Err(err) = tasks::enqueue_job(&app.env, &jid).await {
-            let _ = app
-                .db
-                .finish_job_failed(&jid, &format!("入队失败：{err}"), now)
-                .await;
-            return error_response(500, format!("任务入队失败：{err}"));
-        }
-        Some(jid)
-    } else {
-        None
-    };
-
-    json_response(
-        &serde_json::json!({ "updated": true, "job_id": job_id }),
-        200,
-        None,
-    )
-}
-
-async fn handle_delete_account(app: &AppCtx, id: i64) -> worker::Result<Response> {
-    if app.db.get_account(id).await?.is_none() {
-        return error_response(404, "账号不存在");
-    }
-    // 对齐 CDT-Monitor：删除账号前先摘除该账号下所有已发布的 Cloudflare A 记录，避免孤儿解析。
-    if let Err(err) =
-        scheduler::withdraw_all_account_dns_before_delete(&app.db, &app.crypto, id).await
-    {
-        return error_with_code(
-            502,
-            format!("清理该账号的 Cloudflare DNS 记录失败，已中止删除：{err}"),
-            "dns_cleanup_failed",
-        );
-    }
-    app.db.delete_account(id).await?;
-    json_response(&serde_json::json!({ "deleted": true }), 200, None)
-}
-
 /// 提交一个 job 并返回 202。
 async fn submit_job(
     app: &AppCtx,
     task: jobs::JobTask,
     account_id: Option<i64>,
 ) -> worker::Result<Response> {
-    let job_id = random_id()?;
-    let payload = serde_json::to_string(&task).unwrap_or_default();
     let job_type = task.job_type();
-    app.db
-        .create_job(&job_id, account_id, job_type.as_str(), Some(&payload), now_ms())
-        .await?;
-    tasks::enqueue_job(&app.env, &job_id).await?;
+    let job_id = match tasks::submit(&app.env, &app.db, &task, account_id).await {
+        Ok(Some(id)) => id,
+        Ok(None) => return error_with_code(409, "该实例已有待处理的电源或换 IP 任务", "job_conflict"),
+        Err(err) => {
+            log_error!("提交任务失败：{err}");
+            return error_with_code(503, "任务提交失败，请检查任务状态后再操作", "job_submission_failed");
+        }
+    };
     json_response(
         &AcceptedJob {
             job_id,
@@ -1651,530 +1339,6 @@ async fn submit_job(
         202,
         None,
     )
-}
-
-// ===========================================================================
-// 配额规则
-// ===========================================================================
-
-#[derive(serde::Deserialize)]
-struct QuotaRuleInput {
-    scope: String,
-    subject: String,
-    #[serde(default)]
-    label: String,
-    /// 额度覆盖（GB）。`null` / 0 = 不覆盖，用 Provider 推导值。
-    #[serde(default)]
-    quota_override_gb: Option<f64>,
-    /// 阈值（GB）。0 = 不告警、不动作。
-    #[serde(default)]
-    threshold_gb: f64,
-    #[serde(default)]
-    over_limit_action: String,
-    #[serde(default)]
-    dns_enabled: bool,
-    /// 选中的 DDNS 分组；`null` = 不发布。
-    #[serde(default)]
-    dns_group_id: Option<i64>,
-    /// 记录名（不含后缀）。留空 = 用实例名派生。
-    #[serde(default)]
-    dns_label: String,
-}
-
-async fn handle_save_quota_rule(app: &AppCtx, account_id: i64, mut req: Request) -> worker::Result<Response> {
-    let Some(account) = app.db.get_account(account_id).await? else {
-        return error_response(404, "账号不存在");
-    };
-    let Some(provider) = account.provider_id() else {
-        return error_response(500, "账号的云厂商无效");
-    };
-    let caps = provider.capabilities();
-    let input: QuotaRuleInput = match read_json(&mut req).await {
-        Ok(input) => input,
-        Err(err) => return error_response(400, err),
-    };
-    let Some(scope) = QuotaScope::parse(&input.scope) else {
-        return error_response(400, "配额粒度不合法");
-    };
-    // 粒度必须匹配 Provider 的能力
-    if scope != caps.quota_scope {
-        return error_with_code(
-            400,
-            format!("{} 的配额粒度是 {}", provider.display_name(), caps.quota_scope.as_str()),
-            "quota_scope_mismatch",
-        );
-    }
-    let subject = input.subject.trim();
-    if subject.is_empty() && scope == QuotaScope::Instance {
-        return error_response(400, "实例级配额必须指定实例");
-    }
-
-    let action = if input.over_limit_action.trim().is_empty() {
-        OverLimitAction::StopAndNotify
-    } else {
-        let Some(action) = OverLimitAction::parse(&input.over_limit_action) else {
-            return error_response(400, "超限动作不合法");
-        };
-        action
-    };
-    // **能力闸门**：不允许的动作直接拒绝，而不是静默改写
-    if !caps.allowed_over_limit_actions().contains(&action) {
-        return error_with_code(
-            403,
-            format!(
-                "{} 不支持「{}」",
-                provider.display_name(),
-                action.label()
-            ),
-            "capability_unsupported",
-        );
-    }
-    // 单位换算统一在服务端做：接口只接受 GB，「1 GB = 10^9 字节」全项目一处定义。
-    let Some(threshold_bytes) = view::gb_to_bytes(input.threshold_gb) else {
-        return error_response(400, "阈值必须是大于等于 0 的数字");
-    };
-    // 0 / 留空都表示「不覆盖」，用 Provider 推导值
-    let quota_override_bytes = match input.quota_override_gb {
-        None => None,
-        Some(gb) => match view::gb_to_bytes(gb) {
-            Some(0) => None,
-            Some(bytes) => Some(bytes),
-            None => return error_response(400, "额度覆盖必须是大于等于 0 的数字"),
-        },
-    };
-
-    // DDNS 校验：能力闸门 + 分组存在性 + 记录名合法性。
-    // 开启联动却没选分组是常见误操作 —— 与其静默不发布，不如直接拒绝。
-    let mut dns_enabled = input.dns_enabled;
-    if dns_enabled && !caps.dns_linkage {
-        return error_with_code(
-            403,
-            format!("{} 不支持 DNS 联动", provider.display_name()),
-            "capability_unsupported",
-        );
-    }
-    if let Some(group_id) = input.dns_group_id {
-        let Some(group) = app.db.get_dns_group(group_id).await? else {
-            return error_with_code(400, "DDNS 分组不存在", "unknown_dns_group");
-        };
-        if dns_enabled && !group.configured() {
-            return error_response(400, "该分组配置不完整，请先在设置里补全 Zone / Token");
-        }
-    } else if dns_enabled {
-        return error_with_code(
-            400,
-            "开启 DDNS 需要先选择一个分组",
-            "dns_group_required",
-        );
-    }
-    let dns_label = input.dns_label.trim().to_ascii_lowercase();
-    if !dns_label.is_empty() {
-        // 记录名会拼成 `<label>.<suffix>`，不能自带点或非法字符
-        if !dns::valid_domain(&format!("{dns_label}.example.com"))
-            || dns_label.contains('.')
-            || dns_label.chars().count() > 63
-        {
-            return error_response(400, "记录名只能包含字母、数字与连字符，且不超过 63 字符");
-        }
-    }
-    if input.dns_group_id.is_none() {
-        dns_enabled = false;
-    }
-
-    // 记录名冲突校验（覆盖同账号与跨账号、派生名与自定义名）：
-    // 同一 DDNS 分组下两个主体若指向同一个记录名，巡检时会互相覆盖 IP。
-    if dns_enabled
-        && let Some(group_id) = input.dns_group_id
-    {
-        let my_label = if dns_label.is_empty() {
-            dns::instance_label_to_record(provider.dns_subject_base(subject))
-        } else {
-            dns_label.clone()
-        };
-        let all_accounts = app.db.list_accounts().await.unwrap_or_default();
-        let all_rules = app.db.list_all_quota_rules().await.unwrap_or_default();
-        for other in all_rules {
-            if other.account_id == account_id
-                && other.scope == scope.as_str()
-                && other.subject == subject
-            {
-                continue;
-            }
-            if !other.dns_on() || other.dns_group_id != Some(group_id) {
-                continue;
-            }
-            let other_provider = all_accounts
-                .iter()
-                .find(|a| a.id == other.account_id)
-                .and_then(|a| a.provider_id())
-                .unwrap_or(provider);
-            let other_label = if other.dns_label.trim().is_empty() {
-                dns::instance_label_to_record(other_provider.dns_subject_base(&other.subject))
-            } else {
-                other.dns_label.trim().to_ascii_lowercase()
-            };
-            if other_label == my_label {
-                return error_with_code(
-                    400,
-                    format!(
-                        "该分组下已有主体使用记录名「{my_label}」（{}）。\
-                         请为本主体填写一个不同的自定义记录名，或换一个分组。",
-                        other.subject
-                    ),
-                    "dns_label_conflict",
-                );
-            }
-        }
-    }
-
-    let now = now_ms();
-    app.db
-        .save_quota_rule(
-            account_id,
-            scope,
-            subject,
-            input.label.trim(),
-            quota_override_bytes,
-            threshold_bytes,
-            action.as_str(),
-            dns_enabled,
-            input.dns_group_id,
-            &dns_label,
-            now,
-        )
-        .await?;
-
-    // 同步更新当前快照里的有效额度，让界面立刻反映手动覆盖或恢复自动识别
-    let fallback_quota = match scope {
-        QuotaScope::Instance => app
-            .db
-            .get_instance(account_id, subject)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|i| i.monthly_quota_bytes),
-        QuotaScope::Account => match (provider, subject) {
-            (ProviderId::AliyunCdt, "domestic") => Some(20 * view::GB),
-            (ProviderId::AliyunCdt, "overseas") => Some(200 * view::GB),
-            _ => None,
-        },
-    };
-    let _ = app
-        .db
-        .sync_usage_quota_override(
-            account_id,
-            scope,
-            subject,
-            quota_override_bytes,
-            fallback_quota,
-            now,
-        )
-        .await;
-
-    // 调高或关闭阈值后，如果当前已用量已低于新阈值，立即解除熔断标记与去重键，
-    // 让前端立刻解锁「启动」按钮而不必等下一轮巡检。
-    if let Ok(Some(usage)) = app.db.get_usage_row(account_id, scope, subject).await
-        && usage.threshold_fired_period.is_some()
-        && (threshold_bytes <= 0 || usage.used_bytes < threshold_bytes)
-    {
-        let _ = app.db.clear_threshold(account_id, scope, subject, now).await;
-    }
-
-    json_response(&serde_json::json!({ "updated": true }), 200, None)
-}
-
-// ===========================================================================
-// 实例操作（能力闸门）
-// ===========================================================================
-
-async fn handle_power(
-    app: &AppCtx,
-    account_id: i64,
-    instance_key: &str,
-    mut req: Request,
-) -> worker::Result<Response> {
-    let Some(account) = app.db.get_account(account_id).await? else {
-        return error_response(404, "账号不存在");
-    };
-    let Some(provider) = account.provider_id() else {
-        return error_response(500, "账号的云厂商无效");
-    };
-    let caps = provider.capabilities();
-
-    // 闸门：解析参数前就拒绝，避免任何后续调用
-    if !caps.instance_power {
-        return error_with_code(
-            403,
-            format!("{} 不支持实例开机 / 停机", provider.display_name()),
-            "capability_unsupported",
-        );
-    }
-
-    #[derive(serde::Deserialize)]
-    struct PowerInput {
-        action: String,
-    }
-    let input: PowerInput = match read_json(&mut req).await {
-        Ok(input) => input,
-        Err(err) => return error_response(400, err),
-    };
-    let action = match input.action.trim() {
-        "start" => jobs::PowerActionDto::Start,
-        "stop" => jobs::PowerActionDto::Stop,
-        _ => return error_response(400, "动作必须是 start 或 stop"),
-    };
-
-    submit_job(
-        app,
-        jobs::JobTask::Power {
-            account_id,
-            instance_key: instance_key.to_string(),
-            action,
-            config_version: account.config_version,
-        },
-        Some(account_id),
-    )
-    .await
-}
-
-/// 更换实例动态公网 IPv4（通过停机再启动触发 AWS Lightsail 分配新动态 IPv4，IPv6 不变）。
-///
-/// 走任务队列而不是同步执行：停机 + 启动耗时约几十秒，不能阻塞 HTTP 请求。
-async fn handle_rotate_ip(
-    app: &AppCtx,
-    account_id: i64,
-    instance_key: &str,
-) -> worker::Result<Response> {
-    let Some(account) = app.db.get_account(account_id).await? else {
-        return error_response(404, "账号不存在");
-    };
-    let Some(provider) = account.provider_id() else {
-        return error_response(500, "账号的云厂商无效");
-    };
-
-    // 闸门：能力不满足时一个请求都不发
-    if !provider.capabilities().ip_rotate {
-        return error_with_code(
-            403,
-            format!("{} 不支持更换公网 IP", provider.display_name()),
-            "capability_unsupported",
-        );
-    }
-
-    if let Ok(Some(inst)) = app.db.get_instance(account_id, instance_key).await
-        && inst.static_ip != 0
-    {
-        return error_response(400, "实例已绑定静态 IP，不支持通过停机重启更换公网 IP");
-    }
-
-    submit_job(
-        app,
-        jobs::JobTask::RotateIp {
-            account_id,
-            instance_key: instance_key.to_string(),
-            config_version: account.config_version,
-        },
-        Some(account_id),
-    )
-    .await
-}
-
-async fn handle_schedule(
-    app: &AppCtx,
-    account_id: i64,
-    instance_key: &str,
-    mut req: Request,
-) -> worker::Result<Response> {
-    let Some(account) = app.db.get_account(account_id).await? else {
-        return error_response(404, "账号不存在");
-    };
-    let Some(provider) = account.provider_id() else {
-        return error_response(500, "账号的云厂商无效");
-    };
-    if !provider.capabilities().scheduled_power {
-        return error_with_code(
-            403,
-            format!("{} 不支持定时开关机", provider.display_name()),
-            "capability_unsupported",
-        );
-    }
-    if app.db.get_instance(account_id, instance_key).await?.is_none() {
-        return error_response(404, "实例不存在");
-    }
-
-    let input: ScheduleInput = match read_json(&mut req).await {
-        Ok(input) => input,
-        Err(err) => return error_response(400, err),
-    };
-    if let Err(resp) = apply_schedule_input(app, account_id, instance_key, &input, now_ms()).await? {
-        return Ok(resp);
-    }
-    json_response(&serde_json::json!({ "updated": true }), 200, None)
-}
-
-async fn apply_schedule_input(
-    app: &AppCtx,
-    account_id: i64,
-    instance_key: &str,
-    input: &ScheduleInput,
-    now: i64,
-) -> worker::Result<Result<(), Response>> {
-    let mode = input.mode.as_deref().unwrap_or("simple");
-    if mode != "simple" && mode != "advanced" {
-        return Ok(Err(error_response(400, "定时模式必须是 simple 或 advanced")?));
-    }
-
-    if mode == "advanced" {
-        for expression in [input.start_cron.as_deref(), input.stop_cron.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            if let Err(err) = scheduler::cron::validate(expression) {
-                return Ok(Err(error_response(400, err)?));
-            }
-        }
-    } else {
-        for value in [input.start_time.as_deref(), input.stop_time.as_deref()]
-            .into_iter()
-            .flatten()
-        {
-            if models::parse_hhmm(value).is_none() {
-                return Ok(Err(error_response(
-                    400,
-                    format!("时间格式应为 HH:MM，收到「{value}」"),
-                )?));
-            }
-        }
-    }
-
-    let (start_time, stop_time, start_cron, stop_cron) = if mode == "advanced" {
-        (None, None, input.start_cron.as_deref(), input.stop_cron.as_deref())
-    } else {
-        (input.start_time.as_deref(), input.stop_time.as_deref(), None, None)
-    };
-
-    let stop_mode = input.stop_mode.as_deref().map(|value| {
-        provider::aliyun::StopMode::parse(value).as_str().to_string()
-    });
-
-    app.db
-        .set_instance_power_policy(
-            account_id,
-            instance_key,
-            input.keep_alive,
-            stop_mode.as_deref(),
-            Some(mode),
-            start_time,
-            stop_time,
-            start_cron,
-            stop_cron,
-            now,
-        )
-        .await?;
-    Ok(Ok(()))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn apply_inline_account_extras(
-    app: &AppCtx,
-    account_id: i64,
-    provider: ProviderId,
-    account_name: &str,
-    config_json: &str,
-    quota_rule: Option<&InlineQuotaRuleInput>,
-    schedule: Option<&ScheduleInput>,
-    now: i64,
-) -> worker::Result<Result<(), Response>> {
-    let caps = provider.capabilities();
-    let parsed = provider::ProviderConfig::parse(provider, config_json)
-        .map_err(|e| worker::Error::RustError(e.short()))?;
-    let (scope, subject, instance_key, region) = parsed.primary_target();
-
-    if let Some(rule) = quota_rule {
-        let action = if rule.over_limit_action.trim().is_empty() {
-            OverLimitAction::StopAndNotify
-        } else {
-            let Some(action) = OverLimitAction::parse(&rule.over_limit_action) else {
-                return Ok(Err(error_response(400, "超限动作不合法")?));
-            };
-            action
-        };
-        if !caps.allowed_over_limit_actions().contains(&action) {
-            return Ok(Err(error_with_code(
-                403,
-                format!("{} 不支持「{}」", provider.display_name(), action.label()),
-                "capability_unsupported",
-            )?));
-        }
-        let Some(threshold_bytes) = view::gb_to_bytes(rule.threshold_gb) else {
-            return Ok(Err(error_response(400, "阈值必须是大于等于 0 的数字")?));
-        };
-        let quota_override_bytes = match rule.quota_override_gb {
-            None => None,
-            Some(gb) => match view::gb_to_bytes(gb) {
-                Some(0) => None,
-                Some(bytes) => Some(bytes),
-                None => return Ok(Err(error_response(400, "额度覆盖必须是大于等于 0 的数字")?)),
-            },
-        };
-        // DDNS 归口在 DDNS 分组页管理；编辑实例时保留既有 DDNS 绑定。
-        let existing = app
-            .db
-            .get_quota_rule(account_id, scope, &subject)
-            .await
-            .ok()
-            .flatten();
-        let (dns_enabled, dns_group_id, dns_label) = match existing {
-            Some(prev) => (prev.dns_on(), prev.dns_group_id, prev.dns_label),
-            None => (false, None, String::new()),
-        };
-        let label = if scope == QuotaScope::Account {
-            match (provider, subject.as_str()) {
-                (ProviderId::AliyunCdt, "domestic") => "中国内地流量池".to_string(),
-                (ProviderId::AliyunCdt, "overseas") => "非中国内地流量池".to_string(),
-                _ => account_name.to_string(),
-            }
-        } else {
-            format!("{}（{region}）", provider.dns_subject_base(&subject))
-        };
-        app.db
-            .save_quota_rule(
-                account_id,
-                scope,
-                &subject,
-                &label,
-                quota_override_bytes,
-                threshold_bytes,
-                action.as_str(),
-                dns_enabled,
-                dns_group_id,
-                &dns_label,
-                now,
-            )
-            .await?;
-        if let Ok(Some(usage)) = app.db.get_usage_row(account_id, scope, &subject).await
-            && usage.threshold_fired_period.is_some()
-            && (threshold_bytes <= 0 || usage.used_bytes < threshold_bytes)
-        {
-            let _ = app.db.clear_threshold(account_id, scope, &subject, now).await;
-        }
-    }
-
-    if !instance_key.is_empty() {
-        app.db
-            .ensure_instance_placeholder(account_id, &instance_key, account_name, &region, now)
-            .await?;
-    }
-
-    if let Some(sched) = schedule
-        && caps.scheduled_power
-        && !instance_key.is_empty()
-        && let Err(resp) = apply_schedule_input(app, account_id, &instance_key, sched, now).await?
-    {
-        return Ok(Err(resp));
-    }
-
-    Ok(Ok(()))
 }
 
 // ===========================================================================
@@ -2248,9 +1412,20 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
     match (resource, method.clone()) {
         ("overview", Method::Get) => return ok(&build_overview(app).await?),
         ("refresh", Method::Post) => {
-            let accounts = app.db.list_enabled_accounts().await?;
-            let remaining: Vec<i64> = accounts.iter().map(|a| a.id).collect();
-            return submit_job(app, jobs::JobTask::RefreshAll { remaining }, None).await;
+            let accounts = app.db.enabled_account_ids().await?;
+            let job_id = random_id()?;
+            let mut children = Vec::with_capacity(accounts.len());
+            for account_id in accounts {
+                let task = jobs::JobTask::RefreshAccount { account_id };
+                let payload = serde_json::to_string(&task).map_err(|e| worker::Error::RustError(e.to_string()))?;
+                children.push((random_id()?, account_id, payload));
+            }
+            app.db.create_refresh_batch(&job_id, &children, now_ms()).await?;
+            tasks::dispatch_jobs(&app.env, &children).await;
+            return json_response(&AcceptedJob {
+                job_id, status: if children.is_empty() { models::JobStatus::Success } else { models::JobStatus::Running },
+                job_type: models::JobType::RefreshAll,
+            }, 202, None);
         }
         ("history", Method::Get) => return handle_history(app, &req).await,
         // DDNS 分组：设置页的增删改查
@@ -2258,13 +1433,13 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
             return handle_list_dns_groups(app).await;
         }
         ("dns-groups", Method::Post) if segments.len() == 3 => {
-            return handle_create_dns_group(app, req).await;
+            return save_dns_group(app, req, None).await;
         }
         ("dns-groups", Method::Put) if segments.len() == 4 => {
             let Some(id) = parse_id(segments[3]) else {
                 return error_response(400, "分组 ID 无效");
             };
-            return handle_update_dns_group(app, id, req).await;
+            return save_dns_group(app, req, Some(id)).await;
         }
         ("dns-groups", Method::Delete) if segments.len() == 4 => {
             let Some(id) = parse_id(segments[3]) else {
@@ -2276,7 +1451,16 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
         ("dns-groups", Method::Post) if segments.get(3) == Some(&"test") => {
             return handle_test_dns_group(app, req).await;
         }
-        ("settings", Method::Get) => return handle_get_settings(app).await,
+        ("monitoring", Method::Get) => {
+            let targets = app.db.cron_targets().await?;
+            let (pending,running,unconfirmed) = app.db.job_counts().await?;
+            return ok(&serde_json::json!({
+                "enabled": targets.len(),
+                "fast": targets.iter().filter(|t| t.fast != 0).count(),
+                "pending":pending,"running":running,"unconfirmed":unconfirmed,
+            }));
+        }
+        ("settings", Method::Get) => return handle_get_settings(app),
         ("settings", Method::Put) => return handle_update_settings(app, req).await,
         ("sessions", Method::Get) => {
             let rows = app.db.list_sessions(now_ms()).await?;
@@ -2531,360 +1715,7 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
     })
 }
 
-// ===========================================================================
-// DDNS 分组
-// ===========================================================================
-
-/// 从已加载的数据在内存中组装 DDNS 分组 DTO（零额外 D1 查询）。
-fn assemble_dns_group_dtos(
-    groups: &[dns::DnsGroup],
-    accounts: &[models::AccountRow],
-    rules: &[QuotaRuleRow],
-) -> Vec<dns::DnsGroupDto> {
-    let mut out = Vec::with_capacity(groups.len());
-    for group in groups {
-        let mut dto = group.dto();
-        for rule in rules {
-            if !rule.dns_on() || rule.dns_group_id != Some(group.id) {
-                continue;
-            }
-            let Some(account) = accounts.iter().find(|a| a.id == rule.account_id) else {
-                continue;
-            };
-            let Some(provider) = account.provider_id() else {
-                continue;
-            };
-            let effective_label = if rule.dns_label.trim().is_empty() {
-                dns::instance_label_to_record(provider.dns_subject_base(&rule.subject))
-            } else {
-                rule.dns_label.trim().to_ascii_lowercase()
-            };
-            dto.members.push(dns::DnsGroupMemberDto {
-                account_id: account.id,
-                account_name: account.name.clone(),
-                scope: rule.scope.clone(),
-                subject: rule.subject.clone(),
-                dns_label: rule.dns_label.clone(),
-                record_name: group.record_name(&effective_label),
-            });
-        }
-        dto.usage = dto.members.len() as i64;
-        out.push(dto);
-    }
-    out
-}
-
-/// 组装全量 DDNS 分组 DTO（单次 D1 `batch()` RPC 读取全量上下文）。
-async fn build_dns_group_dtos(app: &AppCtx) -> worker::Result<Vec<dns::DnsGroupDto>> {
-    let (groups, accounts, rules) = app.db.load_dns_groups_context().await?;
-    Ok(assemble_dns_group_dtos(&groups, &accounts, &rules))
-}
-
-/// 原子更新一个 DDNS 分组的关联实例列表，并为受影响账号自动下发一次 DNS 收敛。
-async fn apply_dns_group_members(
-    app: &AppCtx,
-    group_id: i64,
-    members: &[dns::DnsGroupMemberInput],
-    now: i64,
-) -> worker::Result<Result<(), Response>> {
-    let accounts = app.db.list_accounts().await?;
-    let existing_rules = app.db.list_all_quota_rules().await.unwrap_or_default();
-
-    // 1. 校验每个成员与分组内记录名是否冲突
-    let mut resolved: Vec<(i64, QuotaScope, String, String, String)> = Vec::new();
-    let mut seen_accounts = std::collections::HashSet::new();
-    let mut seen_labels = std::collections::HashSet::new();
-    for item in members {
-        if !seen_accounts.insert(item.account_id) {
-            continue;
-        }
-        let Some(account) = accounts.iter().find(|a| a.id == item.account_id) else {
-            return Ok(Err(error_response(400, "所选实例不存在")?));
-        };
-        let Some(provider) = account.provider_id() else {
-            return Ok(Err(error_response(400, "实例对应的云厂商无效")?));
-        };
-        if !provider.capabilities().dns_linkage {
-            return Ok(Err(error_with_code(
-                403,
-                format!("{} 不支持 DNS 联动", provider.display_name()),
-                "capability_unsupported",
-            )?));
-        }
-        let parsed = provider::ProviderConfig::parse(provider, &account.provider_config)
-            .map_err(|e| worker::Error::RustError(e.short()))?;
-        let (scope, subject, _key, region) = parsed.primary_target();
-        let dns_label = item.dns_label.trim().to_ascii_lowercase();
-        if !dns_label.is_empty()
-            && (!dns::valid_domain(&format!("{dns_label}.example.com"))
-                || dns_label.contains('.')
-                || dns_label.chars().count() > 63)
-        {
-            return Ok(Err(error_response(
-                400,
-                "记录名只能包含字母、数字与连字符，且不超过 63 字符",
-            )?));
-        }
-        let effective = if dns_label.is_empty() {
-            dns::instance_label_to_record(provider.dns_subject_base(&subject))
-        } else {
-            dns_label.clone()
-        };
-        if !seen_labels.insert(effective.clone()) {
-            return Ok(Err(error_with_code(
-                400,
-                format!("分组内存在重复记录名「{effective}」，请填写不同的自定义记录名"),
-                "dns_label_conflict",
-            )?));
-        }
-        let display_label = if scope == QuotaScope::Account {
-            match (provider, subject.as_str()) {
-                (ProviderId::AliyunCdt, "domestic") => "中国内地流量池".to_string(),
-                (ProviderId::AliyunCdt, "overseas") => "非中国内地流量池".to_string(),
-                _ => account.name.clone(),
-            }
-        } else {
-            format!("{}（{region}）", provider.dns_subject_base(&subject))
-        };
-        resolved.push((account.id, scope, subject, display_label, dns_label));
-    }
-
-    // 2. 收集受影响账号，解绑已移出该分组的旧规则
-    let mut affected_accounts = std::collections::HashSet::new();
-    for rule in &existing_rules {
-        if rule.dns_group_id == Some(group_id) {
-            let still_in = resolved.iter().any(|(aid, sc, subj, _, _)| {
-                *aid == rule.account_id && sc.as_str() == rule.scope && subj == &rule.subject
-            });
-            if !still_in && let Some(scope) = rule.scope_enum() {
-                app.db
-                    .set_rule_dns_binding(rule.account_id, scope, &rule.subject, false, None, "", now)
-                    .await?;
-                affected_accounts.insert(rule.account_id);
-            }
-        }
-    }
-
-    // 3. 绑定新成员（先确保规则行存在，再写入 DDNS 绑定）
-    for (account_id, scope, subject, display_label, dns_label) in resolved {
-        app.db
-            .ensure_quota_rule(account_id, scope, &subject, &display_label, 0, now)
-            .await?;
-        app.db
-            .set_rule_dns_binding(
-                account_id,
-                scope,
-                &subject,
-                true,
-                Some(group_id),
-                &dns_label,
-                now,
-            )
-            .await?;
-        affected_accounts.insert(account_id);
-    }
-
-    // 4. 异步收敛受影响账号的 Cloudflare 记录
-    for account_id in affected_accounts {
-        let task = jobs::JobTask::DnsSync { account_id };
-        if let Ok(job_id) = random_id() {
-            let payload = serde_json::to_string(&task).unwrap_or_default();
-            if app
-                .db
-                .create_job(
-                    &job_id,
-                    Some(account_id),
-                    task.job_type().as_str(),
-                    Some(&payload),
-                    now,
-                )
-                .await
-                .is_ok()
-            {
-                let _ = tasks::enqueue_job(&app.env, &job_id).await;
-            }
-        }
-    }
-
-    Ok(Ok(()))
-}
-
-async fn handle_list_dns_groups(app: &AppCtx) -> worker::Result<Response> {
-    let items = build_dns_group_dtos(app).await?;
-    ok(&serde_json::json!({ "groups": items }))
-}
-
-async fn handle_create_dns_group(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
-    let input: dns::DnsGroupInput = match read_json(&mut req).await {
-        Ok(input) => input,
-        Err(err) => return error_response(400, err),
-    };
-    let normalized = match input.normalize() {
-        Ok(value) => value,
-        Err(err) => return error_response(400, err),
-    };
-    let Some(token) = normalized.token.clone() else {
-        return error_response(400, "请填写 Cloudflare API Token");
-    };
-    let now = now_ms();
-    let id = app
-        .db
-        .create_dns_group(
-            &normalized.name,
-            &normalized.zone_id,
-            &normalized.suffix,
-            &encrypt_dns_token(&app.crypto, 0, &token)?,
-            now,
-        )
-        .await;
-    let id = match id {
-        Ok(id) => id,
-        Err(err) => {
-            // 名称唯一索引冲突是最常见的失败原因，给一句人能读的话
-            let text = err.to_string();
-            if text.contains("UNIQUE") {
-                return error_with_code(400, "分组名称已存在", "duplicate_group_name");
-            }
-            return Err(err);
-        }
-    };
-    // AAD 绑定分组 ID，所以创建后要用真实 ID 重新加密一次
-    app.db
-        .update_dns_group(
-            id,
-            &normalized.name,
-            &normalized.zone_id,
-            &normalized.suffix,
-            &encrypt_dns_token(&app.crypto, id, &token)?,
-            now,
-        )
-        .await?;
-    if let Some(members) = input.members.as_deref()
-        && let Err(resp) = apply_dns_group_members(app, id, members, now).await?
-    {
-        return Ok(resp);
-    }
-    json_response(&serde_json::json!({ "id": id }), 201, None)
-}
-
-async fn handle_update_dns_group(
-    app: &AppCtx,
-    id: i64,
-    mut req: Request,
-) -> worker::Result<Response> {
-    let Some(existing) = app.db.get_dns_group(id).await? else {
-        return error_response(404, "分组不存在");
-    };
-    let input: dns::DnsGroupInput = match read_json(&mut req).await {
-        Ok(input) => input,
-        Err(err) => return error_response(400, err),
-    };
-    let normalized = match input.normalize() {
-        Ok(value) => value,
-        Err(err) => return error_response(400, err),
-    };
-    let token_enc = match normalized.token.as_deref() {
-        Some(token) => encrypt_dns_token(&app.crypto, id, token)?,
-        None => existing.token_enc.clone(),
-    };
-    let now = now_ms();
-    if let Err(err) = app
-        .db
-        .update_dns_group(
-            id,
-            &normalized.name,
-            &normalized.zone_id,
-            &normalized.suffix,
-            &token_enc,
-            now,
-        )
-        .await
-    {
-        if err.to_string().contains("UNIQUE") {
-            return error_response(400, "已存在同名分组");
-        }
-        return Err(err);
-    }
-    if let Some(members) = input.members.as_deref()
-        && let Err(resp) = apply_dns_group_members(app, id, members, now).await?
-    {
-        return Ok(resp);
-    }
-    // 刻意保留 dns_records 里现有的 record_id 与旧 zone_id：
-    // 下轮收敛发现 state.matches(...) 为假时，才能去旧 Zone 准确删除旧记录，再在新 Zone 创建。
-    ok(&serde_json::json!({ "updated": true }))
-}
-
-async fn handle_delete_dns_group(app: &AppCtx, id: i64) -> worker::Result<Response> {
-    if app.db.get_dns_group(id).await?.is_none() {
-        return error_response(404, "分组不存在");
-    }
-    let usage = app
-        .db
-        .dns_group_usage()
-        .await
-        .unwrap_or_default()
-        .get(&id)
-        .copied()
-        .unwrap_or(0);
-    app.db.delete_dns_group(id, now_ms()).await?;
-    ok(&serde_json::json!({ "deleted": true, "unbound": usage }))
-}
-
-/// 用提交的凭据验证「Zone 可访问」—— 不落库。
-///
-/// 只做一次 `GET /zones/{id}`：它能同时验证 Token 权限与 Zone ID 正确性，
-/// 比让用户等下一轮 Cron 才发现配错要好。
-async fn handle_test_dns_group(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
-    let input: dns::DnsGroupInput = match read_json(&mut req).await {
-        Ok(input) => input,
-        Err(err) => return error_response(400, err),
-    };
-    let normalized = match input.normalize() {
-        Ok(value) => value,
-        Err(err) => return error_response(400, err),
-    };
-    // 修改分支：没填新 Token 时用已存的
-    let token = match normalized.token {
-        Some(token) => token,
-        None => {
-            let Some(id) = input.id else {
-                return error_response(400, "请填写 API Token");
-            };
-            let Some(group) = app.db.get_dns_group(id).await? else {
-                return error_response(404, "分组不存在");
-            };
-            match crate::scheduler::decrypt_dns_token(&app.crypto, &group) {
-                Ok(token) => token,
-                Err(err) => return error_response(400, err),
-            }
-        }
-    };
-    let client = dns::CloudflareDns {
-        zone_id: &normalized.zone_id,
-        token: &token,
-    };
-    match client.check_zone().await {
-        Ok(zone_name) => ok(&serde_json::json!({
-            "ok": true,
-            "zone_name": zone_name,
-            "suffix": normalized.suffix,
-        })),
-        Err(err) => error_with_code(400, err, "dns_check_failed"),
-    }
-}
-
-fn encrypt_dns_token(
-    crypto: &crate::crypto::Crypto,
-    group_id: i64,
-    token: &str,
-) -> worker::Result<String> {
-    crypto
-        .encrypt(token, &crypto::aad("dns_group", &group_id.to_string()))
-        .map_err(|err| worker::Error::RustError(format!("Token 加密失败：{err}")))
-}
-
-async fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
+fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
     let telegram: models::TelegramConfig =
         Db::json_from_map(&app.settings_map, setting_key::TELEGRAM);
     let bark: models::BarkConfig = Db::json_from_map(&app.settings_map, setting_key::BARK);
@@ -2892,7 +1723,6 @@ async fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
         Db::json_from_map(&app.settings_map, setting_key::TURNSTILE);
     let daily_report: models::DailyReportConfig =
         Db::json_from_map(&app.settings_map, setting_key::DAILY_REPORT);
-    let dns_groups = build_dns_group_dtos(app).await.unwrap_or_default();
 
     // 只下发「是否已配置」，绝不下发密文
     ok(&serde_json::json!({
@@ -2917,7 +1747,6 @@ async fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
             "configured": turnstile.secret_enc.is_some(),
         },
         "daily_report": daily_report,
-        "dns_groups": dns_groups,
         "providers": provider_meta(),
     }))
 }
@@ -3084,7 +1913,6 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
             return error_response(500, migration_hint(&err));
         }
     };
-    logging::init_from_config(Some(&app.advanced.log_level));
 
     match route_api(&app, req).await {
         Ok(response) => Ok(response),
@@ -3095,19 +1923,9 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
     }
 }
 
-fn init_logging_from_settings(settings: &HashMap<String, String>) {
-    let config: models::AdvancedConfig = settings
-        .get(setting_key::ADVANCED)
-        .and_then(|raw| serde_json::from_str::<models::AdvancedConfig>(raw).ok())
-        .unwrap_or_default();
-    logging::init_from_config(Some(&config.normalized().log_level));
-}
-
 #[event(scheduled)]
 pub async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
-    let settings = Db::new(&env).get_settings_map().await.unwrap_or_default();
-    init_logging_from_settings(&settings);
-    if let Err(err) = tasks::dispatch_cron(&env, event.schedule() as i64, &settings).await {
+    if let Err(err) = tasks::dispatch_cron(&env, event.schedule() as i64).await {
         log_error!(
             "{}",
             serde_json::json!({ "event": "cron_dispatch_failed", "error": err.to_string() })
@@ -3122,10 +1940,18 @@ pub async fn queue(
     _ctx: Context,
 ) -> worker::Result<()> {
     use worker::MessageExt;
-    let settings = Db::new(&env).get_settings_map().await.unwrap_or_default();
-    init_logging_from_settings(&settings);
+    let app = match AppCtx::load(&env).await {
+        Ok(app) => app,
+        Err(err) if !tasks::is_retryable(&err.to_string()) => {
+            log_error!("队列初始化失败：{err}");
+            batch.ack_all();
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    let gate = scheduler::NotifyGate::from_settings(&app);
     for message in batch.messages()? {
-        match tasks::consume(&env, message.body(), &settings).await {
+        match tasks::consume(&app, &gate, message.body()).await {
             Ok(()) => message.ack(),
             Err(err) => {
                 let text = err.to_string();
@@ -3150,33 +1976,6 @@ pub async fn queue(
         }
     }
     Ok(())
-}
-
-/// 供测试与外部调用的巡检入口（不经过队列）。
-pub async fn run_cron_now(env: &Env) -> worker::Result<CronReport> {
-    let db = Db::new(env);
-    let crypto = Crypto::new(
-        MasterKey::from_env(env).map_err(|e| worker::Error::RustError(e.to_string()))?,
-    );
-    let gate = NotifyGate::new(scheduler::channels_from_env(env).await?);
-    let tz = db
-        .get_setting(setting_key::TIMEZONE)
-        .await?
-        .unwrap_or_else(|| models::DEFAULT_TIMEZONE.into());
-
-    let mut report = CronReport::default();
-    for account in db.list_enabled_accounts().await? {
-        report.accounts_total += 1;
-        let result = scheduler::run_account_cron(&db, &crypto, &account, &gate, &tz).await;
-        report.accounts_refreshed += result.accounts_refreshed;
-        report.accounts_failed += result.accounts_failed;
-        report.thresholds_fired += result.thresholds_fired;
-        report.actions_taken += result.actions_taken;
-        report.skipped_unsupported += result.skipped_unsupported;
-        report.retry_needed |= result.retry_needed;
-        report.notes.extend(result.notes);
-    }
-    Ok(report)
 }
 
 #[cfg(test)]
@@ -3333,9 +2132,6 @@ mod tests {
             schedule_stop_cron: None,
             last_schedule_at: None,
             last_schedule_stop_at: None,
-            transition_until: None,
-            raw_json: "{}".into(),
-            updated_at: 0,
         };
 
         let aws = instance_out(ProviderId::AwsLightsail, &row, &ProviderId::AwsLightsail.capabilities());
@@ -3380,9 +2176,6 @@ mod tests {
             schedule_stop_cron: None,
             last_schedule_at: None,
             last_schedule_stop_at: None,
-            transition_until: None,
-            raw_json: "{}".into(),
-            updated_at: 1,
         }];
         let usage = vec![
             UsageCurrentRow {
@@ -3398,8 +2191,7 @@ mod tests {
                 sample_status: "ok".into(),
                 sample_error: None,
                 threshold_fired_period: None,
-                threshold_action_done: 0,
-                updated_at: 1,
+                stop_state: models::StopState::Idle,
             },
             UsageCurrentRow {
                 account_id: 1,
@@ -3414,8 +2206,7 @@ mod tests {
                 sample_status: "ok".into(),
                 sample_error: None,
                 threshold_fired_period: None,
-                threshold_action_done: 0,
-                updated_at: 1,
+                stop_state: models::StopState::Idle,
             },
         ];
         let quotas = build_quotas(

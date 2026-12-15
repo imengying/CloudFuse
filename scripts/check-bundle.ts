@@ -7,7 +7,7 @@
  *
  *   1. build/index_bg.wasm 原始大小   ≤ WASM_MAX_BYTES
  *   2. 同上 gzip 后                    ≤ WASM_GZIP_MAX_BYTES
- *   3. web/dist 首屏 JS（不含 echarts / icons 分包）gzip 后 ≤ WEB_FIRST_SCREEN_MAX_BYTES
+ *   3. web/dist 首屏 JS（含主题脚本和预加载依赖）gzip 后 ≤ WEB_FIRST_SCREEN_MAX_BYTES
  *
  * 超限直接失败。上限按首次构建实测值下调 10~15% 锁定，避免无感膨胀。
  */
@@ -32,7 +32,7 @@ const WASM_MAX_BYTES = 1540 * 1024
  */
 const WASM_GZIP_MAX_BYTES = 540 * 1024
 /**
- * 首屏 JS 上限（ECharts 与图标是动态分包，不计入）。
+ * 首屏 JS 上限（以构建产物中的脚本和预加载依赖为准）。
  *
  * 2026-12 实测 20.5 KiB，按上浮约 15% 锁定为 24 KiB。
  */
@@ -46,7 +46,8 @@ const mib = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(2)} MiB`
 const failures: string[] = []
 const report = (label: string, bytes: number, max: number): void => {
   const pass = bytes <= max
-  console.log(`${pass ? '✔' : '✘'} ${label}：${mib(bytes)} / 上限 ${mib(max)}`)
+  const unit = max >= WORKER_BUNDLE_MAX_BYTES ? mib : kib
+  console.log(`${pass ? '✔' : '✘'} ${label}：${unit(bytes)} / 上限 ${unit(max)}`)
   if (!pass) failures.push(label)
 }
 
@@ -66,18 +67,26 @@ report('Wasm gzip 体积', gzipSync(wasm, { level: 9 }).byteLength, WASM_GZIP_MA
 // ---------------------------------------------------------------------------
 // 2. 前端首屏
 // ---------------------------------------------------------------------------
-const assets = 'web/dist/assets'
-if (existsSync(assets)) {
-  const firstScreen = readdirSync(assets)
-    .filter((name) => name.endsWith('.js'))
-    // 动态分包不参与首屏预算
-    .filter((name) => !/^(echarts|icons)[-.A-Za-z0-9]*\.js$/.test(name))
-    .map((name) => gzipSync(readFileSync(join(assets, name)), { level: 9 }).byteLength)
-    .reduce((total, bytes) => total + bytes, 0)
-  if (firstScreen > 0) report('前端首屏 JS gzip', firstScreen, WEB_FIRST_SCREEN_MAX_BYTES)
-} else {
-  console.log('· 跳过前端首屏检查（web/dist/assets 不存在）')
+const index = 'web/dist/index.html'
+const paths = new Set<string>()
+const recordAsset = (src: string | null): void => {
+  if (!src) return
+  const url = new URL(src, 'https://assets.local')
+  if (url.origin === 'https://assets.local' && url.pathname.endsWith('.js')) paths.add(url.pathname)
 }
+
+new HTMLRewriter()
+  .on('script[src]', { element: (tag) => recordAsset(tag.getAttribute('src')) })
+  .on('link[rel="modulepreload"]', { element: (tag) => recordAsset(tag.getAttribute('href')) })
+  .transform(readFileSync(index, 'utf8'))
+if (paths.size === 0) throw new Error('未找到前端首屏脚本')
+let firstScreen = 0
+for (const path of paths) {
+  const bytes = gzipSync(readFileSync(join('web/dist', path)), { level: 9 }).byteLength
+  firstScreen += bytes
+  console.log(`  ${path}  ${kib(bytes)}`)
+}
+report('前端首屏 JS gzip', firstScreen, WEB_FIRST_SCREEN_MAX_BYTES)
 
 // ---------------------------------------------------------------------------
 // 3. Worker 打包目录（平台硬上限）

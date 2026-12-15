@@ -10,7 +10,7 @@
  */
 
 export type ThemeMode = 'light' | 'dark' | 'system'
-export type Theme = 'light' | 'dark'
+type Theme = 'light' | 'dark'
 
 const STORAGE_KEY = 'cloudfuse.appearance.v1'
 const MEDIA = '(prefers-color-scheme: dark)'
@@ -18,7 +18,7 @@ const MEDIA = '(prefers-color-scheme: dark)'
 /** 主题切换时派发的事件名，供 UI 刷新选中态。 */
 export const THEME_EVENT = 'cloudfuse-theme-change'
 
-export interface ThemePreferences {
+interface ThemePreferences {
   mode: ThemeMode
 }
 

@@ -355,7 +355,6 @@ struct TokenPayload {
     /// 随机 ID，避免同一毫秒内签发的 Token 完全相同。
     jti: String,
     /// 会话 ID，对应 `sessions` 表主键；服务端据此吊销会话。
-    #[serde(default)]
     sid: String,
 }
 

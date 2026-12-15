@@ -1,11 +1,6 @@
 //! # 领域模型、DTO 与通用工具
 //!
-//! 本模块包含若干**数据库行结构体**：它们由 D1 查询结果反序列化而来，
-//! 因此字段总是「读多写少」——部分列（`created_at` / `updated_at` /
-//! `raw_json` 等）只用于排序或排障，当前代码路径并不读取。
-//! 保留完整列映射比精挑字段更安全：schema 变化时类型检查会立刻报错。
-//! 2. **数据库行结构**：与 `migrations/init_001.sql` 的列一一对应。
-//! 3. **API DTO**：下发给前端的形状（含能力矩阵）。
+//! 数据库行只映射业务读取的列，API DTO 定义前端收到的数据。
 
 use serde::{Deserialize, Serialize};
 
@@ -173,7 +168,6 @@ pub mod setting_key {
 }
 
 /// `accounts` 行。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct AccountRow {
     pub id: i64,
@@ -186,8 +180,6 @@ pub struct AccountRow {
     pub enabled: i64,
     pub verified_at: Option<i64>,
     pub last_error: Option<String>,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 impl AccountRow {
@@ -201,7 +193,6 @@ impl AccountRow {
 }
 
 /// `instances` 行。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct InstanceRow {
     pub account_id: i64,
@@ -230,9 +221,6 @@ pub struct InstanceRow {
     pub last_schedule_at: Option<i64>,
     /// 最近一次**定时关机**的时间戳，供保活避让使用。
     pub last_schedule_stop_at: Option<i64>,
-    pub transition_until: Option<i64>,
-    pub raw_json: String,
-    pub updated_at: i64,
 }
 
 impl InstanceRow {
@@ -244,7 +232,6 @@ impl InstanceRow {
             "starting" => InstanceStatus::Starting,
             "stopping" => InstanceStatus::Stopping,
             "pending" => InstanceStatus::Pending,
-            "" => InstanceStatus::Unknown(String::new()),
             other => InstanceStatus::Unknown(other.to_string()),
         }
     }
@@ -276,7 +263,6 @@ impl InstanceRow {
 }
 
 /// `quota_rules` 行。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct QuotaRuleRow {
     pub account_id: i64,
@@ -291,8 +277,6 @@ pub struct QuotaRuleRow {
     pub dns_group_id: Option<i64>,
     /// 记录名（不含分组后缀）。空串 = 用实例名派生。
     pub dns_label: String,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 impl QuotaRuleRow {
@@ -314,8 +298,27 @@ impl QuotaRuleRow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StopState {
+    Idle,
+    Requested,
+    Confirmed,
+    Failed,
+}
+
+impl StopState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Requested => "requested",
+            Self::Confirmed => "confirmed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// `usage_current` 行。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct UsageCurrentRow {
     pub account_id: i64,
@@ -330,8 +333,7 @@ pub struct UsageCurrentRow {
     pub sample_status: String,
     pub sample_error: Option<String>,
     pub threshold_fired_period: Option<String>,
-    pub threshold_action_done: i64,
-    pub updated_at: i64,
+    pub stop_state: StopState,
 }
 
 impl UsageCurrentRow {
@@ -413,6 +415,7 @@ pub const CHART_DAILY_POINTS: i64 = 31;
 pub enum JobStatus {
     Pending,
     Running,
+    Unconfirmed,
     Success,
     Failed,
     Unknown,
@@ -423,6 +426,7 @@ impl JobStatus {
         match raw {
             "pending" => JobStatus::Pending,
             "running" => JobStatus::Running,
+            "unconfirmed" => JobStatus::Unconfirmed,
             "success" => JobStatus::Success,
             "failed" => JobStatus::Failed,
             _ => JobStatus::Unknown,
@@ -484,6 +488,10 @@ pub struct JobRow {
     pub job_type: String,
     pub status: String,
     pub payload_json: Option<String>,
+    pub parent_id: Option<String>,
+    pub total: i64,
+    pub completed: i64,
+    pub failed: i64,
     pub result_msg: Option<String>,
     pub error_msg: Option<String>,
     pub created_at: i64,
@@ -507,6 +515,10 @@ pub struct JobDto {
     pub account_id: Option<i64>,
     pub job_type: JobType,
     pub status: JobStatus,
+    pub parent_id: Option<String>,
+    pub total: i64,
+    pub completed: i64,
+    pub failed: i64,
     pub result_msg: Option<String>,
     pub error_msg: Option<String>,
     pub created_at: i64,
@@ -521,6 +533,10 @@ impl From<&JobRow> for JobDto {
             account_id: row.account_id,
             job_type: row.job_type_enum(),
             status: row.status_enum(),
+            parent_id: row.parent_id.clone(),
+            total: row.total,
+            completed: row.completed,
+            failed: row.failed,
             result_msg: row.result_msg.clone(),
             error_msg: row.error_msg.clone(),
             created_at: row.created_at,
@@ -598,6 +614,7 @@ impl NotifyChannel {
 pub struct AdvancedConfig {
     pub log_level: String,
     pub job_lock_ttl_ms: i64,
+    pub poll_interval_minutes: i64,
     pub session_ttl_ms: i64,
 }
 
@@ -606,12 +623,17 @@ impl Default for AdvancedConfig {
         Self {
             log_level: "error".into(),
             job_lock_ttl_ms: 600_000,
+            poll_interval_minutes: 5,
             session_ttl_ms: crate::crypto::SESSION_TTL_MS,
         }
     }
 }
 
 impl AdvancedConfig {
+    pub fn from_map(settings: &std::collections::HashMap<String, String>) -> Self {
+        crate::db::Db::json_from_map::<Self>(settings, setting_key::ADVANCED).normalized()
+    }
+
     /// 收敛到安全区间，避免配置写坏导致锁永不过期 / 保留无限增长。
     pub fn normalized(&self) -> Self {
         Self {
@@ -621,7 +643,11 @@ impl AdvancedConfig {
                 "warn" | "warning" => "warn".into(),
                 _ => "error".into(),
             },
-            job_lock_ttl_ms: self.job_lock_ttl_ms.clamp(60_000, 3_600_000),
+            job_lock_ttl_ms: self.job_lock_ttl_ms.clamp(60_000, 1_800_000),
+            poll_interval_minutes: match self.poll_interval_minutes {
+                n @ (5 | 10 | 15 | 30 | 60) => n,
+                _ => 5,
+            },
             session_ttl_ms: self
                 .session_ttl_ms
                 .clamp(3_600_000, 30 * 24 * 60 * 60 * 1000),
@@ -851,6 +877,7 @@ mod tests {
         let wild = AdvancedConfig {
             log_level: "VERBOSE".into(),
             job_lock_ttl_ms: 1,
+            poll_interval_minutes: 0,
             session_ttl_ms: i64::MAX,
         };
         let normalized = wild.normalized();
@@ -890,8 +917,6 @@ mod tests {
             dns_enabled: 1,
             dns_group_id: Some(1),
             dns_label: String::new(),
-            created_at: 0,
-            updated_at: 0,
         };
         assert!(!rule.threshold_reached(999));
         assert!(rule.threshold_reached(1000));
@@ -921,8 +946,7 @@ mod tests {
             sample_status: "ok".into(),
             sample_error: None,
             threshold_fired_period: Some("2026-12".into()),
-            threshold_action_done: 1,
-            updated_at: 1,
+            stop_state: StopState::Confirmed,
         };
         assert!(row.threshold_fired_this_period());
 
@@ -991,9 +1015,6 @@ mod tests {
             schedule_stop_cron: None,
             last_schedule_at: None,
             last_schedule_stop_at: None,
-            transition_until: None,
-            raw_json: "{}".into(),
-            updated_at: 0,
         };
         assert_eq!(row.status_enum(), InstanceStatus::Running);
         assert!(!row.is_spot());

@@ -43,29 +43,26 @@ export async function login(
 }
 
 export async function logout(): Promise<void> {
-  const prevSiteKey = store.get().session?.turnstile_site_key ?? ''
   try {
     await api.logout()
   } finally {
-    store.reset()
-    store.update({
-      phase: 'unauthenticated',
-      session: { authenticated: false, turnstile_site_key: prevSiteKey },
-    })
-    void refreshUnauthenticatedSession()
+    endSession()
   }
 }
 
-/** 会话失效：立刻回到登录页，保留 Turnstile 配置并刷新会话元数据。 */
 export function handleUnauthorized(): void {
-  if (store.get().phase === 'unauthenticated') return
-  const prevSiteKey = store.get().session?.turnstile_site_key ?? ''
+  if (store.get().phase !== 'ready') return
+  endSession()
+  toast('登录已失效，请重新登录', 'warn')
+}
+
+function endSession(): void {
+  const siteKey = store.get().session?.turnstile_site_key ?? ''
   store.reset()
   store.update({
     phase: 'unauthenticated',
-    session: { authenticated: false, turnstile_site_key: prevSiteKey },
+    session: { authenticated: false, turnstile_site_key: siteKey },
   })
-  toast('登录已失效，请重新登录', 'warn')
   void refreshUnauthenticatedSession()
 }
 
@@ -80,49 +77,57 @@ async function refreshUnauthenticatedSession(): Promise<void> {
   }
 }
 
+let overviewRequest = 0
+
+/** 定时轮询可跳过重复请求。写入后的刷新始终读取最新快照。 */
 export async function loadOverview(): Promise<void> {
-  if (store.get().phase !== 'ready') return
+  const { phase, session } = store.get()
+  if (phase !== 'ready') return
+  const requestId = ++overviewRequest
+  const isCurrent = (): boolean => requestId === overviewRequest && store.get().session === session
   store.update({ overviewLoading: true })
   try {
     const overview = await api.overview()
-    store.update({ overview, overviewError: '', overviewLoading: false })
+    if (isCurrent()) store.update({ overview, overviewError: '', overviewLoading: false })
   } catch (error) {
-    if (error instanceof ApiError && error.isUnauthorized) return handleUnauthorized()
+    if (!isCurrent()) return
+    if (error instanceof ApiError && error.isUnauthorized) return
     const message = error instanceof Error ? error.message : String(error)
     store.update({ overviewError: message, overviewLoading: false })
   }
 }
 
 export async function loadSettings(): Promise<void> {
+  const { session } = store.get()
   try {
     const settings = await api.settings()
-    store.update({ settings })
+    if (store.get().session === session) store.update({ settings })
   } catch (error) {
-    if (error instanceof ApiError && error.isUnauthorized) return handleUnauthorized()
+    if (store.get().session !== session || (error instanceof ApiError && error.isUnauthorized)) return
     const message = error instanceof Error ? error.message : String(error)
     toast(`读取设置失败：${message}`, 'danger')
   }
 }
 
-/**
- * 提交一个任务并等待终态。
- *
- * 任务失败时把后端错误原样抛出，让调用方决定提示文案；
- * 这里只负责「轮询 + 刷新概览」。
- */
+/** 即使任务失败，也要展示已经写入的配置、采集错误和部分完成的结果。 */
 export async function runJob(submitted: AcceptedJob, successText: string): Promise<boolean> {
   try {
-    const job = await waitForJob(submitted.job_id)
-    if (job.status === 'success') {
-      toast(job.result_msg || successText, 'ok')
-      await loadOverview()
-      return true
-    }
-    toast(job.error_msg || '任务执行失败', 'danger')
-    return false
+    const job = await waitForJob(submitted.job_id, submitted.job_type === 'refresh_all' ? {
+      timeoutMs: 300_000,
+      onProgress: ({ completed, total }) => {
+        const refreshProgress = `${completed}/${total}`
+        if (store.get().refreshProgress !== refreshProgress) store.update({ refreshProgress })
+      },
+    } : {})
+    const success = job.status === 'success'
+    if (success) toast(job.result_msg || successText, 'ok')
+    else toast(job.error_msg || '任务执行失败', 'danger')
+    return success
   } catch (error) {
     reportError(error, '任务执行失败')
     return false
+  } finally {
+    await loadOverview()
   }
 }
 
@@ -137,7 +142,7 @@ export async function refreshAll(): Promise<void> {
   } catch (error) {
     reportError(error, '刷新失败')
   } finally {
-    store.update({ refreshingAll: false })
+    store.update({ refreshingAll: false, refreshProgress: '' })
   }
 }
 
@@ -153,10 +158,7 @@ export async function refreshAccount(accountId: number): Promise<void> {
 
 /** 统一下单失败处理：401 交给 handleUnauthorized。 */
 export function reportError(error: unknown, fallback: string): void {
-  if (error instanceof ApiError && error.isUnauthorized) {
-    handleUnauthorized()
-    return
-  }
+  if (error instanceof ApiError && error.isUnauthorized) return
   const message = error instanceof Error ? error.message : String(error)
   toast(message || fallback, 'danger')
 }

@@ -17,11 +17,9 @@
 
 ## 部署
 
-1. 连接仓库到 Cloudflare Workers：
-   - Build command：`bun run build`
-   - Deploy command：`bun run deploy`
-   - 自备构建 API Token 需授予 **D1 / Workers Scripts / Queues** 编辑权限（首次部署自动建库、建队列并执行 `migrations/init_001.sql`）。
-2. 在 **Settings → Variables and Secrets** 配置三个 Secret：
+当前版本从空 D1 数据库初始化，完整表结构在 `migrations/init_001.sql`。已执行过同名旧迁移的数据库不会自动获得新字段。请为新项目使用空库。
+
+1. 在 Cloudflare 创建名为 `cloudfuse` 的 Worker，首次发布前在 **Settings → Variables and Secrets** 中添加下列三个 Secret。部署脚本在创建 D1 和队列之前检查配置名称，Wrangler 发布时再次校验。
 
 | 变量 | 说明 |
 | --- | --- |
@@ -29,9 +27,20 @@
 | `ADMIN_USERNAME` | 登录用户名 |
 | `ADMIN_PASSWORD` | 登录密码 |
 
+2. 在 **Settings → Build** 连接仓库。Build command 填 `bun run build`，Deploy command 填 `bun run deploy`。开启 [Build caching](https://developers.cloudflare.com/workers/ci-cd/builds/build-caching/)，设置构建变量 `SKIP_DEPENDENCY_INSTALL=1`，由脚本按锁文件安装根目录和前端依赖。构建镜像从 `.node-version` 和 `packageManager` 读取所需工具版本。
+3. 构建 API Token 需要 D1、Workers Scripts 和 Queues 编辑权限。首次部署自动建库、建队列并执行迁移。运行时密钥只配置在 Worker 上。
+
 云账号、DDNS 分组、Telegram / Bark、Turnstile、日报与时区均在网页「设置」中维护，即时生效。
 
 ---
+
+## 巡检与任务
+
+在「设置 → 系统」中，普通巡检间隔可选 5、10、15、30 或 60 分钟，默认 5 分钟。启用超限停机、定时开关机、保活或 DDNS 的账号固定每 5 分钟巡检。连续三个巡检周期没有新采样会触发停滞告警。
+
+用量预估按每条正常巡检消息三次操作计算，不包括手动任务、维护、重试、死信和同账号下其他项目的开销。免费版每天 10,000 次操作，详见 [Queues 计费](https://developers.cloudflare.com/queues/platform/pricing/)。12 个普通账号每 5 分钟巡检约需 10,368 次操作，调至 15 分钟后约需 3,456 次。
+
+任务结果确认时限默认 10 分钟。超过时限的运行中任务由后续 Cron 标记为待确认，原消费者仍可写回结果。云端操作可能已生效，重复操作前请先刷新实例。后台只补发排队中的刷新、校验与 DNS 同步任务。积压超过 5 分钟的巡检消息会被忽略。
 
 ## 云账号权限配置
 
@@ -97,7 +106,9 @@
 
 2. **创建用户与密钥**：IAM → **Users → Create user**（不勾选控制台访问）→ **Attach policies directly** 绑定 `CloudFuseLightsailPolicy` → **Security credentials → Create access key**（选 `Other`）。
 3. **接入面板**：每个配置对应单个实例，填入 `Access Key ID` / `Secret Access Key`，选择区域并填写实例名称（同一 AWS 账号可添加多条配置监控不同实例）。
-4. **要点**：每轮约消耗 3 次子请求（`GetInstance` + 2 次指标查询）；半额度区域（孟买/悉尼/雅加达/马来西亚/香港/圣保罗）已自动折半；未绑定静态 IP 时停机再启动自动更换动态公网 IPv4（已绑定静态 IP 时隐藏换 IP 按钮），IPv6 地址在停机/重启后保持固定不变，DDNS 的 `AAAA` 记录不会重复改写。
+4. **监控范围**。每轮通常调用一次 `GetInstance` 和两次 `GetInstanceMetricData`。区域列表含西班牙 `eu-south-2`，详见 [Lightsail 区域文档](https://docs.aws.amazon.com/lightsail/latest/userguide/understanding-regions-and-availability-zones-in-amazon-lightsail.html)。套餐额度优先使用接口返回的 `gbPerMonthAllocated`，缺失时按套餐和区域估算。
+5. **流量与阈值**。同一 AWS 账号、区域和套餐的已接入实例会展示合计，同规格 IPv6 与双栈套餐合并。合计仅覆盖已启用且有采样的实例。已删除实例、未接入实例及历史费用请查 AWS 账单和 [Lightsail 流量规则](https://docs.aws.amazon.com/lightsail/latest/userguide/amazon-lightsail-faq-data-transfer-allowance.html)。告警、自动停机和自定义额度均按单台实例执行。
+6. **采集与停机**。进出流量按 UTC 小时配对，缺少一侧或丢失已采集的小时会保留上次用量，标记过期。停机失败后，如下次巡检仍超限且实例运行中，会再次请求停机。只有运行中且有动态公网 IPv4 的实例才显示换 IP，重启后需确认地址已变化。
 
 ### Cloudflare DDNS（自动 A / AAAA 双栈）
 
@@ -105,6 +116,8 @@
 
 - 默认自动双栈：有公网 IPv4 发布 `A`，有公网 IPv6 发布 `AAAA`，无对应公网地址则不解析（兼容纯 IPv6 套餐）。
 - 实例停机（超限停机 / 手动关机 / 定时关机）时自动同步摘除 `A` 与 `AAAA`；移出分组或修改记录名/Zone 时自动清理旧记录。
+- 删除分组或更换 Zone 时，先用原凭据清理该分组已发布的记录。如果清理失败，保留原分组供重试。
+- 清理时按 Zone 分批，每批最多 200 条。每批成功后更新 D1，已成功的批次不会因后续失败回滚。详见 [Cloudflare DNS 批量接口](https://developers.cloudflare.com/dns/manage-dns-records/how-to/batch-record-changes/)。
 - 记录固定 `TTL = 300`、`proxied = false`。
 
 ---
@@ -123,8 +136,9 @@ bun run dev          # http://localhost:8787（前端热更：bun run dev:web）
 验证命令：
 
 ```bash
+bun run build        # 完整构建，含下述测试、前端打包及 Worker 部署预检
 bun run test         # Rust 单测 + 前端回归 + 配置自检 + wasm32 clippy + Miniflare 集成测试
-bun run check:bundle # 体积闸门（Wasm ≤ 1540 KiB / gzip ≤ 540 KiB；首屏 JS ≤ 24 KiB gzip）
+bun run check:bundle # 体积闸门（Wasm ≤ 1540 KiB / gzip ≤ 540 KiB；首屏脚本含主题和预加载依赖 ≤ 24 KiB gzip）
 ```
 
 ## 安全特性

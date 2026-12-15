@@ -28,13 +28,13 @@ export function preloadHistoryChart(): void {
   })
 }
 
-export interface HistoryTarget {
+interface HistoryTarget {
   accountId: number
   scope: 'account' | 'instance'
   subject: string
 }
 
-export type HistoryRange = 'hourly' | 'daily'
+type HistoryRange = 'hourly' | 'daily'
 
 interface ChartLike {
   setOption: (option: unknown, notMerge?: boolean) => void

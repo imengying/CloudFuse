@@ -30,7 +30,7 @@ import {
   accountCardUpdatedText,
   type AccountCardHandlers,
 } from '@/components/AccountCard'
-import { openSettings, type OpenSettingsOptions } from '@/components/SettingsModal'
+import type { OpenSettingsOptions } from '@/components/SettingsModal'
 import { renderLogin } from '@/components/LoginModal'
 import { renderToasts } from '@/components/ToastStack'
 import { closeAllModals } from '@/components/Modal'
@@ -53,6 +53,7 @@ export class App {
   private emptyCard: HTMLButtonElement | null = null
   private metricStrip: HTMLElement | null = null
   private errorBanner: HTMLElement | null = null
+  private refreshProgress: HTMLElement | null = null
   private refreshButton: HTMLButtonElement | null = null
   private mobileMenuButton: HTMLButtonElement | null = null
   private actionsBox: HTMLElement | null = null
@@ -120,7 +121,8 @@ export class App {
 
   private async poll(): Promise<void> {
     if (document.hidden || store.get().phase !== 'ready') return
-    await loadOverview()
+    const state = store.get()
+    if (!state.overviewLoading && !state.refreshingAll) await loadOverview()
     this.schedulePoll()
   }
 
@@ -258,7 +260,8 @@ export class App {
     mobileBtn.setAttribute('aria-controls', 'dashboard-actions')
     this.mobileMenuButton = mobileBtn
 
-    const header = el('header', { class: 'topbar' }, brandLockup(), actions, mobileBtn)
+    this.refreshProgress = el('span', { class: 'refresh-progress', role: 'status' })
+    const header = el('header', { class: 'topbar' }, brandLockup(), this.refreshProgress, actions, mobileBtn)
     const onDocDown = (event: PointerEvent): void => {
       if (this.menuOpen && event.target instanceof Node && !header.contains(event.target)) {
         this.closeMenu()
@@ -306,6 +309,10 @@ export class App {
   private updateShell(state: Readonly<AppState>, force = false): void {
     if (!this.grid || !this.metricStrip || !this.errorBanner || !this.emptyCard) return
 
+    if (this.refreshProgress) {
+      this.refreshProgress.textContent = state.refreshingAll ? `刷新中 ${state.refreshProgress}` : ''
+      this.refreshProgress.hidden = !state.refreshingAll
+    }
     if (this.refreshButton) {
       const busy = state.refreshingAll || state.overviewLoading
       this.refreshButton.disabled = busy
@@ -441,6 +448,7 @@ export class App {
     this.emptyCard = null
     this.metricStrip = null
     this.errorBanner = null
+    this.refreshProgress = null
     this.refreshButton = null
     this.mobileMenuButton = null
     this.actionsBox = null
@@ -463,10 +471,21 @@ export class App {
     return settings
   }
 
-  private openSettingsModal(options: OpenSettingsOptions = {}): void {
+  private loadingSettingsModal = false
+
+  private async openSettingsModal(options: OpenSettingsOptions = {}): Promise<void> {
+    if (this.loadingSettingsModal) return
     const settings = this.requireSettings()
     if (!settings) return
-    openSettings(settings, () => void loadOverview(), options)
+    this.loadingSettingsModal = true
+    try {
+      const { openSettings } = await import('@/components/SettingsModal')
+      if (store.get().phase === 'ready') openSettings(settings, options)
+    } catch (error) {
+      reportError(error, '设置加载失败')
+    } finally {
+      this.loadingSettingsModal = false
+    }
   }
 
   private async power(
@@ -504,6 +523,7 @@ export class App {
 }
 
 function metricCells(summary: OverviewSummary | null, loading: boolean): HTMLElement[] {
+  const [traffic, unit] = (summary?.used_human ?? '0 B').split(' ')
   const dash = (value: string): string => (loading || !summary ? '—' : value)
 
   return [
@@ -525,8 +545,8 @@ function metricCells(summary: OverviewSummary | null, loading: boolean): HTMLEle
       icon: icons.chart,
       tone: 'cyan',
       label: '累计流量',
-      value: dash(summary?.used_human ?? '0 B'),
-      suffix: '',
+      value: dash(traffic ?? '0'),
+      suffix: loading ? '' : unit ?? '',
     }),
     cell({
       icon: icons.alert,

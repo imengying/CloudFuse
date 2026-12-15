@@ -100,6 +100,7 @@ impl ProviderId {
             (ProviderId::AwsLightsail, "eu-west-3") => "法国（巴黎）",
             (ProviderId::AwsLightsail, "eu-central-1") => "德国（法兰克福）",
             (ProviderId::AwsLightsail, "eu-north-1") => "瑞典（斯德哥尔摩）",
+            (ProviderId::AwsLightsail, "eu-south-2") => "西班牙",
             (ProviderId::AwsLightsail, "sa-east-1") => "巴西（圣保罗）",
             (_, other) => other,
         }
@@ -111,7 +112,7 @@ impl ProviderId {
     pub fn dns_subject_base(self, subject: &str) -> &str {
         match self {
             ProviderId::AliyunCdt => subject,
-            ProviderId::AwsLightsail => lightsail::split_key(subject).1,
+            ProviderId::AwsLightsail => lightsail::split_key(subject).map_or("", |(_, name)| name),
         }
     }
 
@@ -275,7 +276,8 @@ impl OverLimitAction {
 }
 
 /// 电源动作。只有 `Capabilities::instance_power` 为真的厂商可以执行。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PowerAction {
     Start,
     Stop,
@@ -309,7 +311,7 @@ pub struct InstanceDescriptor {
     pub static_ip: bool,
 }
 
-/// 实例状态。厂商原始状态字符串在 [`InstanceStatus::raw`] 里保留。
+/// 实例状态。未识别的状态保留厂商原始值。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstanceStatus {
@@ -326,14 +328,6 @@ impl InstanceStatus {
     /// 是否「已稳定运行」（DNS 发布的前提）。
     pub fn is_running(&self) -> bool {
         matches!(self, InstanceStatus::Running)
-    }
-
-    /// 是否处于过渡态（启动中 / 停止中），此时不应重复下发指令。
-    pub fn is_transitional(&self) -> bool {
-        matches!(
-            self,
-            InstanceStatus::Starting | InstanceStatus::Stopping | InstanceStatus::Pending
-        )
     }
 
     pub fn label(&self) -> String {
@@ -396,9 +390,11 @@ impl UsageReading {
 }
 
 /// 日账本条目（仅 AWS 使用）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LedgerEntry {
     pub day: String,
+    /// UTC 每小时一位，区分显式零和缺失数据。
+    pub hour_mask: u32,
     pub in_bytes: i64,
     pub out_bytes: i64,
 }
@@ -712,9 +708,8 @@ impl ProviderClient {
 /// 换 IP 的结果（动态公网 IPv4 通过停机再启动更换，IPv6 保持不变）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotatedIp {
-    pub old_ip: Option<String>,
-    /// 换完立即读到的新 IPv4；为空表示实例仍在启动，下一轮采集自动刷新。
-    pub new_ip: Option<String>,
+    pub old_ip: String,
+    pub new_ip: String,
 }
 
 /// 账期。由 Provider 的计费口径决定，与面板时区无关。
@@ -988,9 +983,6 @@ mod tests {
     fn instance_status_semantics() {
         assert!(InstanceStatus::Running.is_running());
         assert!(!InstanceStatus::Stopped.is_running());
-        assert!(InstanceStatus::Starting.is_transitional());
-        assert!(InstanceStatus::Pending.is_transitional());
-        assert!(!InstanceStatus::Running.is_transitional());
         assert_eq!(InstanceStatus::label(&InstanceStatus::Running), "运行中");
         assert_eq!(
             InstanceStatus::label(&InstanceStatus::Unknown("alive".into())),

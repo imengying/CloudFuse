@@ -4,14 +4,12 @@
 //! 单条消息 = 一个账号（或一个 job），因此单次 invocation 的 D1 调用数与
 //! 子请求数都与账号总数无关。
 
-use std::collections::HashMap;
-
 use serde::{Deserialize, Serialize};
 use worker::{Env, Result};
 
 use crate::db::Db;
 use crate::models::{now_ms, setting_key};
-use crate::scheduler::{NotifyGate, channels_from_map};
+use crate::scheduler::NotifyGate;
 
 /// 数据保留清理节流周期（6 小时一次，而不是每 5 分钟跑 288 次/天，大幅节省队列与 D1 配额）。
 const CLEANUP_INTERVAL_MS: i64 = 6 * 3_600_000;
@@ -27,26 +25,83 @@ pub enum TaskMessage {
     Maintenance { report_due: bool, cleanup_due: bool },
 }
 
-pub async fn enqueue_job(env: &Env, id: &str) -> Result<()> {
-    env.queue("TASKS")?
-        .send(TaskMessage::Job { id: id.into() })
-        .await
+/// 命令提交失败后取消。只对可以按当前配置重新收敛的任务保留补发资格。
+pub async fn submit(
+    env: &Env,
+    db: &Db,
+    task: &crate::jobs::JobTask,
+    account_id: Option<i64>,
+) -> Result<Option<String>> {
+    use crate::jobs::JobTask;
+    let id = crate::crypto::random_id()?;
+    let payload =
+        serde_json::to_string(task).map_err(|e| worker::Error::RustError(e.to_string()))?;
+    if !db
+        .create_job(
+            &id,
+            account_id,
+            task.job_type().as_str(),
+            &payload,
+            now_ms(),
+        )
+        .await?
+    {
+        return Ok(None);
+    }
+    let result = async {
+        env.queue("TASKS")?
+            .send(TaskMessage::Job { id: id.clone() })
+            .await
+    }
+    .await;
+    if let Err(err) = result {
+        log_error!("提交任务 {id} 失败：{err}");
+        if !matches!(
+            task,
+            JobTask::RefreshAccount { .. }
+                | JobTask::VerifyAccount { .. }
+                | JobTask::DnsSync { .. }
+        ) && db.cancel_pending(&id, now_ms()).await?
+        {
+            return Err(worker::Error::RustError("队列提交失败，任务已取消".into()));
+        }
+    }
+    Ok(Some(id))
+}
+
+pub async fn dispatch_jobs(env: &Env, jobs: &[(String, i64, String)]) {
+    for chunk in jobs.chunks(100) {
+        let batch: Vec<_> = chunk
+            .iter()
+            .map(|(id, _, _)| TaskMessage::Job { id: id.clone() })
+            .collect();
+        let result = async { env.queue("TASKS")?.send_batch(batch).await }.await;
+        if let Err(err) = result {
+            log_error!("队列批量提交失败，等待巡检补发：{err}");
+        }
+    }
 }
 
 /// Cron 入口：派发每账号一条消息 + 按需派发维护任务（复用单次 `settings` 查询）。
-pub async fn dispatch_cron(
-    env: &Env,
-    scheduled_at: i64,
-    settings: &HashMap<String, String>,
-) -> Result<()> {
-    let db = Db::new(env);
+pub async fn dispatch_cron(env: &Env, scheduled_at: i64) -> Result<()> {
+    let app = crate::AppCtx::load(env).await?;
+    let db = &app.db;
+    let settings = &app.settings_map;
     let now = now_ms();
     // 超时的 running 任务先明确置失败，避免永久卡住
     db.recover_jobs(now).await?;
+    db.update_refresh_progress(None, now).await?;
 
-    let accounts = db.list_enabled_accounts().await?;
+    let accounts = db.cron_targets().await?;
+    let minutes = app.advanced.poll_interval_minutes;
     let mut batch: Vec<TaskMessage> = accounts
         .iter()
+        .filter(|account| {
+            let period = account.interval(minutes) * 60_000;
+            account.last_cron_at.is_none_or(|prev| {
+                scheduled_at > prev && (period == 300_000 || scheduled_at / period > prev / period)
+            })
+        })
         .map(|account| TaskMessage::Cron {
             account_id: account.id,
             scheduled_at,
@@ -54,14 +109,16 @@ pub async fn dispatch_cron(
         .collect();
 
     // 待执行的 job 也通过队列补偿（例如入队时失败）
-    for job in db.pending_jobs().await? {
+    for job in db.pending_jobs(now).await? {
         batch.push(TaskMessage::Job { id: job.id });
     }
 
     // 采集停滞检查：仅在存在启用账号时执行，且不经过队列避免队列积压自堵。
     if !accounts.is_empty() {
-        let gate = NotifyGate::new(channels_from_map(env, settings)?);
-        if let Err(err) = crate::scheduler::check_collection_health(&db, &gate, now).await {
+        let gate = NotifyGate::from_settings(&app);
+        if let Err(err) =
+            crate::scheduler::check_collection_health(db, &accounts, minutes, &gate, now).await
+        {
             log_error!(
                 "{}",
                 serde_json::json!({ "event": "health_check_failed", "error": err })
@@ -70,11 +127,10 @@ pub async fn dispatch_cron(
     }
 
     // 维护任务：仅在日报到期或距离上次清理已满 6 小时时派发（从 288 次/天降到约 4–5 次/天）。
-    let global_tz = timezone_from_map(settings);
     let report_due = {
         let config: crate::models::DailyReportConfig =
             Db::json_from_map(settings, setting_key::DAILY_REPORT);
-        crate::scheduler::report_due(&config, now, &global_tz).is_some()
+        crate::scheduler::report_due(&config, now, &app.timezone).is_some()
     };
     let last_cleanup = settings
         .get(setting_key::LAST_CLEANUP_AT)
@@ -125,67 +181,88 @@ pub fn is_retryable(error: &str) -> bool {
 /// 免费版每天 10,000 次的队列操作额度，并额外写一条死信。调用方应在
 /// `consume` 外层用 [`is_retryable`] 区分。
 pub async fn consume(
-    env: &Env,
+    app: &crate::AppCtx,
+    gate: &NotifyGate,
     message: &TaskMessage,
-    settings: &HashMap<String, String>,
 ) -> Result<()> {
-    let gate = NotifyGate::new(channels_from_map(env, settings)?);
-    let tz = timezone_from_map(settings);
+    let db = &app.db;
     match message {
         TaskMessage::Job { id } => {
-            let db = Db::new(env);
             let now = now_ms();
-            // 抢占：pending → running。抢不到说明别人在处理或已完成。
-            if !db.claim_job(id, now).await? {
-                return Ok(());
-            }
             let Some(row) = db.get_job(id).await? else {
                 return Ok(());
             };
-            let task: crate::jobs::JobTask = match row
+            if row.status != "pending" {
+                return Ok(());
+            }
+            let task: Option<crate::jobs::JobTask> = row
                 .payload_json
                 .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-            {
-                Some(task) => task,
-                None => {
-                    db.finish_job_failed(id, "任务参数无效，请重新提交", now_ms())
-                        .await?;
-                    return Ok(());
-                }
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            let ttl = app.advanced.job_lock_ttl_ms;
+            let lock = match &task {
+                Some(
+                    crate::jobs::JobTask::RefreshAccount { account_id }
+                    | crate::jobs::JobTask::VerifyAccount { account_id },
+                ) => Some(collection_lock(db, *account_id).await?),
+                _ => None,
             };
-            match crate::jobs::execute(env, &task, &gate, &tz).await {
+            let claimed = db.claim_job(id, now, ttl).await;
+            if !matches!(claimed, Ok(true)) {
+                if let Some((name, owner)) = lock {
+                    db.release_lock(&name, &owner).await?;
+                }
+                claimed?;
+                return Ok(());
+            }
+            let result = match task {
+                Some(task) => crate::jobs::execute(app, &task, gate).await,
+                None => Err("任务参数无效，请重新提交".to_string()),
+            };
+            if let Some((name, owner)) = lock {
+                let _ = db.release_lock(&name, &owner).await;
+            }
+            match result {
                 Ok(message) => db.finish_job_success(id, &message, now_ms()).await?,
                 Err(err) => db.finish_job_failed(id, &err, now_ms()).await?,
             }
+            if let Some(parent) = row.parent_id.as_deref() {
+                db.update_refresh_progress(Some(parent), now_ms()).await?;
+            }
             Ok(())
         }
-        TaskMessage::Cron { account_id, .. } => {
-            let db = Db::new(env);
-            let Some(account) = db.get_account(*account_id).await? else {
+        TaskMessage::Cron {
+            account_id,
+            scheduled_at,
+        } => {
+            if now_ms().saturating_sub(*scheduled_at) >= 300_000 {
+                log_warn!("忽略积压的巡检消息，账号 {account_id}");
                 return Ok(());
-            };
-            let crypto = crate::crypto::Crypto::new(
-                crate::crypto::MasterKey::from_env(env)
-                    .map_err(|e| worker::Error::RustError(e.to_string()))?,
-            );
-            let report =
-                crate::scheduler::run_account_cron(&db, &crypto, &account, &gate, &tz).await;
-            log_info!(
-                "{}",
-                serde_json::json!({
-                    "event": "account_cron",
-                    "account_id": account_id,
-                    "summary": report.summary(),
-                })
-            );
-            Ok(())
+            }
+            let (name, owner) = collection_lock(db, *account_id).await?;
+            let result = async {
+                let Some(account) = db.cron_account(*account_id, *scheduled_at).await? else {
+                    return Ok(());
+                };
+                let report = crate::scheduler::run_account_cron(
+                    db, &app.crypto, &account, gate, &app.timezone,
+                ).await;
+                log_info!("{}", serde_json::json!({
+                    "event": "account_cron", "account_id": account_id, "scheduled_at": scheduled_at,
+                    "retry": report.retry_collection, "summary": report.summary(),
+                }));
+                if report.retry_collection {
+                    return Err(worker::Error::RustError("采集遇到临时错误，等待队列重试".into()));
+                }
+                db.complete_cron(*account_id, *scheduled_at).await
+            }.await;
+            db.release_lock(&name, &owner).await?;
+            result
         }
         TaskMessage::Maintenance {
             report_due,
             cleanup_due,
         } => {
-            let db = Db::new(env);
             if *cleanup_due {
                 let now = now_ms();
                 let report = db.housekeeping(now).await?;
@@ -205,18 +282,27 @@ pub async fn consume(
             if *report_due {
                 let now = now_ms();
                 let mut config: crate::models::DailyReportConfig =
-                    Db::json_from_map(settings, setting_key::DAILY_REPORT);
-                if let Some(date) = crate::scheduler::report_due(&config, now, &tz) {
+                    Db::json_from_map(&app.settings_map, setting_key::DAILY_REPORT);
+                if let Some(date) = crate::scheduler::report_due(&config, now, &app.timezone) {
                     let report_tz = if config.timezone.trim().is_empty() {
-                        tz.as_str()
+                        app.timezone.as_str()
                     } else {
                         config.timezone.as_str()
                     };
                     if let Some(message) =
-                        crate::scheduler::build_daily_report(&db, now, report_tz).await
+                        crate::scheduler::build_daily_report(db, now, report_tz).await
                     {
+                        let key = format!("daily_report:{date}");
+                        if !db.claim_dedupe_key(&key, now).await? {
+                            return Ok(());
+                        }
                         let outcome = gate.send(message).await;
-                        if outcome.any_success() {
+                        if !outcome.any_success() {
+                            db.release_dedupe_key(&key).await?;
+                            if !outcome.results.is_empty() {
+                                return Err(worker::Error::RustError("日报发送失败".into()));
+                            }
+                        } else {
                             config.last_sent_date = Some(date.clone());
                             if let Ok(json) = serde_json::to_string(&config) {
                                 let _ = db
@@ -247,12 +333,19 @@ pub async fn consume(
     }
 }
 
-fn timezone_from_map(settings: &HashMap<String, String>) -> String {
-    settings
-        .get(setting_key::TIMEZONE)
-        .cloned()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| crate::models::DEFAULT_TIMEZONE.to_string())
+/// 覆盖 Queue 单次消费最长生命周期，崩溃后自动失效。
+async fn collection_lock(db: &Db, account_id: i64) -> Result<(String, String)> {
+    let owner = crate::crypto::random_id()?;
+    let name = format!("collect:{account_id}");
+    if !db
+        .acquire_lock(&name, &owner, now_ms(), 15 * 60_000)
+        .await?
+    {
+        return Err(worker::Error::RustError(
+            "该账号正在采集，等待队列重试".into(),
+        ));
+    }
+    Ok((name, owner))
 }
 
 #[cfg(test)]

@@ -2,13 +2,11 @@
  * 控制台设置（7 标签统一收口：实例 / DDNS / 通知 / 每日推送 / 人机校验 / 日志 / 系统）
  */
 
+import { api, type DnsGroup, type SettingsResponse } from '@/api/client'
 import {
-  api,
-  type AccountOverview,
-  type DnsGroup,
-  type ProviderMeta,
-  type SettingsResponse,
-} from '@/api/client'
+  blankAccountDraft, blankDnsGroupDraft, draftFromAccount, draftFromDnsGroup,
+  parseUnitInputToGb, type AccountDraft, type DnsGroupDraft,
+} from './settingsDrafts'
 import { can } from '@/lib/capabilities'
 import { el, iconButton, iconSvg, passwordToggleButton, segmented } from '@/lib/dom'
 import { icons, type IconNode } from '@/lib/icons'
@@ -28,7 +26,7 @@ import {
 import { createLogPanel } from '@/components/LogPanel'
 import { createDevicesPanel } from '@/components/SessionDevices'
 
-export type SettingsTab =
+type SettingsTab =
   | 'accounts'
   | 'ddns'
   | 'notify'
@@ -49,154 +47,11 @@ const BARK_LEVELS = [
   { value: 'critical', label: '重要警告（critical）' },
 ]
 
-interface AccountDraft {
-  id: number | null
-  provider: string
-  name: string
-  enabled: boolean
-  credentials: Record<string, string>
-  config: Record<string, string>
-  thresholdGb: string
-  quotaOverrideGb: string
-  overLimitAction: string
-  stopMode: string
-  scheduleMode: 'simple' | 'advanced'
-  startTime: string
-  stopTime: string
-  startCron: string
-  stopCron: string
-  keepAlive: boolean
-}
-
-interface DnsGroupMemberDraft {
-  accountId: number
-  accountName: string
-  dnsLabel: string
-}
-
-interface DnsGroupDraft {
-  id: number | null
-  name: string
-  zoneId: string
-  suffix: string
-  apiToken: string
-  tokenConfigured: boolean
-  members: DnsGroupMemberDraft[]
-  testResult: { text: string; tone: '' | 'ok' | 'danger' }
-}
-
-function blankAccountDraft(provider: ProviderMeta): AccountDraft {
-  const config: Record<string, string> = {}
-  for (const item of provider.config_fields) {
-    config[item.key] = item.options?.[0]?.value ?? ''
-  }
-  return {
-    id: null,
-    provider: provider.id,
-    name: '',
-    enabled: true,
-    credentials: {},
-    config,
-    thresholdGb: '0',
-    quotaOverrideGb: '',
-    overLimitAction: provider.allowed_over_limit_actions[0]?.value ?? 'stop_and_notify',
-    stopMode: 'StopCharging',
-    scheduleMode: 'simple',
-    startTime: '',
-    stopTime: '',
-    startCron: '',
-    stopCron: '',
-    keepAlive: false,
-  }
-}
-
-function formatUnitInput(gb: number, unit: 'GB' | 'TB'): string {
-  const val = unit === 'TB' ? gb / 1024 : gb
-  return String(Number(val.toFixed(4)))
-}
-
-function parseUnitInputToGb(raw: string, unit: 'GB' | 'TB'): number {
-  const n = Number(raw || 0)
-  return unit === 'TB' ? n * 1024 : n
-}
-
-function draftFromAccount(account: AccountOverview, provider: ProviderMeta): AccountDraft {
-  const config: Record<string, string> = {}
-  for (const item of provider.config_fields) {
-    const raw = account.config?.[item.key]
-    config[item.key] =
-      raw !== undefined && raw !== null ? String(raw) : (item.options?.[0]?.value ?? '')
-  }
-  const inst = account.instances[0]
-  const quota = account.quotas[0]
-  const rule = account.rules?.[0]
-  const sched = inst?.schedule
-  const unit = provider.capabilities.quota_unit
-  const thresholdGb = rule?.threshold_gb ?? quota?.threshold_gb ?? 0
-  const overrideGb = rule?.quota_override_gb ?? quota?.quota_override_gb
-
-  return {
-    id: account.id,
-    provider: account.provider,
-    name: account.name,
-    enabled: account.enabled,
-    credentials: {},
-    config,
-    thresholdGb: formatUnitInput(thresholdGb, unit),
-    quotaOverrideGb:
-      overrideGb !== null && overrideGb !== undefined ? formatUnitInput(overrideGb, unit) : '',
-    overLimitAction:
-      rule?.over_limit_action ??
-      quota?.over_limit_action ??
-      provider.allowed_over_limit_actions[0]?.value ??
-      'stop_and_notify',
-    stopMode: inst?.stop_mode ?? 'StopCharging',
-    scheduleMode: sched?.mode === 'advanced' ? 'advanced' : 'simple',
-    startTime: sched?.start_time ?? '',
-    stopTime: sched?.stop_time ?? '',
-    startCron: sched?.start_cron ?? '',
-    stopCron: sched?.stop_cron ?? '',
-    keepAlive: inst?.keep_alive ?? false,
-  }
-}
-
-function blankDnsGroupDraft(): DnsGroupDraft {
-  return {
-    id: null,
-    name: '',
-    zoneId: '',
-    suffix: '',
-    apiToken: '',
-    tokenConfigured: false,
-    members: [],
-    testResult: { text: '', tone: '' },
-  }
-}
-
-function draftFromDnsGroup(group: DnsGroup): DnsGroupDraft {
-  return {
-    id: group.id,
-    name: group.name,
-    zoneId: group.zone_id,
-    suffix: group.suffix,
-    apiToken: '',
-    tokenConfigured: group.token_configured,
-    members: (group.members ?? []).map((m) => ({
-      accountId: m.account_id,
-      accountName: m.account_name,
-      dnsLabel: m.dns_label,
-    })),
-    testResult: { text: '', tone: '' },
-  }
-}
-
 export function openSettings(
   settings: SettingsResponse,
-  onSaved: () => void,
   options: OpenSettingsOptions = {},
 ): void {
   const providers = settings.providers
-  let dnsGroups: DnsGroup[] = [...settings.dns_groups]
   let activeTab: SettingsTab = options.initialTab ?? 'accounts'
 
   let accountFormOpen = false
@@ -286,6 +141,37 @@ export function openSettings(
     { type: 'number', min: '1', max: '30', step: '1' },
   )
 
+  const interval = selectInput(
+    [5, 10, 15, 30, 60].map((n) => ({ value: String(n), label: `${n} 分钟` })),
+    String(settings.advanced.poll_interval_minutes),
+  )
+  const estimate = el('span', { class: 'field-hint', role: 'status' })
+  const queueStatus = el('div', { class: 'field-hint' })
+  const pollStatus = el('div', { class: 'field-hint' })
+  let counts: Awaited<ReturnType<typeof api.monitoring>> | undefined
+  const paintEstimate = (): void => {
+    if (!counts) return
+    const { enabled, fast } = counts
+    const daily = 3 * (fast * 288 + (enabled - fast) * (1440 / Number(interval.value)))
+    estimate.textContent = `预计巡检 ${daily.toLocaleString('zh-CN')} 次操作/天 · 免费额度 10,000`
+    estimate.classList.toggle('text-danger', daily >= 10_000)
+  }
+  interval.addEventListener('change', paintEstimate)
+  async function loadMonitoring(): Promise<void> {
+    try {
+      counts = await api.monitoring()
+      const { enabled, fast, pending, running, unconfirmed } = counts
+      pollStatus.textContent = `启用 ${enabled} 个账号，其中 ${fast} 个固定每 5 分钟巡检`
+      queueStatus.textContent = `任务　排队 ${pending}　执行中 ${running}　待确认 ${unconfirmed}`
+      queueStatus.classList.toggle('text-danger', unconfirmed > 0)
+      paintEstimate()
+    } catch (error) {
+      counts = undefined
+      pollStatus.textContent = '暂时无法读取巡检状态'
+      queueStatus.textContent = estimate.textContent = ''
+      reportError(error, '获取巡检状态失败')
+    }
+  }
   const logPanel = createLogPanel()
   const devicesPanel = createDevicesPanel()
 
@@ -740,7 +626,6 @@ export function openSettings(
       }
       accountFormOpen = false
       renderAccountsTab()
-      onSaved()
     } catch (error) {
       reportError(error, '保存失败')
     } finally {
@@ -758,9 +643,7 @@ export function openSettings(
       confirmDeleteAccountId = null
       toast('已删除', 'ok')
       await loadOverview()
-      await reloadGroups()
       renderAccountsTab()
-      onSaved()
     } catch (error) {
       reportError(error, '删除失败')
     } finally {
@@ -775,7 +658,24 @@ export function openSettings(
   const ddnsHost = el('div', { class: 'settings-section account-settings', 'data-cap': 'dns_group' })
 
   function renderDdnsTab(): void {
+    const { overview, overviewError } = store.get()
     if (!ddnsFormOpen) {
+      if (!overview || overviewError) {
+        const retry = iconButton({
+          label: '重新加载 DDNS 分组',
+          icon: icons.refresh,
+          onClick: async () => {
+            retry.disabled = true
+            await loadOverview()
+            if (!closed) renderDdnsTab()
+          },
+        })
+        ddnsHost.replaceChildren(
+          el('div', { class: 'empty-hint', role: 'status' }, overviewError || '尚未载入分组', retry),
+        )
+        return
+      }
+      const dnsGroups = overview.dns_groups
       const topBar = el(
         'div',
         { class: 'settings-toolbar-end' },
@@ -793,13 +693,8 @@ export function openSettings(
       }
       const list = el('div', { class: 'account-settings-list' })
       for (const group of dnsGroups) {
-        const members = group.members ?? []
-        const memberSummary =
-          members.length > 0
-            ? members.map((m) => m.account_name).join('、')
-            : group.usage
-              ? `${group.usage} 台实例`
-              : '未绑定实例'
+        const { members } = group
+        const memberSummary = members.map((m) => m.account_name).join('、') || '未绑定实例'
         const row = el(
           'div',
           { class: 'account-editor account-editor--row' },
@@ -883,10 +778,10 @@ export function openSettings(
       return
     }
 
-    ddnsHost.replaceChildren(buildDdnsGroupForm())
+    ddnsHost.replaceChildren(buildDdnsGroupForm(overview?.dns_groups ?? []))
   }
 
-  function buildDdnsGroupForm(): HTMLElement {
+  function buildDdnsGroupForm(dnsGroups: DnsGroup[]): HTMLElement {
     const allAccounts = (store.get().overview?.accounts ?? []).filter((a) =>
       can(a.capabilities, 'dns_linkage'),
     )
@@ -932,7 +827,7 @@ export function openSettings(
     const otherGroupByAccount = new Map<number, string>()
     for (const g of dnsGroups) {
       if (g.id === ddnsDraft.id) continue
-      for (const m of g.members ?? []) {
+      for (const m of g.members) {
         otherGroupByAccount.set(m.account_id, g.name)
       }
     }
@@ -1092,12 +987,10 @@ export function openSettings(
       } else {
         await api.createDnsGroup(input)
       }
-      await reloadGroups()
       await loadOverview()
       ddnsFormOpen = false
       renderDdnsTab()
       toast(ddnsDraft.id !== null ? '已保存' : '已创建', 'ok')
-      onSaved()
     } catch (error) {
       reportError(error, '保存失败')
     } finally {
@@ -1113,23 +1006,15 @@ export function openSettings(
     try {
       await api.deleteDnsGroup(id)
       confirmDeleteGroupId = null
-      await reloadGroups()
       await loadOverview()
       renderDdnsTab()
       toast('已删除', 'ok')
-      onSaved()
     } catch (error) {
       reportError(error, '删除失败')
     } finally {
       saving = false
       paintFooter()
     }
-  }
-
-  async function reloadGroups(): Promise<void> {
-    const data = await api.listDnsGroups()
-    dnsGroups = data.groups
-    await loadSettings()
   }
 
   // =========================================================================
@@ -1208,8 +1093,10 @@ export function openSettings(
         'div',
         { class: 'form-grid' },
         field('日志级别', logLevel),
-        field('任务锁超时（分钟）', lockMinutes),
+        field('任务结果确认时限（分钟）', lockMinutes),
       ),
+      field('普通巡检间隔', interval),
+      el('div', { class: 'polling-status' }, pollStatus, estimate, queueStatus),
       devicesPanel.element,
     ),
   }
@@ -1274,18 +1161,27 @@ export function openSettings(
       panels[key].hidden = !active
     }
     if (activeTab === 'accounts') renderAccountsTab()
+    tabButtons.get(activeTab)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     if (activeTab === 'ddns') renderDdnsTab()
     if (activeTab === 'logs') logPanel.refresh()
-    if (activeTab === 'system') devicesPanel.refresh()
+    if (activeTab === 'system') {
+      void loadMonitoring()
+      devicesPanel.refresh()
+    }
     paintFooter()
   }
 
+  const tabResize = new ResizeObserver(() => {
+    tabButtons.get(activeTab)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  })
+  tabResize.observe(tabBar)
   const modal = openModal('控制台设置', contentHost, saveButton, {
     className: 'modal--settings',
     eyebrow: 'SYSTEM PREFERENCES',
     subheader: tabBar,
     onClose: () => {
       closed = true
+      tabResize.disconnect()
       if (previewTimer !== null) window.clearTimeout(previewTimer)
       logPanel.dispose()
     },
@@ -1356,12 +1252,12 @@ export function openSettings(
         advanced: {
           ...settings.advanced,
           log_level: logLevel.value,
+          poll_interval_minutes: Number(interval.value),
           job_lock_ttl_ms: Math.round(lockMin * 60_000),
         },
       })
       toast('已保存', 'ok')
       await loadSettings()
-      onSaved()
       modal.close()
     } catch (error) {
       reportError(error, '保存失败')

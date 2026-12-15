@@ -1,13 +1,14 @@
 /** 集成测试共享类型。 */
 
 export interface FixtureState {
+  powerFailed: boolean
+  missingOutbound: boolean
+  dnsDeleteFailed: boolean
   /** 每个出站请求的计数（用于断言「零调用」）。 */
   requests: number
   /** AWS GetInstanceMetricData 被调用的次数。 */
   metricCalls: number
-  /** AWS GetInstances 被调用的次数。 */
-  instancesCalls: number
-  /** 阿里云 ECS 启停接口被调用的次数（AWS 账号必须为 0）。 */
+  /** 云厂商启停接口被调用的次数。 */
   powerCalls: number
   /** 通知被发送的次数。 */
   notifications: number
@@ -72,19 +73,6 @@ export interface LightsailInstance {
   ipv4: string | null
   /** 公网 IPv6：光帆停机不释放，重启后仍是同一个。 */
   ipv6?: string
-  /** `networking.monthlyTransfer.gbPerMonthAllocated`，缺省 1000 GB。 */
+  /** `networking.monthlyTransfer.gbPerMonthAllocated`，缺省 1024 GB。 */
   quotaGb?: number
-}
-
-export interface StoredQuote {
-  account_id: number
-  scope: string
-  subject: string
-  period: string
-  used_bytes: number
-  in_bytes: number
-  out_bytes: number
-  quota_bytes: number | null
-  sample_status: string
-  threshold_fired_period: string | null
 }

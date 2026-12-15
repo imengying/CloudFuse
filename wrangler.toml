@@ -84,7 +84,6 @@ enabled = true
 invocation_logs = false
 head_sampling_rate = 1
 
-# ---------------------------------------------------------------------------
-# 无 [vars] 段：运行时只读取三个 Secret（MASTER_KEY / ADMIN_USERNAME /
-# ADMIN_PASSWORD），其余全部存 D1。
-# ---------------------------------------------------------------------------
+# 部署前检查运行时密钥，值通过 Cloudflare 控制台维护。
+[secrets]
+required = ["MASTER_KEY", "ADMIN_USERNAME", "ADMIN_PASSWORD"]

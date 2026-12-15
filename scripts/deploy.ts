@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * 部署脚本：检查构建产物 → 建库和队列 → 迁移 → 发布。
+ * 检查构建产物和运行时配置，随后建库、建队列、迁移与发布。
  * ============================================================================
  * `bun run deploy` 执行本脚本，也是 Cloudflare 控制台的 Deploy command。
  *
@@ -14,21 +14,21 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 
 const DATABASE = 'cloudfuse'
 const QUEUE = 'cloudfuse-tasks'
 
 const log = (msg: string) => console.log(`\n\x1b[1;34m==> ${msg}\x1b[0m`)
-const warn = (msg: string) => console.log(`\x1b[1;33m[warn] ${msg}\x1b[0m`)
 
-function run(args: string[], capture = false): { ok: boolean; out: string } {
+function run(args: string[], capture = false) {
   const result = spawnSync('bun', ['x', 'wrangler', ...args], {
     encoding: 'utf8',
     stdio: capture ? ['inherit', 'pipe', 'pipe'] : 'inherit',
   })
   if (result.error) throw result.error
-  return { ok: result.status === 0, out: `${result.stdout ?? ''}${result.stderr ?? ''}` }
+  const stdout = result.stdout ?? ''
+  return { ok: result.status === 0, stdout, out: stdout + (result.stderr ?? '') }
 }
 
 /**
@@ -37,7 +37,7 @@ function run(args: string[], capture = false): { ok: boolean; out: string } {
  */
 function ensureDatabase(): void {
   log(`确保 D1 数据库 ${DATABASE} 存在`)
-  const created = run(['d1', 'create', DATABASE], true)
+  const created = run(['d1', 'create', DATABASE, '--no-update-config'], true)
   if (created.ok) {
     console.log('    创建成功')
     return
@@ -78,39 +78,37 @@ function deploy(): void {
   if (!run(['deploy']).ok) throw new Error('wrangler deploy 失败')
 }
 
-function remindSecrets(): void {
-  console.log(
-    [
-      '',
-      '\x1b[1;33m运行时 Secret（Settings → Variables and Secrets，均为 Secret）\x1b[0m',
-      '',
-      '  MASTER_KEY       openssl rand -hex 32',
-      '  ADMIN_USERNAME   管理员用户名',
-      '  ADMIN_PASSWORD   管理员密码',
-      '',
-      '其余配置（云账号、人机校验、通知、日报、时区、Cloudflare DNS）在网页「设置」中维护。',
-    ].join('\n'),
-  )
+function checkRuntimeSettings(): void {
+  log('检查 Worker 必需的运行时配置')
+  const config = Bun.TOML.parse(readFileSync('wrangler.toml', 'utf8')) as { secrets: { required: string[] } }
+  const result = run(['secret', 'list', '--format', 'json'], true)
+  if (!result.ok) {
+    throw new Error('无法读取 Worker 配置名称，请确认 cloudfuse 已创建且具备读取权限')
+  }
+  const configured = JSON.parse(result.stdout) as { name: string }[]
+  const missing = config.secrets.required.filter((key) => !configured.some(({ name }) => name === key))
+  if (missing.length) throw new Error(`请先在 Worker 的 Variables and Secrets 中配置 ${missing.join('、')}`)
 }
 
-function main(): void {
+export function deployWorker(): void {
   for (const file of ['build/worker/shim.mjs', 'web/dist/index.html']) {
     if (!existsSync(file)) throw new Error(`缺少构建产物 ${file}，请先运行 bun run build`)
   }
+  checkRuntimeSettings()
   ensureDatabase()
   ensureQueue(QUEUE)
   ensureQueue(`${QUEUE}-dlq`)
   migrate()
   deploy()
   log('部署完成')
-  remindSecrets()
 }
 
-try {
-  main()
-} catch (error) {
-  const message = error instanceof Error ? error.message : String(error)
-  console.error(`\n\x1b[1;31m部署失败：${message}\x1b[0m`)
-  warn('若提示 D1 未绑定，请确认 wrangler.toml 的 database_name 与上面创建的名字一致。')
-  process.exit(1)
+if (import.meta.main) {
+  try {
+    deployWorker()
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.error(`\n\x1b[1;31m部署失败：${message}\x1b[0m`)
+    process.exit(1)
+  }
 }

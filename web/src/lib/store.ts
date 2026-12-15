@@ -9,8 +9,8 @@
 
 import type { OverviewResponse, SessionResponse, SettingsResponse } from '@/api/client'
 
-export type Phase = 'booting' | 'unauthenticated' | 'ready'
-export type ToastTone = 'ok' | 'danger' | 'warn'
+type Phase = 'booting' | 'unauthenticated' | 'ready'
+type ToastTone = 'ok' | 'danger' | 'warn'
 
 export interface Toast {
   id: number
@@ -26,6 +26,7 @@ export interface AppState {
   overviewLoading: boolean
   overviewError: string
   refreshingAll: boolean
+  refreshProgress: string
   settings: SettingsResponse | null
   toasts: Toast[]
 }
@@ -39,6 +40,7 @@ function initialState(): AppState {
     overviewLoading: false,
     overviewError: '',
     refreshingAll: false,
+    refreshProgress: '',
     settings: null,
     toasts: [],
   }

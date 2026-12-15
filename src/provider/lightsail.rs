@@ -5,7 +5,7 @@
 //!
 //! ## 能力边界
 //!
-//! 本模块实现：查实例、查流量、开机 / 停机、阈值自动停机、换静态 IP，
+//! 本模块实现：查实例、查流量、开机 / 停机、阈值自动停机、更换动态 IPv4，
 //! 以及 DNS A / AAAA 联动所需的地址信息。
 //!
 //! **不实现**：定时开关机（光帆没有可靠的定时语义）、账户余额查询
@@ -22,22 +22,22 @@
 //!
 //! ## 幂等性：日账本而非游标
 //!
-//! 每轮只重算「UTC 昨天 + UTC 今天」两个整日的数值，然后**覆盖写**
+//! 首轮回扫本月，后续覆盖最近七个完整 UTC 日及今天，然后**覆盖写**
 //! `usage_ledger`。这一设计让重复轮询、队列重投、CloudWatch 迟到回填
 //! 都不会导致重复计量，跨月也无需任何特判。
 
-use hmac::{Hmac, KeyInit, Mac};
+mod signing;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use signing::{SignedRequest, sign_v4};
+#[cfg(test)]
+use signing::{hex_sha256, hmac_sha256};
 use worker::{Headers, Method, Request, RequestInit};
 
 use super::{
     BillingPeriod, DiscoverOutcome, InstanceDescriptor, InstanceStatus, LedgerEntry, PowerAction,
     ProviderError, QuotaScope, RotatedIp, UsageReading,
 };
-
-type HmacSha256 = Hmac<Sha256>;
 
 const SERVICE: &str = "lightsail";
 /// JSON 1.1 协议的 `X-Amz-Target` 前缀。
@@ -56,13 +56,17 @@ pub const KNOWN_REGIONS: &[(&str, &str)] = &[
     ("eu-west-2", "欧洲 · 伦敦 (eu-west-2)"),
     ("eu-west-3", "欧洲 · 巴黎 (eu-west-3)"),
     ("eu-central-1", "欧洲 · 法兰克福 (eu-central-1)"),
+    ("eu-south-2", "欧洲 · 西班牙 (eu-south-2)"),
     ("eu-north-1", "欧洲 · 斯德哥尔摩 (eu-north-1)"),
     ("ap-northeast-1", "亚太 · 东京 (ap-northeast-1)"),
     ("ap-northeast-2", "亚太 · 首尔 (ap-northeast-2)"),
     ("ap-southeast-1", "亚太 · 新加坡 (ap-southeast-1)"),
     ("ap-southeast-2", "亚太 · 悉尼 · 半额度 (ap-southeast-2)"),
     ("ap-southeast-3", "亚太 · 雅加达 · 半额度 (ap-southeast-3)"),
-    ("ap-southeast-5", "亚太 · 马来西亚 · 半额度 (ap-southeast-5)"),
+    (
+        "ap-southeast-5",
+        "亚太 · 马来西亚 · 半额度 (ap-southeast-5)",
+    ),
     ("ap-south-1", "亚太 · 孟买 · 半额度 (ap-south-1)"),
     ("ap-east-1", "亚太 · 香港 · 半额度 (ap-east-1)"),
     ("sa-east-1", "南美 · 圣保罗 · 半额度 (sa-east-1)"),
@@ -135,13 +139,16 @@ impl LightsailConfig {
             return Err(format!("区域标识不合法：{}", config.region));
         }
         if config.instance_name.is_empty() {
-            return Err("请填写实例名称 / ID".into());
+            return Err("请填写实例名称".into());
         }
-        if config.instance_name.len() > 255
+        if config.instance_name.len() < 2
+            || config.instance_name.len() > 255
+            || config.instance_name.starts_with('-')
+            || config.instance_name.ends_with('-')
             || config
                 .instance_name
                 .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+                .any(|c| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
         {
             return Err("实例名称格式不合法".into());
         }
@@ -154,157 +161,6 @@ impl LightsailConfig {
     }
 }
 
-// ===========================================================================
-// SigV4
-// ===========================================================================
-
-/// 一次签名产出的、可直接用于 HTTP 请求的材料。
-#[derive(Debug, Clone, PartialEq)]
-pub struct SignedRequest {
-    pub url: String,
-    /// 需要设置的请求头（含 `Authorization`）。
-    pub headers: Vec<(String, String)>,
-    pub body: String,
-}
-
-/// SigV4 的中间量，暴露出来是为了让测试能逐字节断言每一步。
-#[derive(Debug, Clone, PartialEq)]
-pub struct SigningParts {
-    pub canonical_request: String,
-    pub string_to_sign: String,
-    pub signature: String,
-    pub signed_headers: String,
-    pub amz_date: String,
-    pub credential_scope: String,
-    pub authorization: String,
-}
-
-/// 生成 SigV4 签名。
-///
-/// * `method`：`POST`
-/// * `host`：如 `lightsail.us-east-1.amazonaws.com`
-/// * `path`：Lightsail 固定 `/`，**不做二次编码**
-/// * `headers`：需要参与签名的头（小写名）。调用方保证包含 `host`。
-/// * `payload`：原始 body 字节，payload hash 必须对它计算。
-#[allow(clippy::too_many_arguments)]
-pub fn sign_v4(
-    method: &str,
-    path: &str,
-    query: &str,
-    headers: &[(String, String)],
-    payload: &[u8],
-    access_key_id: &str,
-    secret_access_key: &str,
-    region: &str,
-    service: &str,
-    amz_date: &str,
-) -> SigningParts {
-    // 1) 规范头：名小写、值 trim + 折叠连续空格、按名排序
-    let mut canonical: Vec<(String, String)> = headers
-        .iter()
-        .map(|(name, value)| {
-            (
-                name.trim().to_ascii_lowercase(),
-                value.split_whitespace().collect::<Vec<_>>().join(" "),
-            )
-        })
-        .collect();
-    canonical.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let signed_headers = canonical
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>()
-        .join(";");
-    let canonical_headers = canonical
-        .iter()
-        .map(|(name, value)| format!("{name}:{value}\n"))
-        .collect::<String>();
-
-    // 2) 规范查询串（已按名排序；Lightsail 无参数时为空串）
-    let canonical_query = canonicalize_query(query);
-    let payload_hash = hex_sha256(payload);
-
-    // 3) 规范请求。注意末尾的 payload hash 自带前置换行，
-    //    因此 canonical_headers 的结尾换行后面会再出现一个空行。
-    let canonical_request = format!(
-        "{method}\n{path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-    );
-
-    // 4) 待签字符串
-    let date = &amz_date[..8.min(amz_date.len())];
-    let credential_scope = format!("{date}/{region}/{service}/aws4_request");
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
-        hex_sha256(canonical_request.as_bytes())
-    );
-
-    // 5) 派生签名密钥并签名
-    let k_date = hmac_sha256(format!("AWS4{secret_access_key}").as_bytes(), date.as_bytes());
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, \
-         SignedHeaders={signed_headers}, Signature={signature}"
-    );
-
-    SigningParts {
-        canonical_request,
-        string_to_sign,
-        signature,
-        signed_headers,
-        amz_date: amz_date.to_string(),
-        credential_scope,
-        authorization,
-    }
-}
-
-/// 规范查询串：按名排序，键值均按 RFC3986 编码。
-fn canonicalize_query(query: &str) -> String {
-    if query.is_empty() {
-        return String::new();
-    }
-    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    pairs.sort();
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", uri_encode(k), uri_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// AWS 要求的 URI 编码（保留 `A-Za-z0-9-_.~`）。
-fn uri_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 3);
-    for byte in input.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char)
-            }
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
-    let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).expect("HMAC 接受任意长度密钥");
-    mac.update(message);
-    mac.finalize().into_bytes().to_vec()
-}
-
-fn hex_sha256(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
-/// Unix 毫秒 → `YYYYMMDDTHHMMSSZ`。
 /// 从 XML 文本里取第一个同名标签的**文本内容**。
 ///
 /// 只用于读 STS 的 `Account`；刻意不处理属性、CDATA、命名空间等
@@ -318,9 +174,12 @@ fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
+/// Unix 毫秒 → `YYYYMMDDTHHMMSSZ`。
 pub fn amz_date(ms: i64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
-        .unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).expect("epoch"))
+        .unwrap_or_else(|| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(0).expect("epoch")
+        })
         .format("%Y%m%dT%H%M%SZ")
         .to_string()
 }
@@ -491,13 +350,8 @@ impl LightsailClient {
         vec![self.access_key_id.as_str(), self.secret_access_key.as_str()]
     }
 
-    /// 发起一次签名调用（可重试错误退避重试 1 次，重试必重签）。
-    async fn call(
-        &self,
-        region: &str,
-        action: &str,
-        body: &str,
-    ) -> Result<Value, ProviderError> {
+    /// 仅对读取请求退避重试。启停响应超时时，云端可能已经受理。
+    async fn call(&self, region: &str, action: &str, body: &str) -> Result<Value, ProviderError> {
         let mut last_error: Option<ProviderError> = None;
         let secrets = self.credential_secrets();
 
@@ -531,7 +385,7 @@ impl LightsailClient {
                 },
                 Err(message) => sanitize_error(map_network_error(message), &secrets),
             };
-            let retryable = err.is_retryable();
+            let retryable = action.starts_with("Get") && err.is_retryable();
             last_error = Some(err);
             if !retryable || attempt + 1 >= MAX_ATTEMPTS {
                 break;
@@ -633,7 +487,9 @@ impl LightsailClient {
                             http: status,
                         }
                     } else {
-                        ProviderError::Auth(format!("STS GetCallerIdentity 返回 {status}：{snippet}"))
+                        ProviderError::Auth(format!(
+                            "STS GetCallerIdentity 返回 {status}：{snippet}"
+                        ))
                     };
                     let err = sanitize_error(raw_err, &secrets);
                     let retryable = err.is_retryable();
@@ -669,145 +525,94 @@ impl LightsailClient {
                 let instance = value
                     .get("instance")
                     .and_then(|item| parse_instance(item, &self.config.region))
-                    .ok_or_else(|| ProviderError::Parse("GetInstance 响应缺少 instance 字段".into()))?;
+                    .ok_or_else(|| {
+                        ProviderError::Parse("GetInstance 响应缺少 instance 字段".into())
+                    })?;
                 Ok(DiscoverOutcome::new(vec![instance]))
             }
             // 实例已在 AWS 控制台删除 → 返回空列表，由采集器与调度器自动清理卡片及残留 DNS
-            Err(ProviderError::Api { code, .. }) if code.eq_ignore_ascii_case("NotFoundException") => {
+            Err(ProviderError::Api { code, .. })
+                if code.eq_ignore_ascii_case("NotFoundException") =>
+            {
                 Ok(DiscoverOutcome::new(Vec::new()))
             }
             Err(err) => Err(err),
         }
     }
 
-    /// 更换动态公网 IPv4：按 AWS Lightsail 官方机制「停机 → 等待停止 → 启动 → 读取新 IPv4」。
-    ///
-    /// * 已绑定静态 IP（`isStaticIp == true`）的实例停机重启不会换 IP，直接拒绝；
-    /// * Lightsail 实例的 IPv6 地址在停机/启动后保持不变，无需更换 AAAA 解析；
-    /// * 轮询间隔 `[100ms, 1s, 3s, 5s...]` 兼顾单测速度与 Cloudflare Free 50 子请求上限（最坏 29 次）。
+    /// 换 IP 前重新查询网络模式，避免按旧快照停掉纯 IPv6 或静态 IP 实例。
     pub async fn rotate_ip(
         &self,
         instance_key: &str,
         region: &str,
     ) -> Result<RotatedIp, ProviderError> {
-        const POLL_DELAYS_MS: &[u64] = &[
-            100, 1_000, 3_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000,
-        ];
-        // 发往 AWS 的一律是真实 instanceName；带区域前缀的 key 只用于本库主键
-        let (_, instance_name) = split_key(instance_key);
-        let req_body = json!({ "instanceName": instance_name }).to_string();
-
-        let current = self.call(region, "GetInstance", &req_body).await?;
-        let instance = current.get("instance").cloned().unwrap_or(Value::Null);
-        if instance
-            .get("isStaticIp")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            return Err(ProviderError::Api {
-                code: "StaticIpNotRotatable".into(),
-                message: "实例已绑定静态 IP，不支持通过停机重启更换公网 IP".into(),
-                http: 400,
-            });
+        let name = instance_name(instance_key, region)?;
+        let body = json!({ "instanceName": name }).to_string();
+        let current = self.call(region, "GetInstance", &body).await?;
+        let old_ip = dynamic_ipv4(&current["instance"])?;
+        self.change_power(region, &body, PowerAction::Stop, true)
+            .await?;
+        let started = self
+            .change_power(region, &body, PowerAction::Start, true)
+            .await?;
+        let new_ip = dynamic_ipv4(&started)?;
+        if new_ip == old_ip {
+            return Err(ProviderError::Busy("实例已重启，但公网 IPv4 未变化".into()));
         }
-        let state = instance
-            .get("state")
-            .and_then(|s| s.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if matches!(
-            state.as_str(),
-            "pending" | "starting" | "stopping" | "shutting-down" | "terminated"
-        ) {
-            return Err(ProviderError::Busy(format!(
-                "实例当前状态为 {state}，请等待状态稳定后再换 IP"
-            )));
-        }
-        let old_ip = instance
-            .get("publicIpAddress")
-            .and_then(Value::as_str)
-            .filter(|ip| !ip.is_empty())
-            .map(str::to_string);
-
-        // 1. 若仍在运行，先停机并等待彻底变为 stopped（否则 StartInstance 会报状态冲突）
-        if state != "stopped" {
-            self.call(region, "StopInstance", &req_body).await?;
-            let mut stopped = false;
-            for &delay_ms in POLL_DELAYS_MS {
-                crate::runtime::sleep(delay_ms).await;
-                if let Ok(resp) = self.call(region, "GetInstance", &req_body).await {
-                    let s = resp
-                        .get("instance")
-                        .and_then(|i| i.get("state"))
-                        .and_then(|st| st.get("name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if s == "stopped" {
-                        stopped = true;
-                        break;
-                    }
-                }
-            }
-            if !stopped {
-                return Err(ProviderError::Busy(
-                    "停机等待超时，实例仍在停止中，请稍后手动启动或重试".into(),
-                ));
-            }
-        }
-
-        // 2. 重新启动以触发 Lightsail 分配新动态公网 IPv4（IPv6 保持不变）
-        self.call(region, "StartInstance", &req_body).await?;
-        let mut new_ip = None;
-        for &delay_ms in POLL_DELAYS_MS {
-            crate::runtime::sleep(delay_ms).await;
-            if let Ok(resp) = self.call(region, "GetInstance", &req_body).await {
-                let inst = resp.get("instance");
-                let s = inst
-                    .and_then(|i| i.get("state"))
-                    .and_then(|st| st.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let ip = inst
-                    .and_then(|i| i.get("publicIpAddress"))
-                    .and_then(Value::as_str)
-                    .filter(|ip| !ip.is_empty())
-                    .map(str::to_string);
-                if s == "running" && ip.is_some() {
-                    new_ip = ip;
-                    break;
-                }
-            }
-        }
-
-        Ok(RotatedIp { old_ip, new_ip })
+        Ok(RotatedIp {
+            old_ip,
+            new_ip,
+        })
     }
 
-    /// 电源操作：开机 / 停机。
-    ///
-    /// 光帆的额度用完后**不会自动停机**，而是按 GB 继续计费 ——
-    /// 所以停机是唯一能真正止损的动作，这也是它值得开启的原因。
-    ///
-    /// 关键语义：停机再开机后 **public IPv4 会变**（除非用户单独买了静态 IP），
-    /// IPv6 则保持不变。因此：
-    /// * 前端在停机状态必须提示「新 IP 将在开机后自动更新」；
-    /// * 这里**不做任何 IP 缓存**，一律以 `GetInstances` 的返回为准；
-    /// * DNS 联动若绑定的是 IPv4，开机后需要重新同步（由采集器自然完成）。
     pub async fn set_power(
         &self,
         instance_key: &str,
         action: PowerAction,
         region: &str,
     ) -> Result<(), ProviderError> {
-        let (_, instance_name) = split_key(instance_key);
-        let api = match action {
-            PowerAction::Start => "StartInstance",
-            PowerAction::Stop => "StopInstance",
+        let name = instance_name(instance_key, region)?;
+        let body = json!({ "instanceName": name }).to_string();
+        self.change_power(region, &body, action, false).await?;
+        Ok(())
+    }
+
+    /// 仅对非终态或需要读取新地址的操作轮询。沿用 GetInstance 权限。
+    async fn change_power(
+        &self,
+        region: &str,
+        body: &str,
+        action: PowerAction,
+        verify_instance: bool,
+    ) -> Result<Value, ProviderError> {
+        let (api, expected) = match action {
+            PowerAction::Start => ("StartInstance", "running"),
+            PowerAction::Stop => ("StopInstance", "stopped"),
         };
-        let body = json!({ "instanceName": instance_name }).to_string();
-        self.call(region, api, &body).await.map(|_| ())
+        let reply = self.call(region, api, body).await?;
+        let state = operation_state(&reply, api)?;
+        if state == OperationState::Completed && !verify_instance {
+            return Ok(Value::Null);
+        }
+        for delay in [
+            100, 1_000, 2_000, 3_000, 5_000, 5_000, 5_000, 5_000, 5_000, 5_000,
+        ] {
+            crate::runtime::sleep(delay).await;
+            let mut reply = self.call(region, "GetInstance", body).await?;
+            let item = &mut reply["instance"];
+            if item["state"]["name"] == expected
+                && (!verify_instance
+                    || expected == "stopped"
+                    || item["publicIpAddress"]
+                        .as_str()
+                        .is_some_and(|ip| !ip.is_empty()))
+            {
+                return Ok(item.take());
+            }
+        }
+        Err(ProviderError::Busy(format!(
+            "{api} 尚未确认实例进入 {expected}，请刷新检查实例状态"
+        )))
     }
 
     // -----------------------------------------------------------------------
@@ -881,7 +686,7 @@ impl LightsailClient {
     ) -> Result<UsageReading, ProviderError> {
         let now = self.now();
         let now_secs = now / 1000;
-        let (_, instance_name) = split_key(&instance.key);
+        let instance_name = instance_name(&instance.key, &instance.region)?;
 
         // 终点**不再向下截断到整点**。日账本是覆盖写，把当前这个未走完的
         // 小时也算进来，下一轮会被更大的值覆盖 —— 而截断会让突发流量最多
@@ -891,11 +696,8 @@ impl LightsailClient {
         // 但不能早于账期首日 —— 更早的数据不属于本月，AWS 也不会返回。
         let day_start = now_secs.div_euclid(86_400) * 86_400;
         let period_start_secs = period.start_ms / 1000;
-        let start = if full_month {
-            period_start_secs
-        } else {
-            (day_start - WINDOW_HOURS * 3600).max(period_start_secs)
-        };
+        let start =
+            (day_start - backfill_days(full_month, now, period) * 86_400).max(period_start_secs);
         // UTC 每月 1 日 00:00:00 整点时 end == start，AWS 要求 startTime < endTime
         if end <= start {
             return Ok(UsageReading {
@@ -920,36 +722,7 @@ impl LightsailClient {
         let in_points = in_result?;
         let out_points = out_result?;
 
-        // 窗口内每个整日都重算一遍（含补采过去几天漏掉的部分）。
-        // 跨月时属于上个月的日期会被 `starts_with` 过滤掉。
-        //
-        // 回溯天数必须跟着拉取起点走：整月拉取时起点是账期首日，
-        // 若这里仍按 WINDOW_HOURS（7 天）循环，月初的数据会被**直接丢弃**——
-        // 拉了却不用，白费一次子请求，而账期累计照样缺月初那段。
-        let backfill_days = backfill_days(full_month, now, period);
-        let mut ledger = Vec::new();
-        for offset_days in (0..=backfill_days).rev() {
-            let day = utc_day(now - offset_days * 86_400_000);
-            if !day.starts_with(&period.key) {
-                continue;
-            }
-            let (in_bytes, out_bytes) = (
-                sum_points(&in_points, &day),
-                sum_points(&out_points, &day),
-            );
-            // **只写「确实取到了点」的日期**。
-            // 指标查询可能只返回部分日期（实例停机、数据尚未发布），
-            // 若把没点的日期当 0 覆盖写，会把已经记好的真实用量抹掉 ——
-            // 那比漏采更糟：账期总量突然变小，熔断就会晚触发。
-            if !has_points_on(&in_points, &out_points, &day) {
-                continue;
-            }
-            ledger.push(LedgerEntry {
-                day,
-                in_bytes,
-                out_bytes,
-            });
-        }
+        let ledger = paired_days(in_points, out_points, start, end)?;
 
         // 本账期已用量 = 账本里「本月」各行之和（含今天新算出的部分）。
         // 跨月时昨天那行属于上个月，会被 `starts_with` 过滤掉。
@@ -986,11 +759,59 @@ impl LightsailClient {
             "statistics": ["Sum"],
         })
         .to_string();
-        let value = self
-            .call(region, "GetInstanceMetricData", &body)
-            .await?;
-        Ok(parse_metric_points(&value))
+        let value = self.call(region, "GetInstanceMetricData", &body).await?;
+        if value["metricName"] != metric {
+            return Err(ProviderError::Parse(format!("{metric} 返回的指标名不匹配")));
+        }
+        parse_metric_points(&value)
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum OperationState {
+    Pending,
+    Completed,
+}
+
+fn operation_state(reply: &Value, api: &str) -> Result<OperationState, ProviderError> {
+    let ops = reply["operations"]
+        .as_array()
+        .filter(|ops| !ops.is_empty())
+        .ok_or_else(|| ProviderError::Parse(format!("{api} 未返回操作结果")))?;
+    let mut state = OperationState::Completed;
+    for op in ops {
+        match op["status"].as_str() {
+            Some("Failed") => {
+                return Err(ProviderError::Api {
+                    code: "OperationFailed".into(),
+                    message: format!("{api} 执行失败"),
+                    http: 200,
+                });
+            }
+            Some("Succeeded" | "Completed") if op["isTerminal"] != false => {}
+            Some("NotStarted" | "Started" | "Succeeded" | "Completed") => {
+                state = OperationState::Pending
+            }
+            _ => return Err(ProviderError::Parse(format!("{api} 返回未知操作状态"))),
+        }
+    }
+    Ok(state)
+}
+
+fn dynamic_ipv4(item: &Value) -> Result<String, ProviderError> {
+    if item["state"]["name"] != "running"
+        || item["isStaticIp"] == true
+        || item["ipAddressType"] == "ipv6"
+    {
+        return Err(ProviderError::Busy(
+            "仅运行中且有动态公网 IPv4 的实例可换 IP".into(),
+        ));
+    }
+    item["publicIpAddress"]
+        .as_str()
+        .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+        .map(str::to_owned)
+        .ok_or_else(|| ProviderError::Busy("未检测到动态公网 IPv4".into()))
 }
 
 /// 一个指标数据点。
@@ -1001,40 +822,61 @@ pub struct MetricPoint {
     pub sum: f64,
 }
 
-/// 这一天是否有点（哪怕值就是 0）。
-///
-/// 用来区分「这天没流量」和「这天没数据」：前者应当记 0，后者必须跳过。
-fn has_points_on(series: &[MetricPoint], other: &[MetricPoint], day: &str) -> bool {
-    series
-        .iter()
-        .chain(other.iter())
-        .any(|point| utc_day(point.timestamp * 1000) == day)
+/// 一小时只有进出两个统计值都到齐才可落账。显式零是有效数据。
+fn paired_days(
+    incoming: Vec<MetricPoint>,
+    outgoing: Vec<MetricPoint>,
+    start: i64,
+    end: i64,
+) -> Result<Vec<LedgerEntry>, ProviderError> {
+    use std::collections::BTreeMap;
+    let incomplete = || ProviderError::Parse("进出流量指标不完整，保留上次数据".into());
+    let mut hours = BTreeMap::new();
+    for point in incoming {
+        if (start..end).contains(&point.timestamp)
+            && hours.insert(point.timestamp, point.sum).is_some()
+        {
+            return Err(incomplete());
+        }
+    }
+    let mut days = BTreeMap::<i64, (f64, f64, u32)>::new();
+    for point in outgoing {
+        if (start..end).contains(&point.timestamp) {
+            let input = hours.remove(&point.timestamp).ok_or_else(incomplete)?;
+            let totals = days.entry(point.timestamp.div_euclid(86_400)).or_default();
+            totals.0 += input;
+            totals.1 += point.sum;
+            totals.2 |= 1 << (point.timestamp.rem_euclid(86_400) / 3_600);
+        }
+    }
+    if !hours.is_empty() {
+        return Err(incomplete());
+    }
+    Ok(days
+        .into_iter()
+        .map(|(day, (input, output, hour_mask))| LedgerEntry {
+            hour_mask,
+            day: utc_day(day * 86_400_000),
+            in_bytes: input.round() as i64,
+            out_bytes: output.round() as i64,
+        })
+        .collect())
 }
 
-/// 把数据点按 UTC 日累加（只统计等于 `day` 的那些点）。
-fn sum_points(points: &[MetricPoint], day: &str) -> i64 {
-    points
-        .iter()
-        .filter(|point| utc_day(point.timestamp * 1000) == day)
-        .map(|point| if point.sum.is_finite() { point.sum.max(0.0) } else { 0.0 })
-        .sum::<f64>()
-        .round() as i64
-}
-
-/// 解析 `GetInstanceMetricData` 响应。
-///
-/// AWS Lightsail JSON 1.1 把统计值平铺在每个数据点上：
-/// `{"metricName":"NetworkOut","metricData":[{"timestamp":...,"unit":"Bytes","sum":123.0}]}`。
-fn parse_metric_points(value: &Value) -> Vec<MetricPoint> {
-    let Some(items) = value.get("metricData").and_then(Value::as_array) else {
-        return Vec::new();
-    };
+fn parse_metric_points(value: &Value) -> Result<Vec<MetricPoint>, ProviderError> {
+    let invalid = || ProviderError::Parse("流量指标缺失或格式无效".into());
+    let items = value["metricData"].as_array().ok_or_else(invalid)?;
     items
         .iter()
-        .filter_map(|item| {
-            let timestamp = parse_timestamp(item.get("timestamp")?)?;
-            let sum = item.get("sum").and_then(value_as_f64).unwrap_or(0.0);
-            Some(MetricPoint { timestamp, sum })
+        .map(|item| {
+            let timestamp = parse_timestamp(&item["timestamp"]).ok_or_else(invalid)?;
+            let sum = value_as_f64(&item["sum"])
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or_else(invalid)?;
+            if item.get("unit").is_some_and(|unit| unit != "Bytes") {
+                return Err(invalid());
+            }
+            Ok(MetricPoint { timestamp, sum })
         })
         .collect()
 }
@@ -1043,7 +885,11 @@ fn parse_metric_points(value: &Value) -> Vec<MetricPoint> {
 fn parse_timestamp(value: &Value) -> Option<i64> {
     if let Some(number) = value_as_f64(value) {
         // 兼容毫秒（>1e12 视为毫秒）
-        let seconds = if number > 1e12 { number / 1000.0 } else { number };
+        let seconds = if number > 1e12 {
+            number / 1000.0
+        } else {
+            number
+        };
         return Some(seconds as i64);
     }
     let text = value.as_str()?.trim();
@@ -1089,12 +935,11 @@ fn parse_instance(item: &Value, fallback_region: &str) -> Option<InstanceDescrip
     //   1. `networking.monthlyTransfer.gbPerMonthAllocated` —— API 直接给出的权威值；
     //   2. 本地 bundle 表（按区域减半）作为兜底；
     //   3. 都没有 → None（界面显示「未识别套餐」，绝不猜）。
-    let monthly_quota_bytes = parse_allocated_gb(item)
-        .or_else(|| {
-            bundle_id
-                .as_deref()
-                .and_then(|bundle| super::quota::lightsail_bundle_monthly_bytes(bundle, &region))
-        });
+    let monthly_quota_bytes = parse_allocated_gb(item).or_else(|| {
+        bundle_id
+            .as_deref()
+            .and_then(|bundle| super::quota::lightsail_bundle_monthly_bytes(bundle, &region))
+    });
 
     let ipv6 = item
         .get("ipv6Addresses")
@@ -1153,17 +998,17 @@ pub fn compose_key(region: &str, name: &str) -> String {
     format!("{region}:{name}")
 }
 
-/// 从主键还原出 `(region, instance_name)`。
-///
-/// 区域名与实例名本身都不含冒号（AWS 的区域标识是 `us-east-1` 这种形式，
-/// 实例名只允许字母数字与连字符），所以按第一个冒号切分是安全的。
-/// 传入不带区域前缀的裸名字时，区域返回 `None`。
-pub fn split_key(key: &str) -> (Option<&str>, &str) {
-    match key.split_once(':') {
-        Some((region, name)) if !region.is_empty() && !name.is_empty() => (Some(region), name),
-        // 形如 `:name` 或 `region:` 的畸形 key 一律当裸名字处理
-        _ => (None, key),
-    }
+pub fn split_key(key: &str) -> Option<(&str, &str)> {
+    key.split_once(':').filter(|(region, name)| {
+        !region.is_empty() && !name.is_empty() && !name.contains(':')
+    })
+}
+
+fn instance_name<'a>(key: &'a str, region: &str) -> Result<&'a str, ProviderError> {
+    split_key(key)
+        .filter(|(expected, _)| *expected == region)
+        .map(|(_, name)| name)
+        .ok_or_else(|| ProviderError::Config("实例键格式错误或区域不一致".into()))
 }
 
 /// 读取 `networking.monthlyTransfer.gbPerMonthAllocated`（GB）并换算成字节。
@@ -1263,9 +1108,16 @@ fn map_network_error(message: String) -> ProviderError {
 fn sanitize_error(mut error: ProviderError, credentials: &[&str]) -> ProviderError {
     fn clean(value: &mut String, credentials: &[&str]) {
         let lower = value.to_ascii_lowercase();
-        if ["http://", "https://", "signature", "accesskey", "credential", "securitytoken"]
-            .iter()
-            .any(|key| lower.contains(key))
+        if [
+            "http://",
+            "https://",
+            "signature",
+            "accesskey",
+            "credential",
+            "securitytoken",
+        ]
+        .iter()
+        .any(|key| lower.contains(key))
             || credentials
                 .iter()
                 .any(|key| !key.is_empty() && value.contains(key))
@@ -1282,7 +1134,9 @@ fn sanitize_error(mut error: ProviderError, credentials: &[&str]) -> ProviderErr
     }
     if let ProviderError::Api { code, message, .. } = &mut error {
         clean(message, credentials);
-        if credentials.iter().any(|key| !key.is_empty() && code.contains(key))
+        if credentials
+            .iter()
+            .any(|key| !key.is_empty() && code.contains(key))
             || code.len() > 128
             || !code
                 .chars()
@@ -1292,8 +1146,8 @@ fn sanitize_error(mut error: ProviderError, credentials: &[&str]) -> ProviderErr
         }
     }
     if let ProviderError::Parse(message)
-        | ProviderError::Network(message)
-        | ProviderError::Auth(message) = &mut error
+    | ProviderError::Network(message)
+    | ProviderError::Auth(message) = &mut error
     {
         clean(message, credentials);
     }
@@ -1357,7 +1211,10 @@ mod tests {
                 ("content-type".into(), "application/x-amz-json-1.1".into()),
                 ("host".into(), "lightsail.us-east-1.amazonaws.com".into()),
                 ("x-amz-date".into(), "20261210T125158Z".into()),
-                ("x-amz-target".into(), "Lightsail_20161128.GetInstances".into()),
+                (
+                    "x-amz-target".into(),
+                    "Lightsail_20161128.GetInstances".into(),
+                ),
             ],
             b"{}",
             "AKIDEXAMPLE",
@@ -1395,7 +1252,10 @@ mod tests {
                 ("content-type".into(), "application/x-amz-json-1.1".into()),
                 ("host".into(), "lightsail.eu-west-1.amazonaws.com".into()),
                 ("x-amz-date".into(), "20261210T125158Z".into()),
-                ("x-amz-target".into(), "Lightsail_20161128.GetInstances".into()),
+                (
+                    "x-amz-target".into(),
+                    "Lightsail_20161128.GetInstances".into(),
+                ),
             ],
             b"{}",
             "AKIDEXAMPLE",
@@ -1430,7 +1290,10 @@ mod tests {
                     ("content-type".into(), "application/x-amz-json-1.1".into()),
                     ("host".into(), "lightsail.us-east-1.amazonaws.com".into()),
                     ("x-amz-date".into(), "20261210T125158Z".into()),
-                    ("x-amz-target".into(), "Lightsail_20161128.GetInstances".into()),
+                    (
+                        "x-amz-target".into(),
+                        "Lightsail_20161128.GetInstances".into(),
+                    ),
                 ],
                 body,
                 "AKIDEXAMPLE",
@@ -1457,7 +1320,10 @@ mod tests {
 </GetCallerIdentityResponse>"#;
         assert_eq!(extract_xml_tag(xml, "Account"), Some("123456789012"));
         // 不能误取 UserId / Arn
-        assert_eq!(extract_xml_tag(xml, "UserId"), Some("AIDACKCEVSQ6C2EXAMPLE"));
+        assert_eq!(
+            extract_xml_tag(xml, "UserId"),
+            Some("AIDACKCEVSQ6C2EXAMPLE")
+        );
         assert_eq!(
             extract_xml_tag(xml, "Arn"),
             Some("arn:aws:iam::123456789012:user/cloudfuse")
@@ -1467,7 +1333,11 @@ mod tests {
     #[test]
     fn sts_account_extraction_survives_missing_tag() {
         assert_eq!(extract_xml_tag("<Response/>", "Account"), None);
-        assert_eq!(extract_xml_tag("<Account>", "Account"), None, "未闭合不应 panic");
+        assert_eq!(
+            extract_xml_tag("<Account>", "Account"),
+            None,
+            "未闭合不应 panic"
+        );
         assert_eq!(extract_xml_tag("", "Account"), None);
     }
 
@@ -1537,7 +1407,10 @@ mod tests {
             };
             let body = json!({ "instanceName": "web-1" }).to_string();
             let signed = client.build_request("ap-southeast-2", name, &body, 1_796_083_200_000);
-            assert_eq!(signed.url, "https://lightsail.ap-southeast-2.amazonaws.com/");
+            assert_eq!(
+                signed.url,
+                "https://lightsail.ap-southeast-2.amazonaws.com/"
+            );
             assert!(
                 signed
                     .headers
@@ -1593,73 +1466,83 @@ mod tests {
                 { "timestamp": 1_796_860_800i64, "unit": "Bytes", "sum": 1024.0,
                   "average": 1.0, "maximum": 2.0, "minimum": 0.0 },
                 { "timestamp": "2026-12-10T01:00:00Z", "unit": "Bytes", "sum": 2048 },
-                { "timestamp": "2026-12-10T02:00:00Z", "unit": "Bytes" }
+                { "timestamp": "2026-12-10T02:00:00Z", "unit": "Bytes", "sum": 0 }
             ]
         });
-        let points = parse_metric_points(&value);
+        let points = parse_metric_points(&value).unwrap();
         assert_eq!(points.len(), 3);
         assert_eq!(points[0].sum, 1024.0, "平铺的 sum 必须被读到");
         assert_eq!(points[1].sum, 2048.0);
         assert_eq!(points[1].timestamp, 1_796_864_400, "ISO 时间戳也要能解析");
-        assert_eq!(points[2].sum, 0.0, "缺少 sum 时按 0 计");
+        assert_eq!(points[2].sum, 0.0, "显式 sum=0 有效");
     }
 
     #[test]
     fn parse_metric_points_handles_empty_and_garbage() {
-        assert!(parse_metric_points(&json!({})).is_empty());
-        assert!(parse_metric_points(&json!({ "metricData": [] })).is_empty());
-        // 无法解析时间戳的点被丢弃，不污染求和
-        let points = parse_metric_points(&json!({
-            "metricData": [{ "timestamp": "not-a-date", "sum": 5 }]
-        }));
-        assert!(points.is_empty());
+        assert!(parse_metric_points(&json!({})).is_err());
+        assert!(
+            parse_metric_points(&json!({"metricData":[]}))
+                .unwrap()
+                .is_empty()
+        );
+        for bad in [
+            json!({"timestamp":1}),
+            json!({"timestamp":"x","sum":5}),
+            json!({"timestamp":1,"sum":-1}),
+        ] {
+            assert!(parse_metric_points(&json!({"metricData":[bad]})).is_err());
+        }
     }
 
-    /// 按 UTC 日归集：跨日的点不能混在一起，这是「日账本」正确性的基础。
     #[test]
-    fn sum_points_only_counts_matching_utc_day() {
-        let day = 1_796_860_800i64; // 2026-12-10T00:00:00Z
-        let points = vec![
-            MetricPoint { timestamp: day - 3600, sum: 999.0 }, // 12-09
-            MetricPoint { timestamp: day, sum: 100.0 },
-            MetricPoint { timestamp: day + 3600, sum: 200.4 },
-            MetricPoint { timestamp: day + 21 * 3600, sum: 300.6 },
+    fn paired_hours_group_by_utc_day_and_reject_missing_metrics() {
+        let series = vec![
+            MetricPoint {
+                timestamp: 0,
+                sum: 0.0,
+            },
+            MetricPoint {
+                timestamp: 3600,
+                sum: 3.0,
+            },
+            MetricPoint {
+                timestamp: 86400,
+                sum: 4.0,
+            },
         ];
-        assert_eq!(sum_points(&points, "2026-12-10"), 601);
-        assert_eq!(sum_points(&points, "2026-12-09"), 999);
-        assert_eq!(sum_points(&points, "2026-12-11"), 0);
+        let days = paired_days(
+            series.clone(),
+            series.iter().rev().cloned().collect(),
+            0,
+            90000,
+        )
+        .unwrap();
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0].in_bytes, 3);
+        assert_eq!(days[1].out_bytes, 4);
+        assert!(paired_days(series.clone(), vec![], 0, 90000).is_err());
+        assert!(paired_days(series[1..].to_vec(), series.clone(), 0, 90000).is_err());
+        assert!(paired_days(series.clone(), series.clone(), 86400, 90000).is_ok());
+        assert!(paired_days(series.clone(), series, 0, 3600).unwrap()[0].in_bytes == 0);
     }
 
     #[test]
-    fn sum_points_ignores_negative_and_non_finite() {
-        let day = 1_796_860_800i64;
-        let points = vec![
-            MetricPoint { timestamp: day, sum: -50.0 },
-            MetricPoint { timestamp: day + 60, sum: f64::NAN },
-            MetricPoint { timestamp: day + 120, sum: 10.0 },
-        ];
-        assert_eq!(sum_points(&points, "2026-12-10"), 10);
-    }
-
-    /// 「这天没流量」与「这天没数据」必须区分开。
-    ///
-    /// 两者 `sum_points` 都返回 0，但对账本的意义完全相反：
-    /// 前者应当写 0，后者**必须跳过** —— 否则会把已记好的真实用量覆盖掉，
-    /// 账期总量突然变小，熔断就会晚于真正超支才触发。
-    #[test]
-    fn has_points_distinguishes_zero_traffic_from_missing_data() {
-        let day = 1_796_860_800i64; // 2026-12-10T00:00:00Z
-        // 有点但值确实是 0：这是「没流量」
-        let zero_traffic = vec![MetricPoint { timestamp: day + 3600, sum: 0.0 }];
-        assert!(has_points_on(&zero_traffic, &[], "2026-12-10"));
-
-        // 完全没有该日的点：这是「没数据」
-        let other_day = vec![MetricPoint { timestamp: day - 86_400, sum: 5.0 }];
-        assert!(!has_points_on(&other_day, &[], "2026-12-10"));
-
-        // 入/出任一序列有点即可
-        assert!(has_points_on(&[], &zero_traffic, "2026-12-10"));
-        assert!(!has_points_on(&[], &[], "2026-12-10"));
+    fn operation_requires_known_status_and_rejects_failure() {
+        for reply in [
+            json!({}),
+            json!({"operations":[]}),
+            json!({"operations":[{"status":"Failed"}]}),
+        ] {
+            assert!(operation_state(&reply, "StopInstance").is_err());
+        }
+        for status in ["Started", "NotStarted"] {
+            assert_eq!(
+                operation_state(&json!({"operations":[{"status":status}]}), "StopInstance")
+                    .unwrap(),
+                OperationState::Pending
+            );
+        }
+        assert!(dynamic_ipv4(&json!({"state":{"name":"running"},"ipAddressType":"ipv6"})).is_err());
     }
 
     /// 回溯窗口必须覆盖一周，且起点对齐 UTC 零点。
@@ -1737,7 +1620,9 @@ mod tests {
             "networking": { "monthlyTransfer": { "gbPerMonthAllocated": "500" } }
         });
         assert_eq!(
-            parse_instance(&with_string, "us-east-1").unwrap().monthly_quota_bytes,
+            parse_instance(&with_string, "us-east-1")
+                .unwrap()
+                .monthly_quota_bytes,
             Some(500_000_000_000)
         );
 
@@ -1749,7 +1634,9 @@ mod tests {
             });
             // 非法值应回退到 bundle 表，而不是产生 0 或负额度
             assert_eq!(
-                parse_instance(&item, "us-east-1").unwrap().monthly_quota_bytes,
+                parse_instance(&item, "us-east-1")
+                    .unwrap()
+                    .monthly_quota_bytes,
                 None,
                 "非法 gbPerMonthAllocated 应触发 bundle 兜底（此处 bundle 也未知）"
             );
@@ -1817,7 +1704,8 @@ mod tests {
 
     #[test]
     fn unknown_bundle_has_no_quota() {
-        let item = json!({ "name": "x", "bundleId": "mystery_9_9", "state": { "name": "running" } });
+        let item =
+            json!({ "name": "x", "bundleId": "mystery_9_9", "state": { "name": "running" } });
         let instance = parse_instance(&item, "us-east-1").unwrap();
         assert!(
             instance.monthly_quota_bytes.is_none(),
@@ -1854,7 +1742,11 @@ mod tests {
         )
         .unwrap_err();
         match err {
-            ProviderError::Api { code, message, http } => {
+            ProviderError::Api {
+                code,
+                message,
+                http,
+            } => {
                 assert_eq!(code, "InvalidInputException");
                 assert_eq!(message, "bad name");
                 assert_eq!(http, 400);
@@ -1945,16 +1837,14 @@ mod tests {
         assert!(normalized.validate().is_ok());
     }
 
-    /// 前缀兜底的边界：已绑定在别的实例上、或仅字母前缀重叠（如 `web-ipsec`）的静态 IP 绝不能被释放。
     #[test]
-    fn key_round_trips_region_and_name() {
-        assert_eq!(compose_key("us-east-1", "web-1"), "us-east-1:web-1");
-        assert_eq!(split_key("us-east-1:web-1"), (Some("us-east-1"), "web-1"));
-        // 裸名字（历史数据 / 配置里的旧写法）区域为 None
-        assert_eq!(split_key("web-1"), (None, "web-1"));
-        // 畸形 key 不 panic
-        assert_eq!(split_key(":web-1"), (None, ":web-1"));
-        assert_eq!(split_key("us-east-1:"), (None, "us-east-1:"));
+    fn instance_key_requires_matching_region() {
+        let key = compose_key("us-east-1", "web-1");
+        assert_eq!(instance_name(&key, "us-east-1").unwrap(), "web-1");
+        assert!(instance_name(&key, "us-west-2").is_err());
+        for invalid in ["web-1", ":web-1", "us-east-1:", "us-east-1:web:1"] {
+            assert!(split_key(invalid).is_none());
+        }
     }
 
     #[test]

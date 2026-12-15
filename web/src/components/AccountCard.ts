@@ -216,7 +216,7 @@ function tagsRow(account: AccountOverview): HTMLElement | null {
         }),
       )
     }
-    if (can(caps, 'instance_power') && can(caps, 'ip_rotate') && primary.status === 'stopped') {
+    if (can(caps, 'instance_power') && can(caps, 'ip_rotate') && primary.status === 'stopped' && (primary.static_ip || primary.public_ip)) {
       pills.push(
         el('span', {
           class: 'strategy-pill strategy-pill--warn',
@@ -244,6 +244,13 @@ function quotaSection(account: AccountOverview): HTMLElement {
       'div',
       { class: 'quota-list' },
       ...quotas.map((quota) => quotaRow(account, quota, showPoolHead)),
+      account.monitored_pool
+        ? el('small', {
+            class: 'text-muted',
+            text: account.monitored_pool,
+            'data-tip': '只统计当前接入的实例，阈值按单台计算。实际费用以云账单为准。',
+          })
+        : null,
     ),
   )
 }
@@ -332,7 +339,12 @@ function quotaRow(
       el('span', {
         class: 'strategy-pill strategy-pill--danger',
         'data-cap': 'threshold_fired',
-        text: '已超限',
+        text: {
+          idle: '已超限',
+          requested: '已超限 · 等待停机确认',
+          confirmed: '已超限 · 已停机',
+          failed: '已超限 · 停机失败',
+        }[quota.stop_state],
       }),
     )
   }
@@ -386,7 +398,6 @@ function quotaRow(
     bar,
     el('div', { class: 'progress-meta' }, ...details),
     badges.length > 0 ? el('div', { class: 'badge-row' }, ...badges) : null,
-    quota.sample_error ? el('p', { class: 'quota-error', text: quota.sample_error }) : null,
   )
 }
 
@@ -482,7 +493,7 @@ function warnings(account: AccountOverview): HTMLElement | null {
   const messages: string[] = []
   if (account.last_error) messages.push(account.last_error)
   for (const quota of quotaErrors) {
-    if (quota.sample_error && !messages.includes(quota.sample_error)) {
+    if (quota.sample_error && !messages.some((message) => message.includes(quota.sample_error!))) {
       messages.push(quota.sample_error)
     }
   }
@@ -534,7 +545,7 @@ function footer(account: AccountOverview, handlers: AccountCardHandlers): HTMLEl
     const thresholdBlocked = isInstanceThresholdBlocked(account, primary.key)
     const keepAliveBlocked = running && can(caps, 'spot_keep_alive') && Boolean(primary.keep_alive)
 
-    if (can(caps, 'ip_rotate') && !primary.static_ip) {
+    if (can(caps, 'ip_rotate') && !primary.static_ip && primary.public_ip && primary.status === 'running') {
       const rotateBtn = el('button', {
         class: 'button button--secondary button--small',
         type: 'button',
@@ -662,6 +673,7 @@ export function accountCardSignature(account: AccountOverview): string {
     last_error: account.last_error,
     config_version: account.config_version,
     balance: account.balance,
+    monitored_pool: account.monitored_pool,
     instances: account.instances,
     tags: account.tags,
     quotas: account.quotas.map(({ sampled_at: _sampledAt, ...rest }) => rest),

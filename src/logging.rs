@@ -74,11 +74,6 @@ pub fn enabled(level: Level) -> bool {
     self::level() >= level
 }
 
-/// 按配置值初始化级别。非法值退回 `Error`（默认安静）。
-pub fn init_from_config(raw: Option<&str>) {
-    set_level(raw.map(Level::parse).unwrap_or(Level::Error));
-}
-
 // ===========================================================================
 // 宏
 // ===========================================================================

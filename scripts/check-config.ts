@@ -56,6 +56,7 @@ const checks: [string, boolean][] = [
   ['兼容日期有效且不晚于今天', validDate],
   ['项目名称一致', config.name === 'cloudfuse' && crate.package?.name === config.name && pkg.name === config.name],
   ['Rust edition 2024', crate.package?.edition === '2024'],
+  ['部署前校验运行时密钥', ['MASTER_KEY','ADMIN_USERNAME','ADMIN_PASSWORD'].every((name) => config.secrets?.required?.includes(name))],
   ['业务配置存 D1', config.vars === undefined],
   // 硬性约束：禁止任何云厂商 SDK（AWS/阿里云/腾讯云等）。签名由 provider/ 手写。
   ['未引入云厂商 SDK（Rust）', !cargoDeps.some((name) => /^(aws-|aliyun|alibabacloud|tencentcloud)/.test(name))],

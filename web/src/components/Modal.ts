@@ -5,7 +5,7 @@
 import { el, iconSvg } from '@/lib/dom'
 import { icons, type IconNode } from '@/lib/icons'
 
-export interface ModalHandle {
+interface ModalHandle {
   dialog: HTMLDialogElement
   close: () => void
 }

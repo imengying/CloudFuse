@@ -102,7 +102,6 @@ impl DnsGroup {
             suffix: self.suffix.clone(),
             token_configured: !self.token_enc.is_empty(),
             configured: self.configured(),
-            usage: 0,
             members: Vec::new(),
         }
     }
@@ -135,15 +134,8 @@ pub struct DnsGroupDto {
     pub suffix: String,
     pub token_configured: bool,
     pub configured: bool,
-    /// 有多少个主体在用这个分组（删除前提示用）。
-    #[serde(skip_serializing_if = "is_zero")]
-    pub usage: i64,
     /// 当前绑定到该分组的实例列表。
     pub members: Vec<DnsGroupMemberDto>,
-}
-
-fn is_zero(value: &i64) -> bool {
-    *value == 0
 }
 
 /// 前端提交的分组配置（新建或修改）。
@@ -191,7 +183,10 @@ impl DnsGroupInput {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if token.as_deref().is_some_and(|s| s.len() > 512 || s.contains(['\r', '\n'])) {
+        if token
+            .as_deref()
+            .is_some_and(|s| s.len() > 512 || s.contains(['\r', '\n']))
+        {
             return Err("Cloudflare API Token 格式不合法".into());
         }
         Ok(NormalizedGroup {
@@ -394,7 +389,12 @@ impl CloudflareDns<'_> {
             .to_string())
     }
 
-    async fn call(&self, method: Method, suffix: &str, body: Option<Value>) -> Result<Value, String> {
+    async fn call(
+        &self,
+        method: Method,
+        suffix: &str,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
         let headers = Headers::new();
         headers
             .set("Authorization", &format!("Bearer {}", self.token))
@@ -438,7 +438,9 @@ impl CloudflareDns<'_> {
             if method == Method::Delete && code == 81_044 {
                 return Ok(Value::Null);
             }
-            return Err(format!("Cloudflare DNS 操作失败（HTTP {status}，错误码 {code}）"));
+            return Err(format!(
+                "Cloudflare DNS 操作失败（HTTP {status}，错误码 {code}）"
+            ));
         }
         Ok(value.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -484,6 +486,29 @@ impl CloudflareDns<'_> {
             });
         }
         Ok(out)
+    }
+
+    /// 大批量撤回时按免费 Zone 的单批额度分块。
+    pub async fn delete_batch(&self, ids: &[String]) -> Result<(), String> {
+        let deletes: Vec<_> = ids.iter().map(|id| serde_json::json!({"id":id})).collect();
+        match self
+            .call(
+                Method::Post,
+                "/batch",
+                Some(serde_json::json!({"deletes":deletes})),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            // 上批已提交但本地未收到确认，逐项删除以容忍已不存在的记录。
+            Err(err) if err.contains("错误码 81044") => {
+                for id in ids {
+                    self.delete(id).await?;
+                }
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn delete(&self, id: &str) -> Result<(), String> {
@@ -677,14 +702,16 @@ mod tests {
             api_token: Some("token".into()),
             members: None,
         };
-        assert!(base("", &"a".repeat(32), "a.com").normalize().is_err(), "空名称");
-        assert!(base("x", "short", "a.com").normalize().is_err(), "Zone ID");
-        assert!(base("x", &"a".repeat(32), "nodot").normalize().is_err(), "后缀");
         assert!(
-            base("x", &"a".repeat(32), "a.com")
-                .normalize()
-                .is_ok()
+            base("", &"a".repeat(32), "a.com").normalize().is_err(),
+            "空名称"
         );
+        assert!(base("x", "short", "a.com").normalize().is_err(), "Zone ID");
+        assert!(
+            base("x", &"a".repeat(32), "nodot").normalize().is_err(),
+            "后缀"
+        );
+        assert!(base("x", &"a".repeat(32), "a.com").normalize().is_ok());
     }
 
     #[test]
@@ -693,5 +720,4 @@ mod tests {
         assert_eq!(RecordType::parse("AAAA"), Some(RecordType::Aaaa));
         assert_eq!(RecordType::parse("CNAME"), None);
     }
-
 }

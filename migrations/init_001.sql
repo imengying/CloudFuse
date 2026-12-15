@@ -16,7 +16,7 @@ PRAGMA foreign_keys = ON;
 
 -- ---------------------------------------------------------------------------
 -- settings：全局配置 KV
---   schema_version / timezone / last_cleanup_at / daily_report / advanced
+--   timezone / last_cleanup_at / daily_report / advanced
 --   telegram / bark / turnstile
 --   （Cloudflare 凭据已迁到 dns_groups，每个分组一份）
 -- 登录账号密码不在此表，只来自环境变量（ADMIN_USERNAME / ADMIN_PASSWORD）。
@@ -48,6 +48,7 @@ CREATE TABLE accounts (
   provider_config TEXT NOT NULL DEFAULT '{}',
   -- 云侧身份：阿里云主账号 UID / AWS Account ID。用于识别「换号」而非「换密钥」。
   cloud_account_id TEXT,
+  last_cron_at    INTEGER,
   -- 每次保存凭据或 provider_config +1；排队中的启停任务版本不符即作废。
   config_version  INTEGER NOT NULL DEFAULT 1,
   enabled         INTEGER NOT NULL DEFAULT 1,
@@ -98,9 +99,6 @@ CREATE TABLE instances (
   -- 定时关机的毫秒时间戳。保活只在这之后的避让期内让路，
   -- 与「当天是否已关机」无关：当天稍后被抢占回收仍应重新拉起。
   last_schedule_stop_at INTEGER,
-  -- 过渡态（启动中 / 停止中）的到期毫秒时间戳
-  transition_until    INTEGER,
-  raw_json            TEXT    NOT NULL DEFAULT '{}',
   updated_at          INTEGER NOT NULL,
   PRIMARY KEY (account_id, instance_key)
 );
@@ -161,7 +159,7 @@ CREATE TABLE usage_current (
     CHECK (sample_status IN ('ok', 'stale', 'error')),
   sample_error  TEXT,
   threshold_fired_period TEXT,
-  threshold_action_done  INTEGER NOT NULL DEFAULT 0,
+  stop_state TEXT NOT NULL DEFAULT 'idle' CHECK (stop_state IN ('idle', 'requested', 'confirmed', 'failed')),
   updated_at  INTEGER NOT NULL,
   PRIMARY KEY (account_id, scope, subject)
 );
@@ -203,7 +201,7 @@ CREATE TABLE balances (
 -- ---------------------------------------------------------------------------
 -- usage_ledger：AWS 日增量账本（UTC 自然日）
 --
--- 只有 aws_lightsail 写入。每轮重算「昨天 + 今天」两个整日后覆盖写，
+-- 只有 aws_lightsail 写入。日常回溯 7 天，首次或断采后回扫当月，
 -- 因此天然幂等；跨月只需按 day 前缀求和，无需任何重置任务。
 -- ---------------------------------------------------------------------------
 CREATE TABLE usage_ledger (
@@ -213,6 +211,7 @@ CREATE TABLE usage_ledger (
   day        TEXT    NOT NULL,
   in_bytes   INTEGER NOT NULL DEFAULT 0,
   out_bytes  INTEGER NOT NULL DEFAULT 0,
+  hour_mask  INTEGER NOT NULL CHECK (hour_mask BETWEEN 1 AND 16777215),
   synced_at  INTEGER NOT NULL,
   PRIMARY KEY (account_id, scope, subject, day)
 );
@@ -258,6 +257,7 @@ CREATE TABLE dns_records (
   updated_at    INTEGER NOT NULL,
   PRIMARY KEY (account_id, scope, subject, record_type)
 );
+CREATE INDEX idx_dns_records_group ON dns_records (group_id,zone_id,record_id) WHERE record_id IS NOT NULL;
 
 -- ---------------------------------------------------------------------------
 -- event_logs：审计日志（用户可清空，绝不影响去重与冷却状态）
@@ -295,8 +295,13 @@ CREATE TABLE jobs (
   id           TEXT PRIMARY KEY,
   account_id   INTEGER REFERENCES accounts (id) ON DELETE SET NULL,
   job_type     TEXT    NOT NULL,
+  parent_id    TEXT REFERENCES jobs(id) ON DELETE CASCADE,
+  total        INTEGER NOT NULL DEFAULT 0,
+  completed    INTEGER NOT NULL DEFAULT 0,
+  failed       INTEGER NOT NULL DEFAULT 0,
   status       TEXT    NOT NULL DEFAULT 'pending'
-               CHECK (status IN ('pending', 'running', 'success', 'failed')),
+               CHECK (status IN ('pending', 'running', 'success', 'failed', 'unconfirmed')),
+  lease_until  INTEGER,
   payload_json TEXT,
   result_msg   TEXT,
   error_msg    TEXT,
@@ -304,6 +309,9 @@ CREATE TABLE jobs (
   started_at   INTEGER,
   finished_at  INTEGER
 );
+CREATE INDEX idx_jobs_active_action ON jobs (account_id)
+  WHERE job_type IN ('start_instance','stop_instance','rotate_ip') AND status IN ('pending','running');
+CREATE INDEX idx_jobs_parent ON jobs (parent_id, status);
 CREATE INDEX idx_jobs_created ON jobs (created_at DESC);
 CREATE INDEX idx_jobs_status ON jobs (status, created_at);
 
@@ -338,7 +346,6 @@ CREATE INDEX idx_locks_expires ON locks (expires_at);
 -- 预置配置
 -- ---------------------------------------------------------------------------
 INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
-  ('schema_version',  '1', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('timezone',        'UTC+8', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('daily_report',    '{"enabled":false,"time":"09:00","timezone":"UTC+8"}', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('advanced',        '{"log_level":"error","job_lock_ttl_ms":600000,"session_ttl_ms":604800000}', CAST(strftime('%s','now') AS INTEGER) * 1000),

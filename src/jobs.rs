@@ -11,17 +11,15 @@
 //! * 进程崩溃后可以由 `recover_jobs` 明确置失败，**绝不重放启停指令**。
 
 use serde::{Deserialize, Serialize};
-use worker::Env;
 
 use crate::db::Db;
 use crate::models::{JobType, NotifyChannel, now_ms};
+use crate::provider::PowerAction;
 use crate::scheduler::NotifyGate;
 
 /// 任务参数。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum JobTask {
-    /// 刷新全部启用账号（分批执行）。
-    RefreshAll { remaining: Vec<i64> },
     RefreshAccount {
         account_id: i64,
     },
@@ -33,15 +31,13 @@ pub enum JobTask {
     Power {
         account_id: i64,
         instance_key: String,
-        action: PowerActionDto,
-        #[serde(default)]
+        action: PowerAction,
         config_version: i64,
     },
     /// 更换实例公网 IP。
     RotateIp {
         account_id: i64,
         instance_key: String,
-        #[serde(default)]
         config_version: i64,
     },
     DnsSync {
@@ -53,32 +49,14 @@ pub enum JobTask {
     DailyReport,
 }
 
-/// 电源动作（消息体里的编码）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PowerActionDto {
-    Start,
-    Stop,
-}
-
-impl From<PowerActionDto> for crate::provider::PowerAction {
-    fn from(value: PowerActionDto) -> Self {
-        match value {
-            PowerActionDto::Start => crate::provider::PowerAction::Start,
-            PowerActionDto::Stop => crate::provider::PowerAction::Stop,
-        }
-    }
-}
-
 impl JobTask {
     pub fn job_type(&self) -> JobType {
         match self {
-            JobTask::RefreshAll { .. } => JobType::RefreshAll,
             JobTask::RefreshAccount { .. } => JobType::RefreshAccount,
             JobTask::VerifyAccount { .. } => JobType::VerifyAccount,
             JobTask::Power { action, .. } => match action {
-                PowerActionDto::Start => JobType::StartInstance,
-                PowerActionDto::Stop => JobType::StopInstance,
+                PowerAction::Start => JobType::StartInstance,
+                PowerAction::Stop => JobType::StopInstance,
             },
             JobTask::RotateIp { .. } => JobType::RotateIp,
             JobTask::DnsSync { .. } => JobType::DnsSync,
@@ -86,21 +64,14 @@ impl JobTask {
             JobTask::DailyReport => JobType::DailyReport,
         }
     }
-
-    pub fn account_id(&self) -> Option<i64> {
-        match self {
-            JobTask::RefreshAll { .. } | JobTask::NotifyTest { .. } | JobTask::DailyReport => None,
-            JobTask::RefreshAccount { account_id }
-            | JobTask::VerifyAccount { account_id }
-            | JobTask::Power { account_id, .. }
-            | JobTask::RotateIp { account_id, .. }
-            | JobTask::DnsSync { account_id } => Some(*account_id),
-        }
-    }
 }
 
 /// 实例级操作互斥锁（与定时/熔断/保活共用同一把锁 `instance:<acct>:<key>`）。
-async fn acquire_instance_lock(db: &Db, account_id: i64, instance_key: &str) -> Result<(String, String), String> {
+async fn acquire_instance_lock(
+    db: &Db,
+    account_id: i64,
+    instance_key: &str,
+) -> Result<(String, String), String> {
     let lock = format!("instance:{account_id}:{instance_key}");
     let owner = crate::crypto::random_hex(8).map_err(|e| e.to_string())?;
     let ttl = crate::scheduler::INSTANCE_LOCK_TTL_MINUTES * 60_000;
@@ -116,45 +87,28 @@ async fn acquire_instance_lock(db: &Db, account_id: i64, instance_key: &str) -> 
 
 /// 执行一个任务。返回用户可读的结果摘要。
 pub async fn execute(
-    env: &Env,
+    app: &crate::AppCtx,
     task: &JobTask,
     gate: &NotifyGate,
-    tz: &str,
 ) -> Result<String, String> {
-    let db = Db::new(env);
-    let crypto = crate::crypto::Crypto::new(
-        crate::crypto::MasterKey::from_env(env).map_err(|e| e.to_string())?,
-    );
-
+    let db = &app.db;
+    let crypto = &app.crypto;
     match task {
-        JobTask::RefreshAll { remaining } => {
-            // 分批：每次只处理一个账号，把剩余 ID 交回队列。
-            let Some((&account_id, rest)) = remaining.split_first() else {
-                return Ok("刷新完成".into());
-            };
-            let account = db
-                .get_account(account_id)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "账号不存在".to_string())?;
-            let outcome = crate::scheduler::refresh_account(&db, &crypto, &account, gate).await;
-            if !rest.is_empty() {
-                // 剩下的交给下一条消息，避免单次调用超时
-                enqueue_followup(env, JobTask::RefreshAll { remaining: rest.to_vec() }).await?;
-            }
-            Ok(outcome.summary())
-        }
         JobTask::RefreshAccount { account_id } => {
             let account = db
                 .get_account(*account_id)
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "账号不存在".to_string())?;
-            let outcome = crate::scheduler::refresh_account(&db, &crypto, &account, gate).await;
-            if outcome.success {
+            let outcome = crate::scheduler::refresh_account(db, crypto, &account, gate).await;
+            if outcome.success && outcome.complete {
                 Ok(outcome.summary())
             } else {
-                Err(outcome.warnings.join("；"))
+                Err(if outcome.warnings.is_empty() {
+                    "采集失败".into()
+                } else {
+                    outcome.warnings.join("；")
+                })
             }
         }
         JobTask::VerifyAccount { account_id } => {
@@ -163,8 +117,8 @@ pub async fn execute(
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "账号不存在".to_string())?;
-            let runtime = crate::scheduler::build_runtime(&crypto, &account)
-                .map_err(|e| e.short())?;
+            let runtime =
+                crate::scheduler::build_runtime(crypto, &account).map_err(|e| e.short())?;
             let identity = match runtime.client.probe().await {
                 Ok(identity) => identity,
                 Err(err) => {
@@ -208,7 +162,7 @@ pub async fn execute(
             // 顺带做一次完整采集：让用户保存账号后立刻看到实例与用量，
             // 而不是等到下一轮 Cron。失败不影响「凭据有效」这个结论。
             let outcome = crate::collector::collect_account(
-                &db,
+                db,
                 &runtime.ctx,
                 &runtime.client,
                 runtime.capabilities,
@@ -249,8 +203,8 @@ pub async fn execute(
                 .account_at_version(*account_id, *config_version)
                 .await
                 .map_err(|e| e.to_string())?;
-            let runtime = crate::scheduler::build_runtime(&crypto, &account)
-                .map_err(|e| e.short())?;
+            let runtime =
+                crate::scheduler::build_runtime(crypto, &account).map_err(|e| e.short())?;
 
             // 能力闸门：不支持的厂商在这里就停下，不会发出任何请求
             if !runtime.capabilities.instance_power {
@@ -259,7 +213,7 @@ pub async fn execute(
                     runtime.provider.display_name()
                 ));
             }
-            let (lock, owner) = acquire_instance_lock(&db, *account_id, instance_key).await?;
+            let (lock, owner) = acquire_instance_lock(db, *account_id, instance_key).await?;
             let result = async {
                 let instance = db
                     .get_instance(*account_id, instance_key)
@@ -267,17 +221,17 @@ pub async fn execute(
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "实例不存在".to_string())?;
 
-                let power: crate::provider::PowerAction = (*action).into();
-                // 对齐 CDT-Monitor：抢占式保活启用时禁止手动关机；本账期熔断停机后禁止手动开机。
-                if matches!(power, crate::provider::PowerAction::Stop)
+                let power = *action;
+                // 抢占式保活启用时禁止手动关机；本账期熔断停机后禁止手动开机。
+                if matches!(power, PowerAction::Stop)
                     && runtime.capabilities.spot_keep_alive
                     && instance.keep_alive_enabled()
                 {
                     return Err("抢占式保活已启用，请先关闭保活后再手动关机".into());
                 }
-                if matches!(power, crate::provider::PowerAction::Start)
+                if matches!(power, PowerAction::Start)
                     && crate::scheduler::is_threshold_stop_blocked(
-                        &db,
+                        db,
                         runtime.provider,
                         *account_id,
                         instance_key,
@@ -302,27 +256,13 @@ pub async fn execute(
                     .await
                     .map_err(|e| e.short())?;
 
-                let next = match power {
-                    crate::provider::PowerAction::Start => {
-                        crate::provider::InstanceStatus::Starting
-                    }
-                    crate::provider::PowerAction::Stop => crate::provider::InstanceStatus::Stopping,
-                };
-                let _ = db
-                    .set_instance_status(
-                        *account_id,
-                        instance_key,
-                        crate::db::status_key(&next),
-                        Some(now_ms() + 180_000),
-                        now_ms(),
-                    )
-                    .await;
+                let _ = db.record_power_action(*account_id, instance_key, power).await;
                 // 手动停机后立即收敛 DDNS，自动摘除已发布的 A / AAAA 解析
-                if power == crate::provider::PowerAction::Stop && runtime.capabilities.dns_linkage {
+                if power == PowerAction::Stop && runtime.capabilities.dns_linkage {
                     let mut dns_report = crate::scheduler::CronReport::default();
                     let _ = crate::scheduler::reconcile_account_dns(
-                        &db,
-                        &crypto,
+                        db,
+                        crypto,
                         &account,
                         &runtime,
                         &mut dns_report,
@@ -337,15 +277,15 @@ pub async fn execute(
                         "manual_power",
                         "",
                         match power {
-                            crate::provider::PowerAction::Start => "手动开机",
-                            crate::provider::PowerAction::Stop => "手动停机",
+                            PowerAction::Start => "手动开机",
+                            PowerAction::Stop => "手动停机",
                         },
                         now_ms(),
                     )
                     .await;
                 Ok(match power {
-                    crate::provider::PowerAction::Start => "已下发开机指令".into(),
-                    crate::provider::PowerAction::Stop => "已下发停机指令".into(),
+                    PowerAction::Start => "已下发开机指令".into(),
+                    PowerAction::Stop => "已下发停机指令".into(),
                 })
             }
             .await;
@@ -361,15 +301,15 @@ pub async fn execute(
                 .account_at_version(*account_id, *config_version)
                 .await
                 .map_err(|e| e.to_string())?;
-            let runtime = crate::scheduler::build_runtime(&crypto, &account)
-                .map_err(|e| e.short())?;
+            let runtime =
+                crate::scheduler::build_runtime(crypto, &account).map_err(|e| e.short())?;
             if !runtime.capabilities.ip_rotate {
                 return Err(format!(
                     "{}不支持更换公网 IP",
                     runtime.provider.display_name()
                 ));
             }
-            let (lock, owner) = acquire_instance_lock(&db, *account_id, instance_key).await?;
+            let (lock, owner) = acquire_instance_lock(db, *account_id, instance_key).await?;
             let result = async {
                 let instance = db
                     .get_instance(*account_id, instance_key)
@@ -381,7 +321,7 @@ pub async fn execute(
                     return Err("实例已绑定静态 IP，不支持通过停机重启更换公网 IP".into());
                 }
                 if crate::scheduler::is_threshold_stop_blocked(
-                    &db,
+                    db,
                     runtime.provider,
                     *account_id,
                     instance_key,
@@ -401,38 +341,16 @@ pub async fn execute(
                     .await
                     .map_err(|e| e.short())?;
 
-                let now = now_ms();
-                let _ = db
-                    .update_instance_ip(
-                        *account_id,
-                        instance_key,
-                        rotated.new_ip.as_deref(),
-                        false,
-                        now,
-                    )
-                    .await;
-                let next_status = if rotated.new_ip.is_some() {
-                    crate::provider::InstanceStatus::Running
-                } else {
-                    crate::provider::InstanceStatus::Starting
-                };
-                let _ = db
-                    .set_instance_status(
-                        *account_id,
-                        instance_key,
-                        crate::db::status_key(&next_status),
-                        rotated.new_ip.is_none().then_some(now + 180_000),
-                        now,
-                    )
-                    .await;
+                db.record_rotated_ip(*account_id, instance_key, &rotated.new_ip, now_ms())
+                    .await.map_err(|_| "云端已换 IP，但本地状态保存失败，请刷新实例".to_string())?;
 
                 // 换完动态 IPv4 立即同步 DDNS（A 记录切到新 IPv4，固定 IPv6 的 AAAA 保持不动零请求）
                 let mut dns_note = None;
-                if rotated.new_ip.is_some() && runtime.capabilities.dns_linkage {
+                if runtime.capabilities.dns_linkage {
                     let mut dns_report = crate::scheduler::CronReport::default();
                     match crate::scheduler::reconcile_account_dns(
-                        &db,
-                        &crypto,
+                        db,
+                        crypto,
                         &account,
                         &runtime,
                         &mut dns_report,
@@ -441,14 +359,15 @@ pub async fn execute(
                     {
                         Ok(changed) if changed > 0 => dns_note = Some("已同步 DDNS".to_string()),
                         Ok(_) => {}
-                        Err(err) => dns_note = Some(format!("DDNS 同步失败（后续巡检重试）：{err}")),
+                        Err(err) => {
+                            dns_note = Some(format!("DDNS 同步失败（后续巡检重试）：{err}"))
+                        }
                     }
                 }
 
                 let mut summary = format!(
                     "已更换公网 IP：{} → {}",
-                    rotated.old_ip.as_deref().unwrap_or("无"),
-                    rotated.new_ip.as_deref().unwrap_or("（启动中，稍后自动刷新）"),
+                    rotated.old_ip, rotated.new_ip,
                 );
                 if let Some(note) = dns_note {
                     summary.push_str(&format!("；{note}"));
@@ -477,15 +396,15 @@ pub async fn execute(
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "账号不存在".to_string())?;
-            let runtime = crate::scheduler::build_runtime(&crypto, &account)
-                .map_err(|e| e.short())?;
+            let runtime =
+                crate::scheduler::build_runtime(crypto, &account).map_err(|e| e.short())?;
             if !runtime.capabilities.dns_linkage {
                 return Err("当前云厂商不支持 DNS 联动".into());
             }
             let mut report = crate::scheduler::CronReport::default();
             let changed = crate::scheduler::reconcile_account_dns(
-                &db,
-                &crypto,
+                db,
+                crypto,
                 &account,
                 &runtime,
                 &mut report,
@@ -497,11 +416,7 @@ pub async fn execute(
             Ok(format!("DNS 同步完成，{changed} 条记录有变更"))
         }
         JobTask::NotifyTest { channel } => {
-            let channels = crate::scheduler::channels_from_env(env)
-                .await
-                .map_err(|e| e.to_string())?;
-            let outcome =
-                crate::notifier::send_test(&channels, channel.map(|c| c.as_str())).await;
+            let outcome = gate.send_test(channel.map(|c| c.as_str())).await;
             if outcome.any_success() {
                 Ok(outcome.summary())
             } else {
@@ -509,7 +424,7 @@ pub async fn execute(
             }
         }
         JobTask::DailyReport => {
-            let message = crate::scheduler::build_daily_report(&db, now_ms(), tz)
+            let message = crate::scheduler::build_daily_report(db, now_ms(), &app.timezone)
                 .await
                 .ok_or_else(|| "没有可汇报的账号".to_string())?;
             let outcome = gate.send(message).await;
@@ -519,18 +434,4 @@ pub async fn execute(
             Ok(outcome.summary())
         }
     }
-}
-
-/// 追加一条同类型任务（分批刷新用）。
-async fn enqueue_followup(env: &Env, task: JobTask) -> Result<(), String> {
-    let db = Db::new(env);
-    let id = crate::crypto::random_id().map_err(|e| e.to_string())?;
-    let job_type = task.job_type();
-    let payload = serde_json::to_string(&task).map_err(|e| e.to_string())?;
-    db.create_job(&id, task.account_id(), job_type.as_str(), Some(&payload), now_ms())
-        .await
-        .map_err(|e| e.to_string())?;
-    crate::tasks::enqueue_job(env, &id)
-        .await
-        .map_err(|e| e.to_string())
 }

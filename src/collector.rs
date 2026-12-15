@@ -12,7 +12,6 @@
 //! 3. **能力驱动**。余额只在 `balance_query` 为真时查询；电源策略只写
 //!    `scheduled_power` 为真的 Provider。整个文件不出现 provider 字符串比较。
 
-
 use crate::db::Db;
 use crate::models::{UsageUpdate, now_ms};
 use crate::provider::{
@@ -32,6 +31,7 @@ pub const BALANCE_REFRESH_INTERVAL_MS: i64 = 30 * 60_000;
 pub struct CollectOutcome {
     /// 是否成功（至少拿到部分有效用量）。
     pub success: bool,
+    pub transient_error: bool,
     /// 本轮发现与用量是否**完整**（无区域失败、无单实例指标失败）。
     /// 只有 `complete == true` 时才允许清理消失主体的阈值状态。
     pub complete: bool,
@@ -100,6 +100,7 @@ pub async fn collect_account(
             outcome
                 .warnings
                 .push(format!("实例查询失败：{}", err.short()));
+            outcome.transient_error = err.is_retryable();
             discovery_error = Some(err);
             db.list_instances(ctx.id)
                 .await
@@ -127,30 +128,20 @@ pub async fn collect_account(
     //   1. 本账期账本**完全没有**记录（首次同步）；
     //   2. 断档超过 7 天（7 天回溯窗口已盖不住缺口）。
     // 月中新建的实例属于第 1 种：拉一次整月把已有数据补齐，之后走 7 天窗口。
+    let mut coverage = std::collections::HashMap::new();
     let mut needs_full_month = std::collections::HashSet::new();
     if ctx.provider.capabilities().quota_scope == QuotaScope::Instance {
         const GAP_THRESHOLD_MS: i64 = 7 * 86_400_000;
         for instance in &instances {
-            let earliest = db
-                .ledger_earliest_day(ctx.id, QuotaScope::Instance, &instance.key, &period.key)
-                .await
-                .unwrap_or(None);
-            let needs = match earliest {
-                // 完全没有本账期记录：首次同步，拉整月补齐
-                None => true,
-                Some(_) => {
-                    // 账本有记录时看最近一次同步：断档超过 7 天才需要整月回扫。
-                    // 这样月中新建的实例只在首轮拉整月，之后回到 7 天窗口。
-                    let last = db
-                        .ledger_last_synced_at(ctx.id, QuotaScope::Instance, &instance.key)
-                        .await
-                        .unwrap_or(None);
-                    last.is_none_or(|at| started.saturating_sub(at) > GAP_THRESHOLD_MS)
-                }
-            };
-            if needs {
+            let previous = db.ledger_coverage(ctx.id, &instance.key, &period.key).await;
+            let last = previous
+                .as_ref()
+                .ok()
+                .and_then(|rows| rows.iter().map(|row| row.synced_at).max());
+            if last.is_none_or(|at| started.saturating_sub(at) > GAP_THRESHOLD_MS) {
                 needs_full_month.insert(instance.key.clone());
             }
+            coverage.insert(instance.key.clone(), previous);
         }
     }
 
@@ -164,89 +155,71 @@ pub async fn collect_account(
         .await
     {
         Ok(readings) => {
-            outcome.success = true;
             let mut usage_complete = true;
             let mut seen_subjects = std::collections::HashSet::new();
             for reading in readings {
-                seen_subjects.insert((reading.scope, reading.subject.clone()));
                 let label = subject_label(&reading, &instances, ctx.provider);
-                // AWS 的日账本先落库，再从账本算本账期总量：
-                // 这样跨月、重投、迟到回填都不需要额外特判。
-                if let Some(entries) = &reading.ledger {
-                    for entry in entries {
-                        if let Err(err) = db
-                            .upsert_ledger_day(
-                                ctx.id,
-                                reading.scope,
-                                &reading.subject,
-                                &entry.day,
-                                entry.in_bytes,
-                                entry.out_bytes,
-                                started,
-                            )
-                            .await
-                        {
-                            outcome.warnings.push(format!("账本写入失败：{err}"));
+                let result = async {
+                    let (input, output) = if let Some(entries) = &reading.ledger {
+                        use crate::provider::lightsail::{backfill_days, utc_day};
+                        let full = needs_full_month.contains(&reading.subject);
+                        let from =
+                            utc_day(started - backfill_days(full, started, &period) * 86_400_000);
+                        if let Some(previous) = coverage.remove(&reading.subject) {
+                            let previous = previous?;
+                            for old in previous.iter().filter(|row| row.day >= from) {
+                                if !entries.iter().any(|day| {
+                                    day.day == old.day
+                                        && day.hour_mask & old.hour_mask == old.hour_mask
+                                }) {
+                                    return Err(worker::Error::RustError(format!(
+                                        "{} 已上报的小时指标不完整",
+                                        old.day
+                                    )));
+                                }
+                            }
                         }
-                    }
-                    // 用「账本全月求和」替代单次窗口求和，保证本账期累计正确
-                    match db
-                        .ledger_month_total(ctx.id, reading.scope, &reading.subject, &period.key)
-                        .await
-                    {
-                        Ok((in_bytes, out_bytes)) => {
-                            let quota = effective_quota(db, ctx, &reading).await;
-                            persist_usage(
-                                db,
-                                ctx,
-                                &reading,
-                                &label,
-                                in_bytes,
-                                out_bytes,
-                                quota,
-                                &period,
-                                started,
-                            )
-                            .await;
-                            outcome.readings.push(SubjectUsage {
-                                scope: reading.scope,
-                                subject: reading.subject.clone(),
-                                label,
-                                period: period.key.clone(),
-                                used_bytes: in_bytes + out_bytes,
-                                quota_bytes: quota,
-                            });
-                        }
-                        Err(err) => {
-                            usage_complete = false;
-                            outcome.warnings.push(format!("账本汇总失败：{err}"));
-                        }
-                    }
-                    continue;
+                        db.write_ledger(ctx.id, &reading, entries, started).await?;
+                        db.ledger_month_total(ctx.id, reading.scope, &reading.subject, &period.key)
+                            .await?
+                    } else {
+                        (reading.in_bytes, reading.out_bytes)
+                    };
+                    let quota = effective_quota(db, ctx, &reading).await;
+                    persist_usage(
+                        db, ctx, &reading, &label, input, output, quota, &period, started,
+                    )
+                    .await?;
+                    let total = if reading.ledger.is_some() {
+                        input + output
+                    } else {
+                        reading.used_bytes()
+                    };
+                    Ok::<_, worker::Error>((total, quota))
                 }
-
-                let quota = effective_quota(db, ctx, &reading).await;
-                persist_usage(
-                    db,
-                    ctx,
-                    &reading,
-                    &label,
-                    reading.in_bytes,
-                    reading.out_bytes,
-                    quota,
-                    &period,
-                    started,
-                )
                 .await;
-                outcome.readings.push(SubjectUsage {
-                    scope: reading.scope,
-                    subject: reading.subject.clone(),
-                    label,
-                    period: period.key.clone(),
-                    used_bytes: reading.used_bytes(),
-                    quota_bytes: quota,
-                });
+                match result {
+                    Ok((used_bytes, quota_bytes)) => {
+                        seen_subjects.insert((reading.scope, reading.subject.clone()));
+                        outcome.readings.push(SubjectUsage {
+                            scope: reading.scope,
+                            subject: reading.subject,
+                            label,
+                            period: period.key.clone(),
+                            used_bytes,
+                            quota_bytes,
+                        });
+                    }
+                    Err(err) => {
+                        usage_complete = false;
+                        outcome.transient_error = true;
+                        outcome
+                            .warnings
+                            .push(format!("{} 同步用量失败：{err}", reading.subject));
+                    }
+                }
             }
+            outcome.success = usage_complete || !outcome.readings.is_empty();
 
             // 部分实例指标失败或部分区域发现失败：把缺失主体标 stale，不写 0，也不允许误清熔断。
             if caps.quota_scope == QuotaScope::Instance {
@@ -254,9 +227,7 @@ pub async fn collect_account(
                     if !seen_subjects.contains(&(QuotaScope::Instance, instance.key.clone())) {
                         usage_complete = false;
                         let msg = "本轮未获取到该实例的流量指标，保留上次数据";
-                        outcome
-                            .warnings
-                            .push(format!("{}：{msg}", instance.key));
+                        outcome.warnings.push(format!("{}：{msg}", instance.key));
                         let _ = db
                             .mark_usage_error(
                                 ctx.id,
@@ -290,6 +261,7 @@ pub async fn collect_account(
             outcome.complete = discovery_complete && usage_complete;
         }
         Err(err) => {
+            outcome.transient_error |= err.is_retryable();
             let message = err.short();
             outcome.warnings.push(format!("用量查询失败：{message}"));
             // 标 stale，不写 0
@@ -310,11 +282,9 @@ pub async fn collect_account(
     if caps.balance_query {
         // 30 分钟内已采过就复用，不重复打云接口
         let cached = db.get_balance(ctx.id).await.ok().flatten();
-        let fresh = cached
-            .as_ref()
-            .is_some_and(|(_, sampled_at)| {
-                started.saturating_sub(*sampled_at) < BALANCE_REFRESH_INTERVAL_MS
-            });
+        let fresh = cached.as_ref().is_some_and(|(_, sampled_at)| {
+            started.saturating_sub(*sampled_at) < BALANCE_REFRESH_INTERVAL_MS
+        });
 
         if fresh && !force_balance {
             outcome.balance = cached.map(|(balance, _)| balance);
@@ -330,7 +300,9 @@ pub async fn collect_account(
                 Err(err) => {
                     // 查询失败时沿用上次的值，而不是让余额消失
                     outcome.balance = cached.map(|(balance, _)| balance);
-                    outcome.warnings.push(format!("余额查询失败：{}", err.short()));
+                    outcome
+                        .warnings
+                        .push(format!("余额查询失败：{}", err.short()));
                 }
             }
         }
@@ -340,11 +312,7 @@ pub async fn collect_account(
 }
 
 /// 根据主体决定生效配额：`quota_override_bytes` > Provider 推导值 > NULL。
-async fn effective_quota(
-    db: &Db,
-    ctx: &AccountContext,
-    reading: &UsageReading,
-) -> Option<i64> {
+async fn effective_quota(db: &Db, ctx: &AccountContext, reading: &UsageReading) -> Option<i64> {
     if let Ok(Some(rule)) = db
         .get_quota_rule(ctx.id, reading.scope, &reading.subject)
         .await
@@ -370,42 +338,15 @@ async fn persist_instances(
     let mut keys = Vec::with_capacity(instances.len());
     for instance in instances {
         keys.push(instance.key.clone());
-        let raw = serde_json::to_string(instance).unwrap_or_else(|_| "{}".to_string());
-        if let Err(err) = db.upsert_instance(ctx.id, instance, &raw, now).await {
+        if let Err(err) = db.upsert_instance(ctx.id, instance, now).await {
             log_error!("实例快照写入失败：{err}");
-        }
-        // 新实例补默认规则（不覆盖已有配置）。判定见 `should_seed_instance_rule`。
-        if should_seed_instance_rule(ctx.provider) {
-            let scope = QuotaScope::Instance;
-            let _ = db
-                .ensure_quota_rule(
-                    ctx.id,
-                    scope,
-                    &instance.key,
-                    &instance_label(instance),
-                    0,
-                    now,
-                )
-                .await;
         }
     }
     // 已释放的实例：清掉快照，但**保留**用量历史与配额规则
     //（用户可能只是想暂时不监控，删除记录会让图表断档）。
-    if prune
-        && let Err(err) = db.prune_instances(ctx.id, &keys).await
-    {
+    if prune && let Err(err) = db.prune_instances(ctx.id, &keys).await {
         log_error!("实例快照清理失败：{err}");
     }
-}
-
-/// 是否要为这台实例补一条 `quota_rules` 默认行。
-///
-/// **只有实例级配额的厂商才补**。账号级厂商（阿里云 CDT）的配额主体是
-/// `(account, '')` 或 `(account, pool)`，把 `instance.key`（`i-xxxx`）当
-/// subject 写进去会造出一条永远匹配不到任何读数、也永远不会被阈值逻辑
-/// 评估的孤儿规则 —— 它在界面上还会显示成一个可编辑的配额行。
-fn should_seed_instance_rule(provider: crate::provider::ProviderId) -> bool {
-    provider.capabilities().quota_scope == QuotaScope::Instance
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -419,7 +360,7 @@ async fn persist_usage(
     quota_bytes: Option<i64>,
     period: &BillingPeriod,
     now: i64,
-) {
+) -> worker::Result<()> {
     let update = UsageUpdate {
         account_id: ctx.id,
         scope: reading.scope,
@@ -433,51 +374,12 @@ async fn persist_usage(
         sample_status: "ok",
         sample_error: None,
     };
-    if let Err(err) = db.upsert_usage(&update).await {
-        log_error!("用量写入失败：{err}");
-        return;
-    }
-
-    // 规则里只补 label，不动阈值
-    let _ = db
-        .ensure_quota_rule(
-            ctx.id,
-            reading.scope,
-            &reading.subject,
-            label,
-            0,
-            now,
-        )
-        .await;
-
-    // 图表：小时桶用整点，天桶用**计费日**零点（由 period 按厂商口径给出）
-    let hour_bucket = now / 3_600_000 * 3_600_000;
-    let day_bucket = period.day_start_ms(now);
-    let used = update.used_bytes;
-    let _ = db
-        .upsert_history(
-            ctx.id,
-            reading.scope,
-            &reading.subject,
-            "hour",
-            hour_bucket,
-            &period.key,
-            used,
-            quota_bytes,
-        )
-        .await;
-    let _ = db
-        .upsert_history(
-            ctx.id,
-            reading.scope,
-            &reading.subject,
-            "day",
-            day_bucket,
-            &period.key,
-            used,
-            quota_bytes,
-        )
-        .await;
+    let mut writes = db.writes()?;
+    writes.upsert_usage(&update)?;
+    writes.ensure_quota_rule(ctx.id, reading.scope, &reading.subject, label, 0, now)?;
+    writes.history(&update, period.day_start_ms(now))?;
+    writes.commit().await?;
+    Ok(())
 }
 
 fn instance_label(instance: &InstanceDescriptor) -> String {
@@ -529,19 +431,6 @@ fn instance_row_to_descriptor(row: crate::models::InstanceRow) -> InstanceDescri
     }
 }
 
-/// 阈值告警的去重键（每账期每主体一次）。
-pub fn threshold_dedupe_key(
-    account_id: i64,
-    scope: QuotaScope,
-    subject: &str,
-    period: &str,
-) -> String {
-    format!(
-        "threshold_fired:{account_id}:{}:{subject}:{period}",
-        scope.as_str()
-    )
-}
-
 /// 告警送达的去重键（渠道分开，失败可补发）。
 pub fn alert_dedupe_key(
     channel: &str,
@@ -569,15 +458,7 @@ pub async fn claim_collect_failure_cooldown(db: &Db, account_id: i64, now: i64) 
 /// 写入采集失败审计日志（独立于冷却去重表）。
 pub async fn record_collect_failure(db: &Db, account_id: i64, detail: &str, now: i64) {
     let _ = db
-        .add_event(
-            Some(account_id),
-            "",
-            "",
-            "collect_failed",
-            "",
-            detail,
-            now,
-        )
+        .add_event(Some(account_id), "", "", "collect_failed", "", detail, now)
         .await;
 }
 
@@ -597,26 +478,22 @@ mod tests {
     }
 
     #[test]
-    fn account_scope_providers_never_seed_instance_rules() {
-        // 阿里云是账号级配额：写实例级规则会造出永远不会被评估的孤儿行
-        assert!(
-            !should_seed_instance_rule(ProviderId::AliyunCdt),
-            "账号级配额厂商不得按实例补 quota_rules"
+    fn automatic_rules_follow_the_subject_scope() {
+        assert_eq!(
+            ProviderId::AliyunCdt.capabilities().quota_scope,
+            QuotaScope::Account
         );
-        assert!(
-            should_seed_instance_rule(ProviderId::AwsLightsail),
-            "实例级配额厂商应为新实例补默认规则"
+        assert_eq!(
+            ProviderId::AwsLightsail.capabilities().quota_scope,
+            QuotaScope::Instance
         );
     }
 
     #[test]
     fn dedupe_keys_are_distinct_per_period_and_channel() {
-        let a = threshold_dedupe_key(1, QuotaScope::Instance, "web-1", "2026-12");
-        let b = threshold_dedupe_key(1, QuotaScope::Instance, "web-1", "2027-01");
-        assert_ne!(a, b, "换账期必须能再次告警");
-        assert!(a.starts_with("threshold_fired:1:instance:web-1:"));
-
         let tg = alert_dedupe_key("telegram", 1, QuotaScope::Instance, "web-1", "2026-12");
+        let next = alert_dedupe_key("telegram", 1, QuotaScope::Instance, "web-1", "2027-01");
+        assert_ne!(tg, next, "换账期必须能再次告警");
         let bark = alert_dedupe_key("bark", 1, QuotaScope::Instance, "web-1", "2026-12");
         assert_ne!(tg, bark, "渠道失败时另一个渠道仍应能补发");
     }

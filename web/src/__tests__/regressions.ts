@@ -290,6 +290,7 @@ function aliyunAccount(): AccountOverview {
         dns_label: '',
         dns_record_name: 'overseas.lightsail.example.com',
         threshold_fired: false,
+        stop_state: 'idle',
         threshold_blocked: false,
         dns: null,
       },
@@ -369,6 +370,7 @@ function awsAccount(): AccountOverview {
         dns_label: '',
         dns_record_name: 'web-1.lightsail.example.com',
         threshold_fired: false,
+        stop_state: 'idle',
         threshold_blocked: false,
         dns: {
           group_name: '主站',
@@ -613,6 +615,25 @@ test('停机提示按静态 IP 区分文案', () => {
   assert.ok(text.includes('静态 IP 保留'), '静态 IP 停机必须说明地址不变')
   assert.ok(!text.includes('开机后会分配新的 IPv4'), '静态 IP 不得显示会换地址')
   assert.equal(card.querySelectorAll('[data-cap="static_ip"]').length, 1, '应渲染静态 IP 徽标')
+})
+
+test('纯 IPv6 或已停机的实例没有换 IP 操作', () => {
+  for (const overrides of [{ public_ip: null, public_ipv6: '2001:db8::9' }, { status: 'stopped' }]) {
+    const account = awsAccount()
+    Object.assign(account.instances[0]!, overrides)
+    const card = accountCard(account, noopHandlers) as unknown as StubNode
+    assert.ok(!card.deepText.includes('换 IP'))
+  }
+})
+
+test('已接入套餐的合计、停机失败与单台阈值同时展示', () => {
+  const account = awsAccount()
+  account.monitored_pool = '同区同套餐 · 已接入 2 台合计 200.00 GB / 2.00 TB'
+  Object.assign(account.quotas[0]!, { threshold_fired: true, stop_state: 'failed', threshold_human: '50 GB' })
+  const card = accountCard(account, noopHandlers) as unknown as StubNode
+  assert.ok(card.deepText.includes(account.monitored_pool))
+  assert.ok(card.deepText.includes('停机失败'))
+  assert.ok(card.deepText.includes('阈值 50 GB'))
 })
 
 test('换 IP 按钮只出现在支持该能力且未绑定静态 IP 的实例', () => {

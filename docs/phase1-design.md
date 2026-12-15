@@ -195,7 +195,7 @@ PRAGMA foreign_keys = ON;
 
 -- ---------------------------------------------------------------------------
 -- settings：全局配置 KV
---   schema_version / timezone / daily_report / advanced
+--   timezone / daily_report / advanced
 --   telegram / bark / turnstile / cloudflare_dns
 -- 管理员账号密码不在此表，只来自环境变量。
 -- ---------------------------------------------------------------------------
@@ -262,9 +262,6 @@ CREATE TABLE instances (
   schedule_start_cron TEXT,
   schedule_stop_cron  TEXT,
   last_schedule_at  INTEGER,
-  -- 过渡态（启动中/停止中）到期的毫秒时间戳
-  transition_until  INTEGER,
-  raw_json          TEXT    NOT NULL DEFAULT '{}',
   updated_at        INTEGER NOT NULL,
   PRIMARY KEY (account_id, instance_key)
 );
@@ -450,7 +447,6 @@ CREATE INDEX idx_locks_expires ON locks (expires_at);
 -- 预置配置
 -- ---------------------------------------------------------------------------
 INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES
-  ('schema_version',  '1', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('timezone',        'UTC+8', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('daily_report',    '{"enabled":false,"time":"09:00","timezone":"UTC+8"}', CAST(strftime('%s','now') AS INTEGER) * 1000),
   ('advanced',        '{"log_level":"error","job_lock_ttl_ms":600000,"session_ttl_ms":604800000,"history_hourly_keep":25,"history_daily_keep":31}', CAST(strftime('%s','now') AS INTEGER) * 1000),

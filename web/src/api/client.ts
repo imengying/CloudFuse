@@ -17,7 +17,7 @@ import type { Capabilities, QuotaScope } from '@/lib/capabilities'
 // 错误
 // ---------------------------------------------------------------------------
 
-export type ApiErrorCode =
+type ApiErrorCode =
   | 'unauthenticated'
   | 'invalid_credentials'
   | 'turnstile_failed'
@@ -65,19 +65,19 @@ export class ApiError extends Error {
 // DTO（与 src/lib.rs 对齐）
 // ---------------------------------------------------------------------------
 
-export interface CredentialField {
+interface CredentialField {
   key: string
   label: string
   secret: boolean
   required: boolean
 }
 
-export interface SelectOption {
+interface SelectOption {
   value: string
   label: string
 }
 
-export interface ConfigField {
+interface ConfigField {
   key: string
   label: string
   kind: 'text' | 'select' | 'multi_select' | 'number' | 'list'
@@ -99,7 +99,7 @@ export interface ProviderMeta {
   config_fields: ConfigField[]
 }
 
-export interface InstanceSchedule {
+interface InstanceSchedule {
   mode: string
   /** simple 模式：每日 HH:MM */
   start_time: string | null
@@ -134,7 +134,7 @@ export interface InstanceInfo {
   schedule?: InstanceSchedule
 }
 
-export interface DnsInfo {
+interface DnsInfo {
   /** 所属分组名，便于在卡片上看出发布到哪个域名。 */
   group_name: string
   name: string
@@ -189,12 +189,13 @@ export interface QuotaInfo {
   /** 实际会发布的完整域名；未选分组时为 null。 */
   dns_record_name: string | null
   threshold_fired: boolean
+  stop_state: 'idle' | 'requested' | 'confirmed' | 'failed'
   /** 本账期是否已被超限停机熔断锁定（禁止开机）。 */
   threshold_blocked: boolean
   dns: DnsInfo | null
 }
 
-export interface BalanceInfo {
+interface BalanceInfo {
   amount: number
   currency: string | null
   cash: number | null
@@ -212,7 +213,7 @@ export interface BalanceInfo {
  * 实例侧「开启 DDNS」的下拉框直接用它，所以分组是配置的唯一来源，
  * 不再有全局的 Zone / 后缀设置。
  */
-export interface DnsGroupMember {
+interface DnsGroupMember {
   account_id: number
   account_name: string
   scope: QuotaScope
@@ -221,7 +222,7 @@ export interface DnsGroupMember {
   record_name: string
 }
 
-export interface DnsGroupMemberInput {
+interface DnsGroupMemberInput {
   account_id: number
   dns_label?: string
 }
@@ -233,13 +234,11 @@ export interface DnsGroup {
   suffix: string
   token_configured: boolean
   configured: boolean
-  /** 有多少个实例在使用（删除前提示）。 */
-  usage?: number
-  members?: DnsGroupMember[]
+  members: DnsGroupMember[]
 }
 
 /** 提交给后端的分组配置。 */
-export interface DnsGroupInput {
+interface DnsGroupInput {
   /** 修改时带上，用于「留空 Token 则沿用已存值」。 */
   id?: number
   name: string
@@ -249,7 +248,7 @@ export interface DnsGroupInput {
   members?: DnsGroupMemberInput[]
 }
 
-export interface QuotaRuleSummary {
+interface QuotaRuleSummary {
   scope: QuotaScope
   subject: string
   quota_override_gb: number | null
@@ -275,12 +274,13 @@ export interface AccountOverview {
   balance: BalanceInfo | null
   instances: InstanceInfo[]
   quotas: QuotaInfo[]
+  monitored_pool?: string | null
   rules?: QuotaRuleSummary[]
   /** 策略标签：开了哪些自动化，后端汇总好的一行。 */
   tags: StrategyTag[]
 }
 
-export interface StrategyTag {
+interface StrategyTag {
   text: string
   tone: 'danger' | 'warn' | 'info' | 'neutral'
   /** 悬浮说明；空串表示不需要。 */
@@ -315,8 +315,8 @@ export interface SessionResponse {
   overview?: OverviewResponse
 }
 
-export type JobStatus = 'pending' | 'running' | 'success' | 'failed' | 'unknown'
-export type JobType =
+type JobStatus = 'unconfirmed' | 'pending' | 'running' | 'success' | 'failed' | 'unknown'
+type JobType =
   | 'refresh_all'
   | 'refresh_account'
   | 'verify_account'
@@ -328,7 +328,11 @@ export type JobType =
   | 'daily_report'
   | 'unknown'
 
-export interface JobDto {
+interface JobDto {
+  parent_id: string | null
+  completed: number
+  failed: number
+  total: number
   id: string
   account_id: number | null
   job_type: JobType
@@ -346,7 +350,7 @@ export interface AcceptedJob {
   job_type: JobType
 }
 
-export interface UsageSample {
+interface UsageSample {
   recorded_at: number
   used_bytes: number
   quota_bytes: number | null
@@ -386,7 +390,7 @@ export interface EventLog {
   created_at: number
 }
 
-export interface SessionDevice {
+interface SessionDevice {
   sid: string
   device: string
   ip: string
@@ -402,6 +406,7 @@ export interface SettingsResponse {
   advanced: {
     log_level: string
     job_lock_ttl_ms: number
+    poll_interval_minutes: number
     session_ttl_ms: number
   }
   telegram: { enabled: boolean; chat_id: string | null; configured: boolean }
@@ -419,7 +424,6 @@ export interface SettingsResponse {
     timezone: string
     last_sent_date: string | null
   }
-  dns_groups: DnsGroup[]
   providers: ProviderMeta[]
 }
 
@@ -476,7 +480,8 @@ const json = (body: unknown): RequestInit => ({
 // Job 轮询
 // ---------------------------------------------------------------------------
 
-export interface PollOptions {
+interface PollOptions {
+  onProgress?: (job: JobDto) => void
   intervalMs?: number
   timeoutMs?: number
 }
@@ -492,7 +497,8 @@ export async function waitForJob(
 
   while (Date.now() < deadline) {
     const job = await request<JobDto>(`/jobs/${jobId}`)
-    if (job.status === 'success' || job.status === 'failed') return job
+    options.onProgress?.(job)
+    if (job.status === 'success' || job.status === 'failed' || job.status === 'unconfirmed') return job
     await new Promise((resolve) => setTimeout(resolve, interval))
   }
   throw new ApiError('任务仍在执行，请稍后在日志中查看结果', 408, 'job_timeout')
@@ -502,7 +508,7 @@ export async function waitForJob(
 // 接口集合
 // ---------------------------------------------------------------------------
 
-export interface AccountPayload {
+interface AccountPayload {
   provider: string
   name: string
   credentials: Record<string, string>
@@ -540,6 +546,13 @@ export const api = {
       `/history?account_id=${accountId}&scope=${scope}&subject=${encodeURIComponent(subject)}`,
     ),
   events: (query = '') => request<{ events: EventLog[] }>(`/events${query}`),
+  monitoring: () => request<{
+    enabled: number
+    fast: number
+    pending: number
+    running: number
+    unconfirmed: number
+  }>('/monitoring'),
   sessions: () => request<{ sessions: SessionDevice[] }>('/sessions'),
   cronPreview: (expression: string, timezone: string) =>
     request<{ next: number[]; next_formatted: string[] }>(
@@ -560,22 +573,17 @@ export const api = {
     request<AcceptedJob>(`/accounts/${id}/refresh`, { method: 'POST' }),
   refreshAll: () => request<AcceptedJob>('/refresh', { method: 'POST' }),
   // DDNS 分组
-  listDnsGroups: () =>
-    request<{ groups: DnsGroup[] }>('/dns-groups'),
   createDnsGroup: (input: DnsGroupInput) =>
-    request<{ id: number }>('/dns-groups', { method: 'POST', body: JSON.stringify(input) }),
+    request<{ id: number }>('/dns-groups', json(input)),
   updateDnsGroup: (id: number, input: DnsGroupInput) =>
     request<{ updated: boolean }>(`/dns-groups/${id}`, {
+      ...json(input),
       method: 'PUT',
-      body: JSON.stringify(input),
     }),
   deleteDnsGroup: (id: number) =>
-    request<{ deleted: boolean; unbound: number }>(`/dns-groups/${id}`, { method: 'DELETE' }),
+    request<{ deleted: boolean }>(`/dns-groups/${id}`, { method: 'DELETE' }),
   testDnsGroup: (input: DnsGroupInput) =>
-    request<{ ok: boolean; zone_name: string; suffix: string }>('/dns-groups/test', {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+    request<{ ok: boolean; zone_name: string; suffix: string }>('/dns-groups/test', json(input)),
 
   // 实例（能力受限）
   power: (accountId: number, instanceKey: string, action: 'start' | 'stop') =>
