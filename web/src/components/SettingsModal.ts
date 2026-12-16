@@ -1133,6 +1133,7 @@ export function openSettings(
 
   const contentHost = el('div', { class: 'settings-panels' }, ...Object.values(panels))
   const saveButton = primaryButton('保存', () => void saveActiveTab())
+  let modalDialog: HTMLDialogElement | null = null
 
   function paintFooter(): void {
     const hideFooter =
@@ -1142,6 +1143,7 @@ export function openSettings(
     if (saveButton.parentElement) {
       saveButton.parentElement.hidden = hideFooter
     }
+    modalDialog?.classList.toggle('modal--has-fab', !hideFooter)
     saveButton.disabled = saving
     if (activeTab === 'accounts' && accountFormOpen) {
       saveButton.textContent = saving ? '处理中…' : accountDraft.id === null ? '创建' : '保存'
@@ -1186,6 +1188,7 @@ export function openSettings(
       logPanel.dispose()
     },
   })
+  modalDialog = modal.dialog
   switchTab(activeTab)
 
   async function testNotify(channel: string): Promise<void> {

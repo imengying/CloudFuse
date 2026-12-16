@@ -201,6 +201,14 @@ impl Writes {
         Ok(())
     }
 
+    /// 切换账号地域导致所属流量池变化时，清理原流量池的当前用量与规则行。
+    pub fn prune_account_pool(&mut self, account_id: i64, keep_subject: &str) -> worker::Result<()> {
+        let params = [j_i64(account_id), j_text(QuotaScope::Account.as_str()), j_text(keep_subject)];
+        self.push("DELETE FROM usage_current WHERE account_id = ? AND scope = ? AND subject != ?", &params)?;
+        self.push("DELETE FROM quota_rules WHERE account_id = ? AND scope = ? AND subject != ?", &params)?;
+        Ok(())
+    }
+
     /// 为尚未首次采集的实例补一条占位行，使新建配置时的定时/保活策略可立即落库。
     pub fn ensure_instance_placeholder(
         &mut self,

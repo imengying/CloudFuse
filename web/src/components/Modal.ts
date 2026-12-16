@@ -26,6 +26,7 @@ export function openModal(
     onClose?: () => void
     className?: string
     eyebrow?: string
+    subtitle?: HTMLElement | string
     subheader?: HTMLElement
   },
 ): ModalHandle {
@@ -44,11 +45,17 @@ export function openModal(
   }
   activeModals.add(close)
 
+  const subtitleNode =
+    typeof options?.subtitle === 'string'
+      ? el('p', { class: 'eyebrow modal-subtitle', text: options.subtitle })
+      : (options?.subtitle ?? null)
+
   const titleWrap = el(
     'div',
     {},
     options?.eyebrow ? el('p', { class: 'eyebrow', text: options.eyebrow }) : null,
     el('h2', { text: title }),
+    subtitleNode,
   )
 
   const closeBtn = el('button', {
@@ -65,10 +72,10 @@ export function openModal(
   if (options?.subheader) {
     dialog.append(el('div', { class: 'modal-subhead' }, options.subheader))
   }
-  dialog.append(
-    el('div', { class: 'modal-body' }, content),
-    footer ? el('footer', { class: 'modal-foot' }, footer) : el('div', { class: 'modal-foot-empty' }),
-  )
+  dialog.append(el('div', { class: 'modal-body' }, content))
+  if (footer) {
+    dialog.append(el('footer', { class: 'modal-foot' }, footer))
+  }
   document.body.append(dialog)
   dialog.showModal()
 

@@ -84,6 +84,6 @@ enabled = true
 invocation_logs = false
 head_sampling_rate = 1
 
-# 部署前检查运行时密钥，值通过 Cloudflare 控制台维护。
-[secrets]
-required = ["MASTER_KEY", "ADMIN_USERNAME", "ADMIN_PASSWORD"]
+# 运行时密钥（MASTER_KEY / ADMIN_USERNAME / ADMIN_PASSWORD）在部署完成后
+# 通过 Cloudflare 控制台 Settings → Variables and Secrets（Secret）添加，
+# 不在 wrangler.toml 声明 [secrets] required，以免首次发布被阻断。

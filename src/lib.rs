@@ -508,32 +508,13 @@ fn build_tags(
         });
     }
 
-    // 阈值告警：按已配置规则统计，首次采集前也能即时展示
+    // 仅在未配置任何阈值时提醒（已设阈值与超限停机动作不在卡片上重复堆叠标签）
     let with_threshold = active_rules.iter().filter(|r| r.threshold_bytes > 0).count();
-    if with_threshold > 0 {
-        tags.push(TagOut {
-            text: format!("告警 {with_threshold} 项"),
-            tone: "info",
-            tip: "达到阈值时发送通知".into(),
-        });
-    } else {
+    if with_threshold == 0 {
         tags.push(TagOut {
             text: "未设阈值".into(),
             tone: "warn",
             tip: "没有任何主体设置告警阈值，超量不会提醒".into(),
-        });
-    }
-
-    // 超限自动动作：按实际配置的动作统计
-    let stopping = active_rules
-        .iter()
-        .filter(|r| r.threshold_bytes > 0 && r.over_limit_action == "stop_and_notify")
-        .count();
-    if caps.threshold_stop && stopping > 0 {
-        tags.push(TagOut {
-            text: format!("超限停机 {stopping} 项"),
-            tone: "danger",
-            tip: "达到阈值时自动停止实例".into(),
         });
     }
 
@@ -559,7 +540,7 @@ fn build_tags(
         }
     }
 
-    // 手工重置密码等一次性动作之外的自动化状态
+    // 手工重置密码等一次性动作之外的自动化状态（定时开关机由前端卡片展示具体时间段）
     if caps.spot_keep_alive {
         let keep_alive = instances.iter().filter(|instance| instance.keep_alive_enabled()).count();
         if keep_alive > 0 {
@@ -567,25 +548,6 @@ fn build_tags(
                 text: format!("保活 {keep_alive} 台"),
                 tone: "info",
                 tip: "抢占式实例被回收后自动拉起".into(),
-            });
-        }
-    }
-
-    if caps.scheduled_power {
-        let scheduled = instances
-            .iter()
-            .filter(|instance| {
-                instance.schedule_start_cron.is_some()
-                    || instance.schedule_stop_cron.is_some()
-                    || instance.schedule_start_time.is_some()
-                    || instance.schedule_stop_time.is_some()
-            })
-            .count();
-        if scheduled > 0 {
-            tags.push(TagOut {
-                text: format!("定时 {scheduled} 台"),
-                tone: "neutral",
-                tip: "按计划自动开关机".into(),
             });
         }
     }
@@ -808,6 +770,8 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
         let config: serde_json::Value =
             serde_json::from_str(&account.provider_config).unwrap_or(serde_json::json!({}));
 
+        let parsed_config = provider::ProviderConfig::parse(provider, &account.provider_config).ok();
+
         let mut instances = instances_map.remove(&account.id).unwrap_or_default();
         // 首次采集成功前（尚未通过凭据核验）按配置补一条占位实例，
         // 让卡片在首轮同步前就能展示地域与换 IP / 电源入口；
@@ -815,7 +779,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
         if instances.is_empty()
             && account.verified_at.is_none()
             && account.cloud_account_id.is_none()
-            && let Ok(parsed) = provider::ProviderConfig::parse(provider, &account.provider_config)
+            && let Some(parsed) = parsed_config.as_ref()
         {
             let (_, _, instance_key, region) = parsed.primary_target();
             if !instance_key.is_empty() {
@@ -866,11 +830,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
             .first()
             .map(|inst| inst.region.clone())
             .filter(|r| !r.is_empty())
-            .or_else(|| {
-                provider::ProviderConfig::parse(provider, &account.provider_config)
-                    .ok()
-                    .map(|parsed| parsed.primary_target().3)
-            })
+            .or_else(|| parsed_config.as_ref().map(|parsed| parsed.primary_target().3))
             .unwrap_or_default();
         let region_name = provider.region_display_name(&raw_region).to_string();
         out.push(OverviewAccount {
@@ -1220,7 +1180,7 @@ async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response
     if env_value(app, "ADMIN_USERNAME").is_none() || env_value(app, "ADMIN_PASSWORD").is_none() {
         return error_with_code(
             500,
-            "服务端未配置 ADMIN_USERNAME / ADMIN_PASSWORD",
+            "尚未配置登录凭据：请在 Cloudflare 控制台 Settings → Variables and Secrets 中添加 ADMIN_USERNAME 与 ADMIN_PASSWORD（类型为 Secret）",
             "credentials_not_configured",
         );
     }

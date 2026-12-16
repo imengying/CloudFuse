@@ -359,6 +359,7 @@ interface UsageSample {
 
 export interface TimelineSlot {
   label: string
+  tooltip_label: string
   used_bytes: number | null
   delta_bytes: number | null
   period: string | null

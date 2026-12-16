@@ -28,8 +28,8 @@
 //! ## 配额粒度为「账号级共享」
 //!
 //! CDT 的免费额度按地域分两池：中国内地 20 GB/月，其余（含中国香港）200 GB/月。
-//! 账号查询返回的两个累计值分别对应这两池，因此本 Provider 产出**两个配额主体**
-//! （`domestic` / `overseas`），两者共用同一个账号凭据。
+//! 每个阿里云账号配置绑定一个地域，本 Provider 按该地域只产出所属流量池
+//! （`domestic` 或 `overseas`）的配额主体，避免把无关流量池一并显示到当前卡片上。
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -58,6 +58,21 @@ type HmacSha1 = Hmac<Sha1>;
 pub const DOMESTIC_QUOTA_GB: f64 = 20.0;
 /// 非中国内地（含中国香港）的 CDT 免费额度（GB）。
 pub const OVERSEAS_QUOTA_GB: f64 = 200.0;
+
+/// 判断地域是否属于中国内地流量池（`cn-hongkong` 归入非中国内地 200 GB 池）。
+pub fn is_domestic_region(region_id: &str) -> bool {
+    let region = region_id.trim().to_ascii_lowercase();
+    region.starts_with("cn-") && region != "cn-hongkong"
+}
+
+/// 返回地域对应的 CDT 配额主体名（`domestic` / `overseas`）。
+pub fn pool_for_region(region_id: &str) -> &'static str {
+    if is_domestic_region(region_id) {
+        "domestic"
+    } else {
+        "overseas"
+    }
+}
 
 /// 阿里云常用地域列表（与 CDT-Monitor 对齐）。
 pub const KNOWN_REGIONS: &[(&str, &str)] = &[
@@ -742,7 +757,7 @@ impl AliyunClient {
         Ok(vec![instance])
     }
 
-    /// 用量：CDT 返回的两个池分别作为一个配额主体。
+    /// 用量：按当前配置地域产出所属 CDT 流量池的配额主体（内地 20 GB 或非内地 200 GB）。
     ///
     /// 附带单位合理性检查：流量不该小到「有明细却不足 1 KiB」。
     /// 那种情况几乎只可能是上游改了单位，必须报出来而不是静默算错。
@@ -752,7 +767,7 @@ impl AliyunClient {
     ) -> Result<Vec<UsageReading>, ProviderError> {
         let traffic = self.query_cdt_traffic().await?;
         self.unit_warning(&traffic);
-        Ok(usage_readings(&traffic, period))
+        Ok(usage_readings(&traffic, period, &self.config.region_id))
     }
 
     /// 检查流量量级是否合理；不合理时记一条告警日志（不阻断采集）。
@@ -781,32 +796,32 @@ impl AliyunClient {
 /// 而真实账号只要跑过流量就不会低到 1 KiB 以下，因此这个下限能把它抓出来。
 pub const MIN_PLAUSIBLE_TRAFFIC_BYTES: i64 = 1024;
 
-/// 两池的额度是常数，因此 `quota_bytes` 总是已知；`in_bytes` 恒为 0
+/// 按当前配置地域把 CDT 流量转成对应配额主体的读数。
+///
+/// 额度是常数，因此 `quota_bytes` 总是已知；`in_bytes` 恒为 0
 /// （CDT 只计公网**出**流量，`usage_split_in_out` 为 false）。
-pub fn usage_readings(traffic: &CdtTraffic, period: &BillingPeriod) -> Vec<UsageReading> {
+pub fn usage_readings(
+    traffic: &CdtTraffic,
+    period: &BillingPeriod,
+    region_id: &str,
+) -> Vec<UsageReading> {
     // 全项目统一用云厂商账单的十进制口径（1 GB = 10^9 字节）。
     // 混用 GiB 会让「20 GB 额度」变成 21.47 GB，阈值提前 ~7% 触发。
     let gb = 1_000_000_000.0;
-    vec![
-        UsageReading {
-            scope: QuotaScope::Account,
-            subject: "domestic".to_string(),
-            period: period.key.clone(),
-            in_bytes: 0,
-            out_bytes: traffic.domestic_bytes.max(0),
-            quota_bytes: Some((DOMESTIC_QUOTA_GB * gb) as i64),
-            ledger: None,
-        },
-        UsageReading {
-            scope: QuotaScope::Account,
-            subject: "overseas".to_string(),
-            period: period.key.clone(),
-            in_bytes: 0,
-            out_bytes: traffic.overseas_bytes.max(0),
-            quota_bytes: Some((OVERSEAS_QUOTA_GB * gb) as i64),
-            ledger: None,
-        },
-    ]
+    let (subject, out_bytes, quota_gb) = if is_domestic_region(region_id) {
+        ("domestic", traffic.domestic_bytes.max(0), DOMESTIC_QUOTA_GB)
+    } else {
+        ("overseas", traffic.overseas_bytes.max(0), OVERSEAS_QUOTA_GB)
+    };
+    vec![UsageReading {
+        scope: QuotaScope::Account,
+        subject: subject.to_string(),
+        period: period.key.clone(),
+        in_bytes: 0,
+        out_bytes,
+        quota_bytes: Some((quota_gb * gb) as i64),
+        ledger: None,
+    }]
 }
 
 /// CDT 流量汇总（字节）。
@@ -864,7 +879,7 @@ impl CdtTraffic {
             let is_domestic = if region.is_empty() {
                 site == SiteType::China
             } else {
-                region.starts_with("cn-") && region != "cn-hongkong"
+                is_domestic_region(&region)
             };
             if is_domestic {
                 out.domestic_bytes = out.domestic_bytes.saturating_add(traffic);
@@ -1289,19 +1304,20 @@ mod tests {
         assert!(CdtTraffic::parse(&value, SiteType::China).is_none());
     }
 
-    /// 两个配额主体：额度是常数，且只统计出向流量。
+    /// 按配置地域只产出所属流量池的读数：内地地域返回 20 GB 池，香港/海外返回 200 GB 池。
     #[test]
-    fn usage_readings_split_into_two_pools() {
+    fn usage_readings_match_configured_region_pool() {
         let period = billing_period(1_797_292_800_000);
         let traffic = CdtTraffic {
             domestic_bytes: 1024,
             overseas_bytes: 2048,
         };
-        let readings = usage_readings(&traffic, &period);
-        assert_eq!(readings.len(), 2);
 
-        let domestic = readings.iter().find(|r| r.subject == "domestic").unwrap();
+        let domestic_readings = usage_readings(&traffic, &period, "cn-hangzhou");
+        assert_eq!(domestic_readings.len(), 1);
+        let domestic = &domestic_readings[0];
         assert_eq!(domestic.scope, QuotaScope::Account);
+        assert_eq!(domestic.subject, "domestic");
         assert_eq!(domestic.out_bytes, 1024);
         assert_eq!(domestic.in_bytes, 0);
         assert_eq!(
@@ -1311,9 +1327,16 @@ mod tests {
         );
         assert_eq!(domestic.period, period.key);
 
-        let overseas = readings.iter().find(|r| r.subject == "overseas").unwrap();
-        assert_eq!(overseas.out_bytes, 2048);
-        assert_eq!(overseas.quota_bytes, Some(200 * 1_000_000_000));
+        for region in ["cn-hongkong", "ap-southeast-1"] {
+            let overseas_readings = usage_readings(&traffic, &period, region);
+            assert_eq!(overseas_readings.len(), 1);
+            let overseas = &overseas_readings[0];
+            assert_eq!(overseas.scope, QuotaScope::Account);
+            assert_eq!(overseas.subject, "overseas");
+            assert_eq!(overseas.out_bytes, 2048);
+            assert_eq!(overseas.in_bytes, 0);
+            assert_eq!(overseas.quota_bytes, Some(200 * 1_000_000_000));
+        }
     }
 
     // -----------------------------------------------------------------------

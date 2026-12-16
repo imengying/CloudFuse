@@ -150,12 +150,13 @@ pub fn format_in_timezone(ms: i64, tz: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TimelineSlot {
     pub label: String,
+    pub tooltip_label: String,
     pub used_bytes: Option<i64>,
     pub delta_bytes: Option<i64>,
     pub period: Option<String>,
 }
 
-/// 把原始采样点规整为固定槽位（25 个小时槽或 31 个日槽）并计算同账期内相邻增量。
+/// 把原始采样点规整为固定槽位（25 个小时槽或 31 个日槽）并计算同账期内紧邻槽位增量。
 ///
 /// * `hourly = true`：`offset_minutes` 为面板时区偏移（`app.timezone`），标签格式化为 `HH:00`；
 /// * `hourly = false`：`offset_minutes` 为厂商日账期时区偏移（阿里云 `+480`，AWS `0`），标签格式化为 `M/D`。
@@ -181,7 +182,10 @@ pub fn build_timeline_slots(
     let bucket_offset = if hourly { 0 } else { offset_ms };
     let bucket_of = |ts: i64| -> i64 { (ts + bucket_offset).div_euclid(step) * step - bucket_offset };
 
-    let anchor = bucket_of(now_ms);
+    let anchor = samples
+        .iter()
+        .map(|sample| bucket_of(sample.recorded_at))
+        .fold(bucket_of(now_ms), i64::max);
     let start = anchor - (count as i64 - 1) * step;
 
     let mut by_bucket: HashMap<i64, &crate::models::UsageSample> = HashMap::with_capacity(samples.len());
@@ -203,24 +207,33 @@ pub fn build_timeline_slots(
     for i in 0..count {
         let ts = start + i as i64 * step;
         let sample = by_bucket.get(&ts).copied();
-        let label = match DateTime::from_timestamp_millis(ts.saturating_add(offset_ms)) {
-            Some(dt) if hourly => format!("{:02}:00", dt.hour()),
-            Some(dt) => format!("{}/{}", dt.month(), dt.day()),
-            None => String::new(),
-        };
+        let (label, tooltip_label) =
+            match DateTime::from_timestamp_millis(ts.saturating_add(offset_ms)) {
+                Some(dt) if hourly => (
+                    format!("{:02}:00", dt.hour()),
+                    format!("{}/{} {:02}:00", dt.month(), dt.day(), dt.hour()),
+                ),
+                Some(dt) => (
+                    format!("{}/{}", dt.month(), dt.day()),
+                    format!("{}/{}/{}", dt.year(), dt.month(), dt.day()),
+                ),
+                None => (String::new(), String::new()),
+            };
 
+        // 只对比紧邻的前一个槽位：中间缺采样或跨账期时返回 None，避免把跨时段差值归入单槽。
         let delta_bytes = match (sample, prev_sample) {
-            (Some(curr), Some(prev)) if curr.period == prev.period => {
-                Some((curr.used_bytes - prev.used_bytes).max(0))
+            (Some(curr), Some(prev))
+                if curr.period == prev.period && curr.used_bytes >= prev.used_bytes =>
+            {
+                Some(curr.used_bytes - prev.used_bytes)
             }
             _ => None,
         };
-        if sample.is_some() {
-            prev_sample = sample;
-        }
+        prev_sample = sample;
 
         slots.push(TimelineSlot {
             label,
+            tooltip_label,
             used_bytes: sample.map(|s| s.used_bytes),
             delta_bytes,
             period: sample.map(|s| s.period.clone()),
@@ -367,6 +380,34 @@ mod tests {
         assert_eq!(slots[23].used_bytes, Some(260));
         assert_eq!(slots[23].delta_bytes, Some(160), "同账期增量应为 160");
         assert_eq!(slots[24].label, "18:00", "小时标签应按面板时区 UTC+8 显示");
+        assert_eq!(slots[24].tooltip_label, "12/13 18:00", "小时悬浮标题应包含日期与整点");
+    }
+
+    #[test]
+    fn build_timeline_slots_skips_delta_across_missing_slot() {
+        let hour = 3_600_000i64;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-13T10:30:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let anchor = (now / hour) * hour;
+        let samples = vec![
+            crate::models::UsageSample {
+                recorded_at: anchor - 2 * hour,
+                used_bytes: 100,
+                quota_bytes: Some(1000),
+                period: "2026-12".into(),
+            },
+            crate::models::UsageSample {
+                recorded_at: anchor,
+                used_bytes: 400,
+                quota_bytes: Some(1000),
+                period: "2026-12".into(),
+            },
+        ];
+        let slots = build_timeline_slots(&samples, true, now, 480);
+        assert_eq!(slots[23].used_bytes, None);
+        assert_eq!(slots[24].used_bytes, Some(400));
+        assert_eq!(slots[24].delta_bytes, None, "中间缺采样时不得把多小时差值归入单槽");
     }
 
     #[test]
@@ -388,6 +429,7 @@ mod tests {
         assert_eq!(slots.len(), 31, "日图应固定 31 个槽位");
         let last = slots.last().unwrap();
         assert_eq!(last.label, "12/13", "最后一个槽位应是北京时间 12/13");
+        assert_eq!(last.tooltip_label, "2026/12/13", "日图悬浮标题应含完整年月日");
         assert_eq!(last.used_bytes, Some(10_000), "北京时间日采样应落进 12/13 槽位");
     }
 

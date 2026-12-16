@@ -40,6 +40,7 @@ class StubNode {
   selected = false
   disabled = false
   type = ''
+  listeners: Record<string, ((event: Event) => void)[]> = {}
 
   constructor(tagName: string) {
     this.tagName = tagName.toUpperCase()
@@ -78,9 +79,19 @@ class StubNode {
     return value === undefined ? null : String(value)
   }
 
-  addEventListener(): void {}
+  addEventListener(type: string, listener: (event: Event) => void): void {
+    ;(this.listeners[type] ??= []).push(listener)
+  }
 
-  removeEventListener(): void {}
+  removeEventListener(type: string, listener: (event: Event) => void): void {
+    const list = this.listeners[type]
+    if (!list) return
+    this.listeners[type] = list.filter((fn) => fn !== listener)
+  }
+
+  click(): void {
+    for (const fn of this.listeners.click ?? []) fn({ target: this } as unknown as Event)
+  }
 
   querySelector(): StubNode | null {
     return null
@@ -251,10 +262,7 @@ function aliyunAccount(): AccountOverview {
       },
     ],
     tags: [
-      { text: '告警 1 项', tone: 'info', tip: '达到阈值时发送通知' },
-      { text: '超限停机 1 项', tone: 'danger', tip: '达到阈值时自动停止实例' },
       { text: '保活 1 台', tone: 'info', tip: '抢占式实例被回收后自动拉起' },
-      { text: '定时 1 台', tone: 'neutral', tip: '按计划自动开关机' },
     ],
     quotas: [
       {
@@ -332,8 +340,6 @@ function awsAccount(): AccountOverview {
       },
     ],
     tags: [
-      { text: '告警 1 项', tone: 'info', tip: '达到阈值时发送通知' },
-      { text: '超限停机 1 项', tone: 'danger', tip: '达到阈值时自动停止实例' },
       { text: 'DDNS 1 项', tone: 'info', tip: '运行中自动同步到 Cloudflare A / AAAA 记录' },
     ],
     quotas: [
@@ -457,16 +463,17 @@ test('AWS 卡片有电源按钮，但没有余额 / 定时 / 保活', () => {
   }
 })
 
-test('阿里云卡片渲染余额与电源操作', () => {
+test('阿里云卡片渲染余额与电源操作且不显示抢占式标签', () => {
   const card = accountCard(aliyunAccount(), noopHandlers) as unknown as StubNode
   const text = card.deepText
 
   assert.equal(card.querySelectorAll('[data-cap="balance"]').length, 1, '应渲染余额条')
   const stopBtn = card.querySelectorAll('button').find((b) => b.getAttribute('data-action') === 'stop')
   assert.ok(stopBtn, '阿里云卡片应有停止按钮')
-  for (const required of ['账户余额', '¥100.00', '抢占式', '中国香港']) {
+  for (const required of ['账户余额', '¥100.00', '中国香港']) {
     assert.ok(text.includes(required), `阿里云卡片缺少「${required}」`)
   }
+  assert.ok(!text.includes('抢占式'), '卡片不得显示「抢占式」标签')
 })
 
 test('入/出向拆分只对支持的厂商显示', () => {
@@ -521,7 +528,7 @@ test('光帆停机时提示开机后会换 IPv4', () => {
   assert.ok(!text.includes('新的 IPv6'), 'IPv6 是固定的，不要说它也会变')
 })
 
-test('光帆运行时显示固定 IPv6 且不做换 IP 提示', () => {
+test('双栈地址按 IPv4 在上 IPv6 在下展示，无固定标签且各自独立切换显隐', () => {
   const account = awsAccount()
   account.instances = [
     {
@@ -529,12 +536,39 @@ test('光帆运行时显示固定 IPv6 且不做换 IP 提示', () => {
       status: 'running',
       status_label: '运行中',
       public_ip: '54.0.0.9',
+      public_ip_masked: '54.0.*.*',
       public_ipv6: '2600:1f18::9',
+      public_ipv6_masked: '2600:1f18:*',
     },
   ]
-  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
-  assert.ok(text.includes('v6 固定'), 'IPv6 应标注为固定')
+  const card = accountCard(account, noopHandlers) as unknown as StubNode
+  const text = card.deepText
+  assert.ok(!text.includes('v6 固定'), '不再显示 v6 固定标签')
+  assert.ok(!text.includes('v4 固定'), '不再显示 v4 固定标签')
   assert.ok(!text.includes('新的 IPv4'), '运行时不该提示换 IP')
+
+  const rows = card.querySelectorAll('.account-address__row')
+  assert.equal(rows.length, 2, '双栈实例应分两行展示 IPv4 和 IPv6')
+  const [v4Row, v6Row] = rows
+  const v4Value = v4Row!.querySelectorAll('[data-ip-version="v4"]')[0]!
+  const v6Value = v6Row!.querySelectorAll('[data-ip-version="v6"]')[0]!
+  const v4Toggle = v4Row!.querySelectorAll('[data-ip-toggle="v4"]')[0]!
+  const v6Toggle = v6Row!.querySelectorAll('[data-ip-toggle="v6"]')[0]!
+  assert.ok(v4Value && v6Value && v4Toggle && v6Toggle, '每行 IP 右侧应有独立小眼睛按钮')
+
+  assert.equal(v4Value.textContent, '54.0.*.*', 'IPv4 默认遮盖')
+  assert.equal(v6Value.textContent, '2600:1f18:*', 'IPv6 默认遮盖')
+
+  v4Toggle.click()
+  assert.equal(v4Value.textContent, '54.0.0.9', '点击 IPv4 小眼睛应显示完整 IPv4')
+  assert.equal(v6Value.textContent, '2600:1f18:*', 'IPv6 应保持遮盖不受影响')
+
+  v6Toggle.click()
+  assert.equal(v6Value.textContent, '2600:1f18::9', '点击 IPv6 小眼睛应显示完整 IPv6')
+
+  v4Toggle.click()
+  assert.equal(v4Value.textContent, '54.0.*.*', '再次点击 IPv4 小眼睛应重新遮盖')
+  assert.equal(v6Value.textContent, '2600:1f18::9', 'IPv6 仍保持展开')
 })
 
 /**
@@ -649,13 +683,14 @@ test('换 IP 按钮只出现在支持该能力且未绑定静态 IP 的实例', 
   assert.ok(!aliyun.deepText.includes('换 IP'), '阿里云不支持换 IP，不得渲染按钮')
 })
 
-test('策略标签按后端的色阶渲染', () => {
+test('策略标签按后端的色阶渲染且不包含已移除的冗余徽标', () => {
   const account = awsAccount()
   const card = accountCard(account, noopHandlers) as unknown as StubNode
   const text = card.deepText
-  assert.ok(text.includes('告警 1 项'))
-  assert.ok(text.includes('超限停机 1 项'))
   assert.ok(text.includes('DDNS 1 项'))
+  assert.ok(!text.includes('告警 1 项'))
+  assert.ok(!text.includes('超限停机 1 项'))
+  assert.ok(!text.includes('抢占式'))
   assert.equal(
     card.querySelectorAll('[data-cap="tags"]').length,
     1,

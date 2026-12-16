@@ -122,15 +122,10 @@ impl ProviderId {
     /// * AWS 光帆（实例级）：直接以 `instance_key` 为主体。
     pub fn instance_quota_subject(self, instance_key: &str, region: &str) -> (QuotaScope, String) {
         match self {
-            ProviderId::AliyunCdt => {
-                let r = region.trim().to_ascii_lowercase();
-                let pool = if r.starts_with("cn-") && r != "cn-hongkong" {
-                    "domestic"
-                } else {
-                    "overseas"
-                };
-                (QuotaScope::Account, pool.to_string())
-            }
+            ProviderId::AliyunCdt => (
+                QuotaScope::Account,
+                aliyun::pool_for_region(region).to_string(),
+            ),
             ProviderId::AwsLightsail => (QuotaScope::Instance, instance_key.to_string()),
         }
     }

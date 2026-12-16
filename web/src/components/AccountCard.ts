@@ -2,7 +2,7 @@
  * 实例卡片（能力驱动 + 完整对齐 CDT-Monitor 4 段式玻璃卡结构）
  * ============================================================================
  *   ┌ 头部：状态图标 · 名称 / 厂商·地域 / 公网 IP（遮盖+复制） · 状态胶囊 / 余额 / 额度 ┐
- *   ├ 标签：策略胶囊（保活 / 定时 / 抢占式 / 静态 IP / 异常提示）                      ┤
+ *   ├ 标签：策略胶囊（保活 / 定时 / 静态 IP / 异常提示）                               ┤
  *   ├ 流量：大号用量 + 历史图标 · 进度条 + 阈值刻度 · 百分比 / 阈值 / 入出向 / DDNS     ┤
  *   └ 底部：最近同步时间 · 设置 / 刷新 / 换 IP（支持时） / 开机·关机                     ┘
  *
@@ -203,9 +203,6 @@ function tagsRow(account: AccountOverview): HTMLElement | null {
       const sched = schedulePill(primary)
       if (sched) pills.push(sched)
     }
-    if (can(caps, 'spot_keep_alive') && primary.spot) {
-      pills.push(el('span', { class: 'strategy-pill strategy-pill--neutral', text: '抢占式' }))
-    }
     if (primary.static_ip) {
       pills.push(
         el('span', {
@@ -236,14 +233,13 @@ function quotaSection(account: AccountOverview): HTMLElement {
   if (quotas.length === 0) {
     return el('div', { class: 'empty-hint' }, el('p', { text: '等待流量同步' }))
   }
-  const showPoolHead = quotas.length > 1
   return el(
     'section',
     { class: 'quota-section' },
     el(
       'div',
       { class: 'quota-list' },
-      ...quotas.map((quota) => quotaRow(account, quota, showPoolHead)),
+      ...quotas.map((quota) => quotaRow(account, quota)),
       account.monitored_pool
         ? el('small', {
             class: 'text-muted',
@@ -255,11 +251,7 @@ function quotaSection(account: AccountOverview): HTMLElement {
   )
 }
 
-function quotaRow(
-  account: AccountOverview,
-  quota: QuotaInfo,
-  showPoolHead: boolean,
-): HTMLElement {
+function quotaRow(account: AccountOverview, quota: QuotaInfo): HTMLElement {
   const caps = account.capabilities
   const fillTone =
     quota.tone === 'danger' ? 'danger' : quota.tone === 'warn' ? 'warning' : ''
@@ -298,7 +290,12 @@ function quotaRow(
       'data-tip': '历史流量',
       on: {
         click: () =>
-          openHistory({ accountId: account.id, scope: quota.scope, subject: quota.subject }),
+          openHistory({
+            accountId: account.id,
+            scope: quota.scope,
+            subject: quota.subject,
+            title: account.name,
+          }),
         pointerenter: () => preloadHistoryChart(),
         focus: () => preloadHistoryChart(),
       },
@@ -385,15 +382,7 @@ function quotaRow(
 
   return el(
     'div',
-    { class: showPoolHead ? 'quota-row quota-row--pooled' : 'quota-row' },
-    showPoolHead
-      ? el(
-          'div',
-          { class: 'quota-head' },
-          el('span', { class: 'quota-label', text: quota.label }),
-          el('span', { class: 'quota-period', text: quota.period }),
-        )
-      : null,
+    { class: 'quota-row' },
     headline,
     bar,
     el('div', { class: 'progress-meta' }, ...details),
@@ -410,10 +399,10 @@ function isInstanceThresholdBlocked(account: AccountOverview, instanceKey: strin
 
 function addressLine(instance: InstanceInfo): HTMLElement | null {
   const addresses = [
-    { label: 'v4', full: instance.public_ip, masked: instance.public_ip_masked, fixed: false },
-    { label: 'v6', full: instance.public_ipv6, masked: instance.public_ipv6_masked, fixed: true },
+    { version: 'v4' as const, full: instance.public_ip, masked: instance.public_ip_masked },
+    { version: 'v6' as const, full: instance.public_ipv6, masked: instance.public_ipv6_masked },
   ].filter(
-    (item): item is { label: string; full: string; masked: string | null; fixed: boolean } =>
+    (item): item is { version: 'v4' | 'v6'; full: string; masked: string | null } =>
       item.full !== null,
   )
 
@@ -422,50 +411,45 @@ function addressLine(instance: InstanceInfo): HTMLElement | null {
     return el('div', { class: 'account-address account-address--empty', text: '未分配公网地址' })
   }
 
-  let visible = false
-  const buttons = addresses.map((address) =>
-    el('button', {
+  const rows = addresses.map((address) => {
+    let visible = false
+    const protocol = address.version === 'v4' ? 'IPv4' : 'IPv6'
+    const valueBtn = el('button', {
       class: 'account-address__value',
       type: 'button',
       'data-cap': 'address',
+      'data-ip-version': address.version,
       'data-tip': '复制完整 IP',
-      'aria-label': `复制完整 IPv${address.label.slice(1)} 地址`,
-      on: { click: () => void copyText(address.full, '已复制公网 IP') },
-    }),
-  )
+      'aria-label': `复制完整 ${protocol} 地址`,
+      on: { click: () => void copyText(address.full, `已复制公网 ${protocol}`) },
+    })
 
-  const toggleBtn = el('button', {
-    class: 'account-address__toggle',
-    type: 'button',
-    on: {
-      click: () => {
-        visible = !visible
-        paint()
+    const toggleBtn = el('button', {
+      class: 'account-address__toggle',
+      type: 'button',
+      'data-ip-toggle': address.version,
+      on: {
+        click: () => {
+          visible = !visible
+          paint()
+        },
       },
-    },
+    })
+
+    const paint = (): void => {
+      valueBtn.textContent = visible ? address.full : (address.masked ?? address.full)
+      const label = visible ? `隐藏完整 ${protocol}` : `查看完整 ${protocol}`
+      toggleBtn.setAttribute('aria-label', label)
+      toggleBtn.setAttribute('aria-pressed', String(visible))
+      toggleBtn.setAttribute('data-tip', label)
+      toggleBtn.replaceChildren(iconSvg(visible ? icons.eyeOff : icons.eye, 13))
+    }
+    paint()
+
+    return el('div', { class: 'account-address__row' }, valueBtn, toggleBtn)
   })
 
-  const paint = (): void => {
-    buttons.forEach((node, index) => {
-      const address = addresses[index]!
-      node.textContent = visible ? address.full : (address.masked ?? address.full)
-    })
-    const label = visible ? '隐藏完整 IP' : '查看完整 IP'
-    toggleBtn.setAttribute('aria-label', label)
-    toggleBtn.setAttribute('data-tip', label)
-    toggleBtn.replaceChildren(iconSvg(visible ? icons.eyeOff : icons.eye, 13))
-  }
-  paint()
-
-  return el(
-    'div',
-    { class: 'account-address' },
-    ...buttons,
-    addresses.some((address) => address.fixed)
-      ? el('span', { class: 'instance-address__tag', text: 'v6 固定' })
-      : null,
-    toggleBtn,
-  )
+  return el('div', { class: 'account-address' }, ...rows)
 }
 
 async function copyText(text: string, successMessage: string): Promise<void> {

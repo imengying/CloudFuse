@@ -230,6 +230,14 @@ pub(super) async fn handle_update_account(
     let now = now_ms();
 
     let mut writes = app.db.writes()?;
+    if config_changed
+        && let Ok(parsed) = provider::ProviderConfig::parse(provider, &config)
+    {
+        let (scope, subject, _, _) = parsed.primary_target();
+        if scope == QuotaScope::Account {
+            writes.prune_account_pool(id, &subject)?;
+        }
+    }
     if let Err(resp) = apply_inline_account_extras(
         &mut writes,
         id,

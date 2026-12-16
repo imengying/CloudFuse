@@ -1,10 +1,15 @@
 import { fileURLToPath, URL } from 'node:url'
 import { readFileSync } from 'node:fs'
-import { stripTypeScriptTypes } from 'node:module'
-import { defineConfig } from 'vite'
+import { defineConfig, transformWithOxc } from 'vite'
 
 const themeInitPath = fileURLToPath(new URL('./src/theme-init.ts', import.meta.url))
-const themeScript = () => stripTypeScriptTypes(readFileSync(themeInitPath, 'utf8'))
+const themeScript = async (): Promise<string> => {
+  const { code } = await transformWithOxc(readFileSync(themeInitPath, 'utf8'), themeInitPath, {
+    lang: 'ts',
+    sourcemap: false,
+  })
+  return code
+}
 
 /**
  * 前端构建配置（纯 TypeScript，无框架）。
@@ -23,13 +28,17 @@ export default defineConfig({
   plugins: [{
     name: 'theme-init',
     configureServer(server) {
-      server.middlewares.use('/theme-init.js', (_request, response) => {
-        response.setHeader('Content-Type', 'text/javascript; charset=utf-8')
-        response.end(themeScript())
+      server.middlewares.use('/theme-init.js', (_request, response, next) => {
+        void themeScript()
+          .then((code) => {
+            response.setHeader('Content-Type', 'text/javascript; charset=utf-8')
+            response.end(code)
+          })
+          .catch(next)
       })
     },
-    generateBundle() {
-      this.emitFile({ type: 'asset', fileName: 'theme-init.js', source: themeScript() })
+    async generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'theme-init.js', source: await themeScript() })
     },
     transformIndexHtml: {
       order: 'post',
@@ -47,12 +56,17 @@ export default defineConfig({
     target: 'es2022',
     rollupOptions: {
       output: {
-        // ECharts 单独分包，避免主 chunk 过大
+        // ECharts 入口与依赖合并为单一异步 chunk，避免重复产出 0.1 kB 壳文件
         manualChunks(id) {
-          if (id.includes('node_modules/echarts') || id.includes('node_modules/zrender')) {
+          const normalized = id.replace(/\\/g, '/')
+          if (
+            normalized.includes('node_modules/echarts') ||
+            normalized.includes('node_modules/zrender') ||
+            normalized.endsWith('/src/lib/echarts.ts')
+          ) {
             return 'echarts'
           }
-          if (id.includes('node_modules/lucide')) {
+          if (normalized.includes('node_modules/lucide')) {
             return 'icons'
           }
           return undefined

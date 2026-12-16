@@ -1497,51 +1497,60 @@ test('DDNS：自定义记录名同样生效', async () => {
 // 4. 阿里云 CDT
 // ===========================================================================
 
-test('阿里云：两个配额池 + 余额 + 实例', async () => {
+test('阿里云：只采集当前地域所属配额池 + 余额 + 实例', async () => {
   resetState()
   state.cdtDomesticGb = 1
   state.cdtOverseasGb = 50
   state.balance = 66.6
 
-  const accountId = await createAccount({
+  const hkAccountId = await createAccount({
     provider: 'aliyun_cdt',
-    name: '阿里云测试',
+    name: '阿里云香港测试',
     credentials: { access_key_id: 'LTAI-test-t1', access_key_secret: 'secret' },
     config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
     enabled: true,
   })
-  await refreshAccount(accountId)
+  await refreshAccount(hkAccountId)
+
+  const hzAccountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '阿里云杭州测试',
+    credentials: { access_key_id: 'LTAI-test-t1-hz', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hangzhou', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+  await refreshAccount(hzAccountId)
 
   const overview = await json<{
     accounts: {
       id: number
+      balance: { amount: number; currency: string | null; display: string } | null
       quotas: { subject: string; used_bytes: number; quota_bytes: number | null; scope: string }[]
       instances: { key: string; public_ip: string | null; spot?: boolean; schedule?: unknown }[]
     }[]
   }>(await call('/api/v1/overview'))
 
-  const account = overview.accounts.find((item) => item.id === accountId)
-  assert.ok(account)
-  assert.equal(account.quotas.length, 2, '阿里云产出内地 / 非内地两个主体')
-  const domestic = account.quotas.find((quota) => quota.subject === 'domestic')
-  const overseas = account.quotas.find((quota) => quota.subject === 'overseas')
-  assert.equal(domestic?.used_bytes, 1_000_000_000)
-  assert.equal(domestic?.quota_bytes, 20_000_000_000, '内地额度 20 GB')
-  assert.equal(overseas?.used_bytes, 50_000_000_000)
-  assert.equal(overseas?.quota_bytes, 200_000_000_000, '非内地额度 200 GB')
+  const hk = overview.accounts.find((item) => item.id === hkAccountId)
+  assert.ok(hk)
+  assert.equal(hk.quotas.length, 1, '香港地域只应展示所属非中国内地流量池')
+  assert.equal(hk.quotas[0]?.subject, 'overseas')
+  assert.equal(hk.quotas[0]?.used_bytes, 50_000_000_000)
+  assert.equal(hk.quotas[0]?.quota_bytes, 200_000_000_000, '非内地额度 200 GB')
   // 阿里云实例带电源相关字段
-  assert.equal(account.instances[0]?.key, 'i-fixture')
-  assert.ok(account.instances[0]?.schedule, '阿里云应下发定时配置')
-
+  assert.equal(hk.instances[0]?.key, 'i-fixture')
+  assert.ok(hk.instances[0]?.schedule, '阿里云应下发定时配置')
   // 余额必须真正落库并下发（而不是永远为 null）
-  const withBalance = await json<{
-    accounts: { id: number; balance: { amount: number; currency: string | null; display: string } | null }[]
-  }>(await call('/api/v1/overview'))
-  const balance = withBalance.accounts.find((item) => item.id === accountId)?.balance
-  assert.ok(balance, '阿里云应下发余额')
-  assert.equal(balance.amount, 66.6)
-  assert.equal(balance.currency, 'CNY')
-  assert.equal(balance.display, '¥66.60')
+  assert.ok(hk.balance, '阿里云应下发余额')
+  assert.equal(hk.balance.amount, 66.6)
+  assert.equal(hk.balance.currency, 'CNY')
+  assert.equal(hk.balance.display, '¥66.60')
+
+  const hz = overview.accounts.find((item) => item.id === hzAccountId)
+  assert.ok(hz)
+  assert.equal(hz.quotas.length, 1, '内地地域只应展示所属中国内地流量池')
+  assert.equal(hz.quotas[0]?.subject, 'domestic')
+  assert.equal(hz.quotas[0]?.used_bytes, 1_000_000_000)
+  assert.equal(hz.quotas[0]?.quota_bytes, 20_000_000_000, '内地额度 20 GB')
 })
 
 test('AWS：不下发余额字段', async () => {
@@ -1562,7 +1571,7 @@ test('阿里云：阈值触发后停机并通知（恰好一次）', async () =>
     provider: 'aliyun_cdt',
     name: '阿里云熔断',
     credentials: { access_key_id: 'LTAI-test-t2', access_key_secret: 'secret' },
-    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    config: { site: 'china', region_id: 'cn-hangzhou', instance_id: 'i-fixture' },
     enabled: true,
   })
 
@@ -1607,7 +1616,7 @@ test('阿里云：阈值触发后停机并通知（恰好一次）', async () =>
 
 test('阿里云：采集失败不写 0，而是标记 stale', async () => {
   resetState()
-  state.cdtDomesticGb = 5
+  state.cdtOverseasGb = 5
   const accountId = await createAccount({
     provider: 'aliyun_cdt',
     name: '阿里云失败',
@@ -1622,7 +1631,7 @@ test('阿里云：采集失败不写 0，而是标记 stale', async () => {
   )
   const beforeUsed = before.accounts
     .find((item) => item.id === accountId)
-    ?.quotas.find((quota) => quota.subject === 'domestic')?.used_bytes
+    ?.quotas.find((quota) => quota.subject === 'overseas')?.used_bytes
   assert.equal(beforeUsed, 5_000_000_000)
 
   // 让 CDT 失败
@@ -1634,7 +1643,7 @@ test('阿里云：采集失败不写 0，而是标记 stale', async () => {
   )
   const quota = after.accounts
     .find((item) => item.id === accountId)
-    ?.quotas.find((entry) => entry.subject === 'domestic')
+    ?.quotas.find((entry) => entry.subject === 'overseas')
   assert.ok(quota)
   assert.equal(quota.used_bytes, beforeUsed, '采集失败必须保留上次数值，不能写成 0')
   assert.equal(quota.sample_status, 'stale', '应标记为过期')
@@ -2380,10 +2389,10 @@ test('概览下发策略标签', async () => {
     accounts: { id: number; tags: { text: string; tone: string }[] }[]
   }>(await call('/api/v1/overview'))
   tags = overview.accounts.find((item) => item.id === accountId)?.tags ?? []
-  assert.ok(tags.some((tag) => tag.text === '告警 1 项'), `应统计告警项：${JSON.stringify(tags)}`)
+  assert.ok(!tags.some((tag) => tag.text.startsWith('告警 ')), `不应下发告警数量标签：${JSON.stringify(tags)}`)
   assert.ok(
-    tags.some((tag) => tag.text === '超限停机 1 项'),
-    `应统计超限停机项：${JSON.stringify(tags)}`,
+    !tags.some((tag) => tag.text.startsWith('超限停机 ')),
+    `不应下发超限停机数量标签：${JSON.stringify(tags)}`,
   )
   assert.ok(!tags.some((tag) => tag.text === '未设阈值'), '设了阈值后不该再提示未设')
 })

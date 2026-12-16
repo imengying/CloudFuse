@@ -109,7 +109,7 @@ impl MasterKey {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(CryptoError::InvalidMasterKey(
-                "环境变量 MASTER_KEY 为空；请用 `wrangler secret put MASTER_KEY` 配置".to_string(),
+                "环境变量 MASTER_KEY 为空；请在 Cloudflare 控制台 Settings → Variables and Secrets 中添加 Secret（或执行 `wrangler secret put MASTER_KEY`）".to_string(),
             ));
         }
 
@@ -164,7 +164,7 @@ impl MasterKey {
         match raw {
             Some(value) => Self::parse(&value),
             None => Err(CryptoError::InvalidMasterKey(
-                "未绑定 MASTER_KEY；请执行 `wrangler secret put MASTER_KEY`".to_string(),
+                "尚未配置 MASTER_KEY；请前往 Cloudflare 控制台 Settings → Variables and Secrets 添加 MASTER_KEY / ADMIN_USERNAME / ADMIN_PASSWORD（类型为 Secret）".to_string(),
             )),
         }
     }

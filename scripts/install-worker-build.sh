@@ -10,7 +10,8 @@ tool_root="$ROOT/.tools/worker-build"
 export PATH="$tool_root/bin:$PATH"
 lock_file="$ROOT/scripts/worker-build.Cargo.lock"
 lock_hash="$(node scripts/hash-file.ts "$lock_file")"
-stamp="$tool_version:$source_sha256:$lock_hash"
+profile_stamp="opt0-dbg0"
+stamp="$tool_version:$source_sha256:$lock_hash:$profile_stamp"
 if [ -f "$tool_root/lock-stamp" ] && [ "$(cat "$tool_root/lock-stamp")" = "$stamp" ] &&
    [ "$("$tool_root/bin/worker-build" --version 2>/dev/null || true)" = "$tool_version" ]; then
   exit 0
@@ -29,12 +30,20 @@ fi
 tar -xzf "$tool_source/source.crate" -C "$tool_source"
 cp "$lock_file" "$tool_source/worker-build-$tool_version/Cargo.lock"
 
-# worker-build 的 native-tls 依赖 OpenSSL；与 Cloudflare Linux 构建镜像兼容。
-if [ -d /usr/include/openssl ]; then
+# worker-build 的 native-tls 依赖 OpenSSL；仅在 Debian/Ubuntu 多架构路径存在时显式注入，
+# 兼容 Cloudflare Linux 构建镜像与 Arch/Fedora 等本地发行版。
+if [ -d /usr/include/openssl ] && [ -d /usr/lib/x86_64-linux-gnu ]; then
   export OPENSSL_INCLUDE_DIR="${OPENSSL_INCLUDE_DIR:-/usr/include}"
   export OPENSSL_LIB_DIR="${OPENSSL_LIB_DIR:-/usr/lib/x86_64-linux-gnu}"
 fi
 export CARGO_TARGET_DIR="$ROOT/target/worker-build"
-cargo install --path "$tool_source/worker-build-$tool_version" --bin worker-build \
-  --root "$tool_root" --locked --force
+# worker-build 是编排型 CLI（绝大部分时间都在等待 cargo / wasm-opt / esbuild），
+# 关闭编译优化与调试符号可大幅缩短 Workers Builds 首次编译耗时。
+# 进入临时目录执行，避免触发项目根 rust-toolchain.toml 的隐式覆盖告警。
+(
+  cd "$tool_source/worker-build-$tool_version"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL=0 \
+  CARGO_PROFILE_RELEASE_DEBUG=0 \
+  cargo install --path . --bin worker-build --root "$tool_root" --locked --force
+)
 printf '%s\n' "$stamp" > "$tool_root/lock-stamp"
