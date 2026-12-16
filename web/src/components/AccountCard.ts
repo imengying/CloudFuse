@@ -1,8 +1,8 @@
 /**
  * 实例卡片（能力驱动 + 完整对齐 CDT-Monitor 4 段式玻璃卡结构）
  * ============================================================================
- *   ┌ 头部：状态图标 · 名称 / 厂商·地域 / 公网 IP（遮盖+复制） · 状态胶囊 / 余额 / 额度 ┐
- *   ├ 标签：策略胶囊（保活 / 定时 / 静态 IP / 异常提示）                               ┤
+ *   ┌ 头部：左（图标+名称/地域 · 图标下方公网 IP） · 右（状态胶囊 / 余额·额度 / 定时） ┐
+ *   ├ 标签：策略胶囊（静态 IP / DDNS / 异常提示）                                      ┤
  *   ├ 流量：大号用量 + 历史图标 · 进度条 + 阈值刻度 · 百分比 / 阈值 / 入出向 / DDNS     ┤
  *   └ 底部：最近同步时间 · 设置 / 刷新 / 换 IP（支持时） / 开机·关机                     ┘
  *
@@ -107,20 +107,29 @@ function header(account: AccountOverview): HTMLElement {
   }
 
   const regionLabel = account.region_name || primary?.region_name || primary?.region || ''
+  const sched = primary && can(caps, 'scheduled_power') ? schedulePill(primary) : null
 
   return el(
     'header',
     { class: 'account-card__header' },
     el(
       'div',
-      { class: `status-icon ${tone}`, 'data-tip': account.provider_name },
-      iconSvg(icons.server, 20),
-    ),
-    el(
-      'div',
-      { class: 'account-title' },
-      el('h3', { text: account.name }),
-      regionLabel ? el('span', { text: regionLabel }) : null,
+      { class: 'account-card__main' },
+      el(
+        'div',
+        { class: 'account-card__identity' },
+        el(
+          'div',
+          { class: `status-icon ${tone}`, 'data-tip': account.provider_name },
+          iconSvg(icons.server, 20),
+        ),
+        el(
+          'div',
+          { class: 'account-title' },
+          el('h3', { text: account.name }),
+          regionLabel ? el('span', { text: regionLabel }) : null,
+        ),
+      ),
       primary ? addressLine(primary) : null,
     ),
     el(
@@ -128,6 +137,7 @@ function header(account: AccountOverview): HTMLElement {
       { class: 'account-card__side' },
       el('div', { class: `status-pill ${tone}` }, el('i', {}), el('span', { text: label })),
       hasBilling ? billing : null,
+      sched,
     ),
   )
 }
@@ -141,6 +151,7 @@ function schedulePill(instance: InstanceInfo): HTMLElement | null {
     if (start && stop) {
       return el('span', {
         class: 'strategy-pill strategy-pill--neutral',
+        'data-cap': 'schedule',
         'data-tip': `开机 ${start} · 关机 ${stop}`,
         text: 'Cron 启停',
       })
@@ -148,6 +159,7 @@ function schedulePill(instance: InstanceInfo): HTMLElement | null {
     if (start) {
       return el('span', {
         class: 'strategy-pill strategy-pill--neutral',
+        'data-cap': 'schedule',
         'data-tip': `开机 ${start}`,
         text: 'Cron 开机',
       })
@@ -155,6 +167,7 @@ function schedulePill(instance: InstanceInfo): HTMLElement | null {
     if (stop) {
       return el('span', {
         class: 'strategy-pill strategy-pill--neutral',
+        'data-cap': 'schedule',
         'data-tip': `关机 ${stop}`,
         text: 'Cron 关机',
       })
@@ -166,6 +179,7 @@ function schedulePill(instance: InstanceInfo): HTMLElement | null {
   if (start && stop) {
     return el('span', {
       class: 'strategy-pill strategy-pill--neutral',
+      'data-cap': 'schedule',
       'data-tip': `每日 ${start} 开机 · ${stop} 关机`,
       text: `定时 ${start}-${stop}`,
     })
@@ -173,6 +187,7 @@ function schedulePill(instance: InstanceInfo): HTMLElement | null {
   if (start) {
     return el('span', {
       class: 'strategy-pill strategy-pill--neutral',
+      'data-cap': 'schedule',
       'data-tip': `每日 ${start} 开机`,
       text: `定时开 ${start}`,
     })
@@ -180,6 +195,7 @@ function schedulePill(instance: InstanceInfo): HTMLElement | null {
   if (stop) {
     return el('span', {
       class: 'strategy-pill strategy-pill--neutral',
+      'data-cap': 'schedule',
       'data-tip': `每日 ${stop} 关机`,
       text: `定时关 ${stop}`,
     })
@@ -199,10 +215,6 @@ function tagsRow(account: AccountOverview): HTMLElement | null {
   )
 
   if (primary) {
-    if (can(caps, 'scheduled_power')) {
-      const sched = schedulePill(primary)
-      if (sched) pills.push(sched)
-    }
     if (primary.static_ip) {
       pills.push(
         el('span', {

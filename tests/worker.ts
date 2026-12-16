@@ -360,43 +360,53 @@ const mf = testWorker({
         state.metricCalls += 1
         const body = (await request.json()) as {
           metricName: string
+          period: number
           startTime: number
           endTime: number
         }
-        // 起点必须对齐到 UTC 零点（否则跨日的桶会被切碎）
-        assert.equal(body.startTime % 86_400, 0, 'startTime 必须对齐到 UTC 零点')
-        // 终点**不再**向下截断到整点：日账本是覆盖写，把当前未走完的
-        // 小时算进来能避免突发流量延迟近 1 小时才反映到界面上。
+        assert.ok(
+          body.period === 86_400 || body.period === 3_600,
+          `period 只能是天粒度 86400 或小时粒度 3600，实际 ${body.period}`,
+        )
         const nowSecs = Math.floor(Date.now() / 1000)
         assert.ok(
           body.endTime >= nowSecs - 5 && body.endTime <= nowSecs + 5,
           `endTime 应为当前时刻，实际偏差 ${body.endTime - nowSecs} 秒`,
         )
-        // 起点：日常巡检回溯 7 天；账本没覆盖月初时拉整月（最多 31 天）。
-        // 无论哪种都不该早于账期首日。
-        const todayStart = Math.floor(nowSecs / 86_400) * 86_400
-        const sevenDaysBack = todayStart - 7 * 24 * 3600
         const monthStart = Date.UTC(
           new Date(nowSecs * 1000).getUTCFullYear(),
           new Date(nowSecs * 1000).getUTCMonth(),
           1,
         ) / 1000
-        assert.ok(
-          body.startTime === sevenDaysBack || body.startTime === monthStart,
-          `startTime 应为 7 天前或账期首日，实际 ${body.startTime}`,
-        )
-        assert.ok(body.startTime >= monthStart, '起点不得早于账期首日')
-        // 单次请求上限 1440 个小时点
-        assert.ok(
-          (body.endTime - body.startTime) / 3600 <= 1440,
-          `窗口不应超过 1440 个小时点，实际 ${(body.endTime - body.startTime) / 3600}`,
-        )
+
+        if (body.period === 86_400) {
+          assert.equal(body.startTime, monthStart, '天粒度月度查询必须从本月 UTC 1 日 00:00 开始')
+        } else {
+          const currentHour = Math.floor(nowSecs / 3600) * 3600
+          const expectedStart = Math.max(monthStart, currentHour - 24 * 3600)
+          assert.equal(body.startTime % 3600, 0, '小时粒度查询起点必须对齐 UTC 整点')
+          assert.ok(
+            Math.abs(body.startTime - expectedStart) <= 3600,
+            `小时粒度查询只应拉取近 24 小时且不早于本月首日，期望 ${expectedStart}，实际 ${body.startTime}`,
+          )
+          assert.ok(body.startTime >= monthStart, '小时粒度起点不得早于本月首日')
+          assert.ok(
+            (body.endTime - body.startTime) / 3600 <= 25,
+            `小时窗口不应超过 25 小时，实际 ${(body.endTime - body.startTime) / 3600}`,
+          )
+        }
 
         if (state.missingOutbound && body.metricName === 'NetworkOut') {
           return Response.json({ metricName: body.metricName, metricData: [] })
         }
         const metricData = Object.entries(state.lightsailTraffic).flatMap(([day, traffic]) => {
           const bytes = body.metricName === 'NetworkIn' ? traffic.inBytes : traffic.outBytes
+          if (body.period === 86_400) {
+            const timestamp = Date.parse(`${day}T00:00:00Z`) / 1000
+            return timestamp >= body.startTime && timestamp < body.endTime
+              ? [{ timestamp, sum: bytes, unit: 'Bytes' }]
+              : []
+          }
           return metricSeries(day, bytes)
             .filter(({ timestamp }) => timestamp >= body.startTime && timestamp < body.endTime)
             .map((point) => ({ ...point, unit: 'Bytes' }))
@@ -793,8 +803,8 @@ test('AWS：添加账号并采集实例流量', async () => {
     ['us-east-1:GetInstance', 'us-east-1:GetInstance'],
     '首采和手动刷新各只应查询一次目标实例',
   )
-  // 创建账号时会做一次首采，手动刷新再采一次 → 每轮 2 个指标
-  assert.equal(state.metricCalls, 4, '每轮应分别调用 NetworkIn / NetworkOut')
+  // 首采和手动刷新各做一次天粒度月度拉取（In/Out）+ 近 24 小时回填（In/Out）→ 共 8 次
+  assert.equal(state.metricCalls, 8, '首采与手动刷新应并行拉取月度天粒度与近 24 小时小时粒度')
 
   const overview = await json<{
     accounts: {
@@ -1190,15 +1200,24 @@ test('AWS：STS 拒绝凭据时账号标记为不可用', async () => {
  * 早先天桶按「账期首日」做锚点，整月所有采样都落在同一时间戳上互相覆盖，
  * 图表里永远只有一个点 —— 等于没有历史。
  */
-test('AWS：每日流量按天累积成多个点', async () => {
+test('AWS：首采自动按天回填本月日图、按小时回填近 24 小时图并保留上月库内历史', async () => {
   resetState()
   await clearAccounts()
   state.lightsailInstances = [
     { name: 'daily-1', bundleId: 'nano_3_0', state: 'running', region: 'us-east-1', ipv4: null },
   ]
-  state.lightsailTraffic = {
-    [sampleDay()]: { inBytes: 40_000_000_000, outBytes: 40_000_000_000 },
-  }
+  const now = new Date()
+  const firstDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+    .toISOString()
+    .slice(0, 10)
+  const today = now.toISOString().slice(0, 10)
+  state.lightsailTraffic =
+    firstDay === today
+      ? { [today]: { inBytes: 40_000_000_000, outBytes: 40_000_000_000 } }
+      : {
+          [firstDay]: { inBytes: 15_000_000_000, outBytes: 25_000_000_000 },
+          [today]: { inBytes: 20_000_000_000, outBytes: 20_000_000_000 },
+        }
 
   const accountId = await createAccount({
     provider: 'aws_lightsail',
@@ -1207,29 +1226,48 @@ test('AWS：每日流量按天累积成多个点', async () => {
     config: { region: 'us-east-1', instance_name: 'daily-1' },
     enabled: true,
   })
-  await refreshAccount(accountId)
 
-  // 第一次采集落在「昨天」这个桶
+  // 刚接入首采完成即可看到本月 1 号至今的完整日曲线 + 近 24 小时小时点
   const first = await history(accountId, 'us-east-1:daily-1')
-  assert.equal(first.daily.length, 1, '首采应只有一个日点')
-  const firstUsed = first.daily[0]!.used_bytes
-  assert.equal(firstUsed, 80_000_000_000)
+  const expectedDays = now.getUTCDate()
+  assert.equal(
+    first.daily.length,
+    expectedDays,
+    `首采应直接回填本月 1 号至今全部 ${expectedDays} 天，实际 ${first.daily.length}`,
+  )
+  assert.equal(first.daily[first.daily.length - 1]!.used_bytes, 80_000_000_000)
+  if (expectedDays > 1) {
+    assert.equal(first.daily[0]!.used_bytes, 40_000_000_000, '1 号累计应准确记录（不受 15 天小时窗口限制）')
+    assert.ok(
+      first.daily.every((point, idx) => idx === 0 || point.used_bytes >= first.daily[idx - 1]!.used_bytes),
+      `本月日曲线应单调累计：${JSON.stringify(first.daily.map((p) => p.used_bytes))}`,
+    )
+  }
+  assert.ok(first.hourly.length >= 1, '首采应同步回填近 24 小时小时点')
+  assert.equal(first.hourly[first.hourly.length - 1]!.used_bytes, 80_000_000_000)
 
-  // 把「昨天」的采样挪到两天前，模拟跨天：下一次采集应产生新点而非覆盖
+  // 模拟数据库里已有上月最后一天的历史：刷新本月不得抹掉上月记录，且无数据的更早日期保持留空
+  const prevMonthEndMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0)
+  const prevMonthKey = new Date(prevMonthEndMs).toISOString().slice(0, 7)
   await db
     .prepare(
-      "UPDATE usage_history SET recorded_at = recorded_at - ? WHERE account_id = ? AND bucket = 'day'",
+      `INSERT INTO usage_history
+         (account_id, scope, subject, bucket, recorded_at, period, used_bytes, quota_bytes)
+       VALUES (?, 'instance', 'us-east-1:daily-1', 'day', ?, ?, 123000000000, 1024000000000)`,
     )
-    .bind(86_400_000, accountId)
+    .bind(accountId, prevMonthEndMs, prevMonthKey)
     .run()
-  await refreshAccount(accountId)
 
+  await refreshAccount(accountId)
   const second = await history(accountId, 'us-east-1:daily-1')
-  assert.equal(second.daily.length, 2, '跨天必须产生新的日点，而不是覆盖旧的')
-  // 累积口径：后一个点不应小于前一个点
   assert.ok(
-    second.daily[1]!.used_bytes >= second.daily[0]!.used_bytes,
-    `日曲线应是累积值：${JSON.stringify(second.daily.map((p) => p.used_bytes))}`,
+    second.daily.some((point) => point.recorded_at === prevMonthEndMs && point.used_bytes === 123_000_000_000),
+    '数据库已保存的上月历史应继续保留展示',
+  )
+  assert.equal(
+    second.daily.length,
+    Math.min(31, expectedDays + 1),
+    '除数据库已存的上月点外，不应伪造更早的上月数据',
   )
 })
 
@@ -1897,6 +1935,15 @@ test('阿里云：抢占式保活会拉起被回收的实例', async () => {
   assert.ok(
     rows.results.some((row) => row.kind === 'spot_keep_alive'),
     `应记录保活事件，实际：${JSON.stringify(rows.results)}；powerCalls=${state.powerCalls}`,
+  )
+
+  const overview = await json<{ accounts: { id: number; tags: { text: string }[] }[] }>(
+    await call('/api/v1/overview'),
+  )
+  const tags = overview.accounts.find((item) => item.id === accountId)?.tags ?? []
+  assert.ok(
+    !tags.some((tag) => tag.text.includes('保活')),
+    `阿里云卡片不应下发保活标签：${JSON.stringify(tags)}`,
   )
 })
 

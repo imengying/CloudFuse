@@ -20,11 +20,14 @@
 //!   （AWS 官方 FAQ 明确：进出实例的数据都消耗 allowance）。
 //! * 统计窗口按 **UTC 自然月**。
 //!
-//! ## 幂等性：日账本而非游标
+//! ## 幂等性：按天拉整月 + 近 24 小时按需回填
 //!
-//! 首轮回扫本月，后续覆盖最近七个完整 UTC 日及今天，然后**覆盖写**
-//! `usage_ledger`。这一设计让重复轮询、队列重投、CloudWatch 迟到回填
-//! 都不会导致重复计量，跨月也无需任何特判。
+//! * **月度用量与 30 天图**：使用 `period = 86400`（天粒度）拉取本月 UTC 1 日至今
+//!   （单月最多 31 个点，不受高分辨率小时保留窗口限制），覆盖写入 `usage_ledger`
+//!   并同步回填本月每日累计值到 `usage_history (bucket = 'day')`。
+//! * **24 小时折线图**：仅在首次接入、手动刷新或小时历史存在断档时，并行使用
+//!   `period = 3600` 拉取近 24 小时（≤25 个点），反推逐小时累计值写入
+//!   `usage_history (bucket = 'hour')`。
 
 mod signing;
 use serde::{Deserialize, Serialize};
@@ -35,8 +38,8 @@ use signing::{hex_sha256, hmac_sha256};
 use worker::{Headers, Method, Request, RequestInit};
 
 use super::{
-    BillingPeriod, DiscoverOutcome, InstanceDescriptor, InstanceStatus, LedgerEntry, PowerAction,
-    ProviderError, QuotaScope, RotatedIp, UsageReading,
+    BillingPeriod, DiscoverOutcome, HourlyEntry, InstanceDescriptor, InstanceStatus, LedgerEntry,
+    PowerAction, ProviderError, QuotaScope, RotatedIp, UsageReading,
 };
 
 const SERVICE: &str = "lightsail";
@@ -71,22 +74,12 @@ pub const KNOWN_REGIONS: &[(&str, &str)] = &[
     ("ap-east-1", "亚太 · 香港 · 半额度 (ap-east-1)"),
     ("sa-east-1", "南美 · 圣保罗 · 半额度 (sa-east-1)"),
 ];
-/// `GetInstanceMetricData` 的桶粒度（秒）。AWS 原始发布粒度为 5 分钟，
-/// 请求 1 小时桶等价于把 5 分钟的 Sum 相加，不损失总量精度。
-const METRIC_PERIOD_SECS: i64 = 3600;
-/// 每轮回溯的小时数（7 个整日）。
-///
-/// 为什么不是 48 小时：早期只回溯「UTC 昨天 + 今天」两个整日，一旦某天
-/// 完全没采集（Worker 停机、Cron 没跑、队列积压），那天的账本就永久缺失，
-/// 当月总量偏小 → **熔断被推迟到真正超支之后才触发**，正是这个工具要防的事。
-///
-/// 7 天是覆盖面与成本的折中：一次 `GetInstanceMetricData` 就能返回这 168 个
-/// 小时点（AWS 单次上限 1440 个点），**不多花一次子请求**；而一周足够覆盖
-/// 任何一次计划外的长时间中断。
-///
-/// 注意：窗口内所有日期都会被重算并覆盖写。`upsert_ledger_day` 只写「确实
-/// 取到了点」的日期，所以历史数据不会因为一次查询没返回而被抹成 0。
-const WINDOW_HOURS: i64 = 24 * 7;
+/// 月度统计使用的天粒度桶（秒）：单月最多 31 个点，避免受小时窗口限制。
+pub const DAILY_METRIC_PERIOD_SECS: i64 = 86_400;
+/// 24 小时折线图回填使用的小时粒度桶（秒）：只查近 24 小时（≤25 个点）。
+pub const HOURLY_METRIC_PERIOD_SECS: i64 = 3_600;
+/// 24 小时回填窗口（小时）。
+const HOURLY_WINDOW_HOURS: i64 = 24;
 
 // ===========================================================================
 // 凭据与配置
@@ -230,25 +223,29 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-/// Unix 毫秒 → UTC 日字符串 `YYYY-MM-DD`。
-/// 账本要回溯多少天。
-///
-/// 整月拉取时必须覆盖「账期首日 → 今天」，否则拉回来的月初数据会被
-/// 循环上限直接丢弃 —— 拉了却不用，账期累计照样缺月初那段。
-/// 日常巡检保持 7 天窗口。
-pub fn backfill_days(full_month: bool, now_ms: i64, period: &BillingPeriod) -> i64 {
-    if full_month {
-        // 账期首日到今天的天数（含今天）；单月最多 31 天
-        ((now_ms - period.start_ms) / 86_400_000).clamp(0, 31)
-    } else {
-        WINDOW_HOURS / 24
-    }
+/// 计算近 24 小时小时图的拉取起点（对齐 UTC 整点，不早于当前账期首日）。
+pub fn hourly_window_start(now_secs: i64, period_start_secs: i64) -> i64 {
+    let current_hour = now_secs.div_euclid(HOURLY_METRIC_PERIOD_SECS) * HOURLY_METRIC_PERIOD_SECS;
+    (current_hour - HOURLY_WINDOW_HOURS * HOURLY_METRIC_PERIOD_SECS).max(period_start_secs)
 }
 
+/// Unix 毫秒 → UTC 日字符串 `YYYY-MM-DD`。
 pub fn utc_day(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000);
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// UTC 日字符串 `YYYY-MM-DD` → 当日 UTC 00:00:00 毫秒时间戳。
+pub fn utc_day_to_ms(day: &str) -> Option<i64> {
+    let mut parts = day.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day_num: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day_num) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day_num) * 86_400_000)
 }
 
 // ===========================================================================
@@ -631,7 +628,7 @@ impl LightsailClient {
         period: &BillingPeriod,
         instances: &[InstanceDescriptor],
         discovery_error: Option<&ProviderError>,
-        needs_full_month: &std::collections::HashSet<String>,
+        needs_hourly: &std::collections::HashSet<String>,
     ) -> Result<Vec<UsageReading>, ProviderError> {
         // 实例发现整体失败时，「零个实例」不代表「零用量」。
         // 这里必须把上游错误抛出去，否则采集器会把这一轮当作成功，
@@ -646,8 +643,8 @@ impl LightsailClient {
         let mut failures: Vec<String> = Vec::new();
 
         for instance in instances {
-            let full_month = needs_full_month.contains(&instance.key);
-            match self.instance_usage(instance, period, full_month).await {
+            let fetch_hourly = needs_hourly.contains(&instance.key);
+            match self.instance_usage(instance, period, fetch_hourly).await {
                 Ok(reading) => out.push(reading),
                 Err(err) => {
                     // 单个实例失败（例如 pending 状态下还没有指标）不拖垮整轮：
@@ -677,27 +674,20 @@ impl LightsailClient {
         Ok(out)
     }
 
-    /// 单个实例的用量。内部并行拉取 `NetworkIn` 与 `NetworkOut`。
+    /// 单个实例的用量：天粒度（`period=86400`）拉本月 UTC 1 日至今；
+    /// 当 `fetch_hourly` 为真时并行拉近 24 小时（`period=3600`）用于回填小时折线图。
     async fn instance_usage(
         &self,
         instance: &InstanceDescriptor,
         period: &BillingPeriod,
-        full_month: bool,
+        fetch_hourly: bool,
     ) -> Result<UsageReading, ProviderError> {
         let now = self.now();
         let now_secs = now / 1000;
         let instance_name = instance_name(&instance.key, &instance.region)?;
 
-        // 终点**不再向下截断到整点**。日账本是覆盖写，把当前这个未走完的
-        // 小时也算进来，下一轮会被更大的值覆盖 —— 而截断会让突发流量最多
-        // 延迟近 1 小时才反映到界面上，熔断也跟着迟到。
+        let start = period.start_ms / 1000;
         let end = now_secs;
-        // 起点对齐到 UTC 零点，往前推 WINDOW_HOURS 补采漏掉的日期；
-        // 但不能早于账期首日 —— 更早的数据不属于本月，AWS 也不会返回。
-        let day_start = now_secs.div_euclid(86_400) * 86_400;
-        let period_start_secs = period.start_ms / 1000;
-        let start =
-            (day_start - backfill_days(full_month, now, period) * 86_400).max(period_start_secs);
         // UTC 每月 1 日 00:00:00 整点时 end == start，AWS 要求 startTime < endTime
         if end <= start {
             return Ok(UsageReading {
@@ -708,24 +698,73 @@ impl LightsailClient {
                 out_bytes: 0,
                 quota_bytes: instance.monthly_quota_bytes,
                 ledger: Some(Vec::new()),
+                hourly: None,
             });
         }
 
-        let (in_result, out_result) = crate::runtime::join2(
-            self.metric_series(&instance.region, instance_name, "NetworkIn", start, end),
-            self.metric_series(&instance.region, instance_name, "NetworkOut", start, end),
-        )
-        .await;
+        let hourly_start = hourly_window_start(now_secs, start);
+        let daily_fut = self.metric_pair(
+            &instance.region,
+            instance_name,
+            DAILY_METRIC_PERIOD_SECS,
+            start,
+            end,
+        );
+        let hourly_fut = async {
+            if !fetch_hourly || end <= hourly_start {
+                return None;
+            }
+            Some(
+                self.metric_pair(
+                    &instance.region,
+                    instance_name,
+                    HOURLY_METRIC_PERIOD_SECS,
+                    hourly_start,
+                    end,
+                )
+                .await,
+            )
+        };
 
-        // 任一指标失败就整体失败：只统计一半会让用量偏低，
+        let ((in_result, out_result), hourly_result) =
+            crate::runtime::join2(daily_fut, hourly_fut).await;
+
+        // 任一方向月度指标失败就整体失败：只统计一半会让用量偏低，
         // 进而把超限误判成安全（与 CDT 侧「不得写成 0」同一原则）。
         let in_points = in_result?;
         let out_points = out_result?;
+        let ledger = paired_daily_days(in_points, out_points, start, end)?;
 
-        let ledger = paired_days(in_points, out_points, start, end)?;
+        // 近 24 小时小时图回填属于展示增强：失败只打告警，不阻断月度计量与熔断。
+        let hourly = match hourly_result {
+            Some((Ok(hi), Ok(ho))) => match paired_hours(hi, ho, hourly_start, end) {
+                Ok(entries) => Some(entries),
+                Err(err) => {
+                    log_warn!(
+                        "{}",
+                        serde_json::json!({
+                            "event": "lightsail_hourly_backfill_skipped",
+                            "instance": instance.key,
+                            "error": err.short(),
+                        })
+                    );
+                    None
+                }
+            },
+            Some((Err(err), _)) | Some((_, Err(err))) => {
+                log_warn!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "lightsail_hourly_backfill_skipped",
+                        "instance": instance.key,
+                        "error": err.short(),
+                    })
+                );
+                None
+            }
+            None => None,
+        };
 
-        // 本账期已用量 = 账本里「本月」各行之和（含今天新算出的部分）。
-        // 跨月时昨天那行属于上个月，会被 `starts_with` 过滤掉。
         let in_bytes: i64 = ledger.iter().map(|e| e.in_bytes).sum();
         let out_bytes: i64 = ledger.iter().map(|e| e.out_bytes).sum();
 
@@ -737,22 +776,43 @@ impl LightsailClient {
             out_bytes,
             quota_bytes: instance.monthly_quota_bytes,
             ledger: Some(ledger),
+            hourly,
         })
     }
 
-    /// 拉取一个指标在 `[start, end)` 的小时桶序列。
+    /// 并发拉取一对 `NetworkIn` / `NetworkOut` 指标序列。
+    async fn metric_pair(
+        &self,
+        region: &str,
+        instance_name: &str,
+        period_secs: i64,
+        start: i64,
+        end: i64,
+    ) -> (
+        Result<Vec<MetricPoint>, ProviderError>,
+        Result<Vec<MetricPoint>, ProviderError>,
+    ) {
+        crate::runtime::join2(
+            self.metric_series(region, instance_name, "NetworkIn", period_secs, start, end),
+            self.metric_series(region, instance_name, "NetworkOut", period_secs, start, end),
+        )
+        .await
+    }
+
+    /// 拉取一个指标在 `[start, end)` 的指定粒度（天 / 小时）序列。
     async fn metric_series(
         &self,
         region: &str,
         instance_name: &str,
         metric: &str,
+        period_secs: i64,
         start: i64,
         end: i64,
     ) -> Result<Vec<MetricPoint>, ProviderError> {
         let body = json!({
             "instanceName": instance_name,
             "metricName": metric,
-            "period": METRIC_PERIOD_SECS,
+            "period": period_secs,
             "startTime": start,
             "endTime": end,
             "unit": "Bytes",
@@ -822,8 +882,8 @@ pub struct MetricPoint {
     pub sum: f64,
 }
 
-/// 一小时只有进出两个统计值都到齐才可落账。显式零是有效数据。
-fn paired_days(
+/// 一天只有进出两个统计值都到齐才可落账。显式零是有效数据。
+fn paired_daily_days(
     incoming: Vec<MetricPoint>,
     outgoing: Vec<MetricPoint>,
     start: i64,
@@ -831,34 +891,70 @@ fn paired_days(
 ) -> Result<Vec<LedgerEntry>, ProviderError> {
     use std::collections::BTreeMap;
     let incomplete = || ProviderError::Parse("进出流量指标不完整，保留上次数据".into());
-    let mut hours = BTreeMap::new();
+    let mut by_ts = BTreeMap::new();
     for point in incoming {
         if (start..end).contains(&point.timestamp)
-            && hours.insert(point.timestamp, point.sum).is_some()
+            && by_ts.insert(point.timestamp, point.sum).is_some()
         {
             return Err(incomplete());
         }
     }
-    let mut days = BTreeMap::<i64, (f64, f64, u32)>::new();
+    let mut days = BTreeMap::<i64, (f64, f64)>::new();
     for point in outgoing {
         if (start..end).contains(&point.timestamp) {
-            let input = hours.remove(&point.timestamp).ok_or_else(incomplete)?;
+            let input = by_ts.remove(&point.timestamp).ok_or_else(incomplete)?;
             let totals = days.entry(point.timestamp.div_euclid(86_400)).or_default();
             totals.0 += input;
             totals.1 += point.sum;
-            totals.2 |= 1 << (point.timestamp.rem_euclid(86_400) / 3_600);
         }
     }
-    if !hours.is_empty() {
+    if !by_ts.is_empty() {
         return Err(incomplete());
     }
     Ok(days
         .into_iter()
-        .map(|(day, (input, output, hour_mask))| LedgerEntry {
-            hour_mask,
+        .map(|(day, (input, output))| LedgerEntry {
+            hour_mask: 1,
             day: utc_day(day * 86_400_000),
             in_bytes: input.round() as i64,
             out_bytes: output.round() as i64,
+        })
+        .collect())
+}
+
+/// 近 24 小时每小时桶配对（入/出向按时间戳严格 1:1 匹配）。
+fn paired_hours(
+    incoming: Vec<MetricPoint>,
+    outgoing: Vec<MetricPoint>,
+    start: i64,
+    end: i64,
+) -> Result<Vec<HourlyEntry>, ProviderError> {
+    use std::collections::BTreeMap;
+    let incomplete = || ProviderError::Parse("小时流量指标不完整".into());
+    let mut by_ts = BTreeMap::new();
+    for point in incoming {
+        if (start..end).contains(&point.timestamp)
+            && by_ts.insert(point.timestamp, point.sum).is_some()
+        {
+            return Err(incomplete());
+        }
+    }
+    let mut hours = BTreeMap::<i64, f64>::new();
+    for point in outgoing {
+        if (start..end).contains(&point.timestamp) {
+            let input = by_ts.remove(&point.timestamp).ok_or_else(incomplete)?;
+            let bucket = point.timestamp.div_euclid(3_600) * 3_600;
+            *hours.entry(bucket).or_default() += input + point.sum;
+        }
+    }
+    if !by_ts.is_empty() {
+        return Err(incomplete());
+    }
+    Ok(hours
+        .into_iter()
+        .map(|(hour_secs, total)| HourlyEntry {
+            hour_ms: hour_secs * 1000,
+            bytes: total.round() as i64,
         })
         .collect())
 }
@@ -1495,35 +1591,37 @@ mod tests {
     }
 
     #[test]
-    fn paired_hours_group_by_utc_day_and_reject_missing_metrics() {
-        let series = vec![
-            MetricPoint {
-                timestamp: 0,
-                sum: 0.0,
-            },
-            MetricPoint {
-                timestamp: 3600,
-                sum: 3.0,
-            },
-            MetricPoint {
-                timestamp: 86400,
-                sum: 4.0,
-            },
+    fn paired_daily_and_hourly_buckets_reject_missing_metrics() {
+        let daily_in = vec![
+            MetricPoint { timestamp: 0, sum: 100.0 },
+            MetricPoint { timestamp: 86_400, sum: 200.0 },
         ];
-        let days = paired_days(
-            series.clone(),
-            series.iter().rev().cloned().collect(),
-            0,
-            90000,
-        )
-        .unwrap();
+        let daily_out = vec![
+            MetricPoint { timestamp: 86_400, sum: 300.0 },
+            MetricPoint { timestamp: 0, sum: 50.0 },
+        ];
+        let days = paired_daily_days(daily_in.clone(), daily_out, 0, 172_800).unwrap();
         assert_eq!(days.len(), 2);
-        assert_eq!(days[0].in_bytes, 3);
-        assert_eq!(days[1].out_bytes, 4);
-        assert!(paired_days(series.clone(), vec![], 0, 90000).is_err());
-        assert!(paired_days(series[1..].to_vec(), series.clone(), 0, 90000).is_err());
-        assert!(paired_days(series.clone(), series.clone(), 86400, 90000).is_ok());
-        assert!(paired_days(series.clone(), series, 0, 3600).unwrap()[0].in_bytes == 0);
+        assert_eq!(days[0].day, "1970-01-01");
+        assert_eq!((days[0].in_bytes, days[0].out_bytes, days[0].hour_mask), (100, 50, 1));
+        assert_eq!(days[1].day, "1970-01-02");
+        assert_eq!((days[1].in_bytes, days[1].out_bytes), (200, 300));
+        assert!(paired_daily_days(daily_in.clone(), vec![], 0, 172_800).is_err());
+        assert!(paired_daily_days(daily_in[1..].to_vec(), daily_in.clone(), 0, 172_800).is_err());
+
+        let hours_in = vec![
+            MetricPoint { timestamp: 3_600, sum: 10.0 },
+            MetricPoint { timestamp: 7_200, sum: 25.0 },
+        ];
+        let hours_out = vec![
+            MetricPoint { timestamp: 7_200, sum: 15.0 },
+            MetricPoint { timestamp: 3_600, sum: 20.0 },
+        ];
+        let hours = paired_hours(hours_in.clone(), hours_out, 0, 10_800).unwrap();
+        assert_eq!(hours.len(), 2);
+        assert_eq!((hours[0].hour_ms, hours[0].bytes), (3_600_000, 30));
+        assert_eq!((hours[1].hour_ms, hours[1].bytes), (7_200_000, 40));
+        assert!(paired_hours(hours_in, vec![], 0, 10_800).is_err());
     }
 
     #[test]
@@ -1545,49 +1643,22 @@ mod tests {
         assert!(dynamic_ipv4(&json!({"state":{"name":"running"},"ipAddressType":"ipv6"})).is_err());
     }
 
-    /// 回溯窗口必须覆盖一周，且起点对齐 UTC 零点。
     #[test]
-    /// 账本回溯天数必须跟着拉取起点走。
-    ///
-    /// 回归：整月拉取时若仍按 7 天循环，月初数据会被直接丢弃 ——
-    /// 拉了却不用，账期累计照样缺月初那段。
-    fn backfill_days_follows_the_fetch_window() {
-        // 2026-12-20（账期第 20 天）整月拉取 → 应回溯 19 天到 12-01
-        let now = 1_797_724_800_000; // 2026-12-20T00:00:00Z
-        let period = billing_period(now);
-        let days = backfill_days(true, now, &period);
-        assert_eq!(days, 19, "整月拉取应覆盖账期首日至今");
-        assert_eq!(
-            utc_day(now - days * 86_400_000),
-            "2026-12-01",
-            "回溯终点必须落在账期首日"
-        );
+    fn hourly_window_stays_within_24h_and_current_period() {
+        assert_eq!(DAILY_METRIC_PERIOD_SECS, 86_400);
+        assert_eq!(HOURLY_METRIC_PERIOD_SECS, 3_600);
 
-        // 日常巡检仍是 7 天 —— 整月拉取不能影响常规窗口
-        assert_eq!(backfill_days(false, now, &period), 7);
-        assert_eq!(WINDOW_HOURS / 24, 7);
-    }
+        // 2026-12-17T10:35:00Z → 24h 前为 2026-12-16T10:00:00Z
+        let now_secs = 1_797_503_700; // 2026-12-17T10:35:00Z
+        let period = billing_period(now_secs * 1000);
+        let period_start_secs = period.start_ms / 1000;
+        let start = hourly_window_start(now_secs, period_start_secs);
+        assert_eq!(start % 3_600, 0, "小时拉取起点必须对齐 UTC 整点");
+        assert_eq!(now_secs.div_euclid(3_600) * 3_600 - start, 24 * 3_600);
 
-    /// 整月回溯不得越过账期首日（更早的数据不属于本月）。
-    #[test]
-    fn backfill_days_never_exceeds_period() {
-        let now = 1_797_724_800_000;
-        let period = billing_period(now);
-        let days = backfill_days(true, now, &period);
-        assert!(days <= 31, "单月最多 31 天");
-        let earliest = now - days * 86_400_000;
-        assert!(earliest >= period.start_ms, "不得早于账期起点");
-
-        // 账期首日当天：回溯 0 天就够，不能因为 clamp 下界算出负数
-        assert_eq!(backfill_days(true, period.start_ms, &period), 0);
-    }
-
-    #[test]
-    fn lookback_window_covers_a_week() {
-        assert_eq!(WINDOW_HOURS, 24 * 7, "窗口应覆盖 7 个整日以补采漏掉的日期");
-        // 7 天 = 168 个小时点，远低于 AWS 单次 1440 点的上限，
-        // 所以扩大窗口不会增加子请求次数。
-        assert!(WINDOW_HOURS <= 1440);
+        // 账期首日 05:20 UTC → 不得越过本月 1 日 00:00 UTC
+        let early_secs = period_start_secs + 5 * 3_600 + 1_200;
+        assert_eq!(hourly_window_start(early_secs, period_start_secs), period_start_secs);
     }
 
     // -----------------------------------------------------------------------

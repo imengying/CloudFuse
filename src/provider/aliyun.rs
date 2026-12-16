@@ -821,6 +821,7 @@ pub fn usage_readings(
         out_bytes,
         quota_bytes: Some((quota_gb * gb) as i64),
         ledger: None,
+        hourly: None,
     }]
 }
 

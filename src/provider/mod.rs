@@ -376,6 +376,8 @@ pub struct UsageReading {
     pub quota_bytes: Option<i64>,
     /// 该主体是否来自日账本（AWS）。为真时调用方会写 `usage_ledger`。
     pub ledger: Option<Vec<LedgerEntry>>,
+    /// 近 24 小时逐小时流量桶（仅 AWS 需要回填小时图时填充）。
+    pub hourly: Option<Vec<HourlyEntry>>,
 }
 
 impl UsageReading {
@@ -388,10 +390,18 @@ impl UsageReading {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LedgerEntry {
     pub day: String,
-    /// UTC 每小时一位，区分显式零和缺失数据。
+    /// 保留列（天粒度采集固定为 1，满足表约束 `1..=16777215`）。
     pub hour_mask: u32,
     pub in_bytes: i64,
     pub out_bytes: i64,
+}
+
+/// 近 24 小时逐小时流量条目（仅 AWS 使用，用于回填 24 小时折线图）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HourlyEntry {
+    /// 整点 UTC 毫秒时间戳。
+    pub hour_ms: i64,
+    pub bytes: i64,
 }
 
 /// 余额。仅 `Capabilities::balance_query` 为真的厂商提供。
@@ -644,13 +654,13 @@ impl ProviderClient {
         period: &BillingPeriod,
         instances: &[InstanceDescriptor],
         discovery_error: Option<&ProviderError>,
-        needs_full_month: &std::collections::HashSet<String>,
+        needs_hourly: &std::collections::HashSet<String>,
     ) -> Result<Vec<UsageReading>, ProviderError> {
         match self {
             // 阿里云是账号级配额，用量与实例列表无关
             ProviderClient::Aliyun(c) => c.read_usage(period).await,
             ProviderClient::Lightsail(c) => {
-                c.read_usage(period, instances, discovery_error, needs_full_month)
+                c.read_usage(period, instances, discovery_error, needs_hourly)
                     .await
             }
         }
@@ -995,6 +1005,7 @@ mod tests {
             out_bytes: 250,
             quota_bytes: Some(1000),
             ledger: None,
+            hourly: None,
         };
         assert_eq!(reading.used_bytes(), 350);
     }

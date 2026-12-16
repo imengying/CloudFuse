@@ -25,7 +25,7 @@ use crate::provider::{InstanceStatus, PowerAction, ProviderId, QuotaScope};
 
 mod jobs;
 mod writes;
-pub use writes::Writes;
+pub use writes::{HistoryPoint, Writes};
 
 // ===========================================================================
 // JsValue 转换
@@ -107,11 +107,18 @@ pub struct Db {
     env: Env,
 }
 
-#[derive(serde::Deserialize)]
-pub struct LedgerCoverage {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct LedgerDay {
     pub day: String,
-    pub hour_mask: u32,
-    pub synced_at: i64,
+    pub in_bytes: i64,
+    pub out_bytes: i64,
+}
+
+pub struct InstanceSyncState {
+    /// 本月 `usage_ledger` 中已落账的 UTC 日期列表（用于检测上游缺天）。
+    pub ledger_days: Vec<String>,
+    /// 本月 `usage_history (bucket = 'hour')` 最近采样时间（用于判断是否需要补拉近 24 小时）。
+    pub last_hourly_at: Option<i64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -965,55 +972,87 @@ impl Db {
         Ok(())
     }
 
-    /// 账期内已用总量（按 `day` 前缀求和，跨月零特判）。
-    pub async fn ledger_month_total(
+    /// 读取本账期内日账本全部天（升序），同时用于本月求和与回填 30 天日历史曲线。
+    pub async fn list_ledger_month(
         &self,
         account_id: i64,
         scope: QuotaScope,
         subject: &str,
         period: &str,
-    ) -> worker::Result<(i64, i64)> {
-        #[derive(serde::Deserialize)]
-        struct SumRow {
-            in_bytes: Option<i64>,
-            out_bytes: Option<i64>,
-        }
+    ) -> worker::Result<Vec<LedgerDay>> {
         let prefix = format!("{period}-%");
-        let row = self
-            .query_first::<SumRow>(
-                "SELECT SUM(in_bytes) AS in_bytes, SUM(out_bytes) AS out_bytes
-                 FROM usage_ledger
-                 WHERE account_id = ? AND scope = ? AND subject = ? AND day LIKE ?",
-                &[
-                    j_i64(account_id),
-                    j_text(scope.as_str()),
-                    j_text(subject),
-                    j_text(&prefix),
-                ],
-            )
-            .await?;
-        Ok(row
-            .map(|row| (row.in_bytes.unwrap_or(0), row.out_bytes.unwrap_or(0)))
-            .unwrap_or((0, 0)))
+        self.query(
+            "SELECT day, in_bytes, out_bytes
+             FROM usage_ledger
+             WHERE account_id = ? AND scope = ? AND subject = ? AND day LIKE ?
+             ORDER BY day ASC",
+            &[
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+                j_text(&prefix),
+            ],
+        )
+        .await
     }
 
-    /// 单次读取本月已采到的小时和同步时间，用于发现缺点与决定回溯范围。
-    pub async fn ledger_coverage(
+    /// 单次 `D1 batch()` 读取实例本月已落账日期与最近小时历史时间戳，
+    /// 用于检测上游缺天并决定是否需要并行回填近 24 小时小时图。
+    pub async fn instance_sync_state(
         &self,
         account_id: i64,
         subject: &str,
         period: &str,
-    ) -> worker::Result<Vec<LedgerCoverage>> {
-        self.query(
-            "SELECT day, hour_mask, synced_at FROM usage_ledger
-             WHERE account_id = ? AND scope = 'instance' AND subject = ? AND day LIKE ?",
-            &[
-                j_i64(account_id),
-                j_text(subject),
-                j_text(&format!("{period}-%")),
-            ],
-        )
-        .await
+    ) -> worker::Result<InstanceSyncState> {
+        #[derive(serde::Deserialize)]
+        struct DayRow {
+            day: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct MaxRow {
+            last_at: Option<i64>,
+        }
+        let conn = self.conn()?;
+        let prefix = format!("{period}-%");
+        let results = conn
+            .batch(vec![
+                conn.prepare(
+                    "SELECT day FROM usage_ledger
+                     WHERE account_id = ? AND scope = 'instance' AND subject = ? AND day LIKE ?",
+                )
+                .bind(&[j_i64(account_id), j_text(subject), j_text(&prefix)])?,
+                conn.prepare(
+                    "SELECT MAX(recorded_at) AS last_at FROM usage_history
+                     WHERE account_id = ? AND scope = 'instance' AND subject = ?
+                       AND bucket = 'hour' AND period = ?",
+                )
+                .bind(&[j_i64(account_id), j_text(subject), j_text(period)])?,
+            ])
+            .await?;
+        if results.len() != 2 {
+            return Err(worker::Error::RustError("D1 实例同步状态查询结果数异常".into()));
+        }
+        for res in &results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "D1 实例同步状态查询失败".into()),
+                ));
+            }
+        }
+        let ledger_days = results[0]
+            .results::<DayRow>()?
+            .into_iter()
+            .map(|r| r.day)
+            .collect();
+        let last_hourly_at = results[1]
+            .results::<MaxRow>()?
+            .into_iter()
+            .next()
+            .and_then(|r| r.last_at);
+        Ok(InstanceSyncState {
+            ledger_days,
+            last_hourly_at,
+        })
     }
 
     // =======================================================================

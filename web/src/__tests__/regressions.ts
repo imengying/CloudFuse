@@ -261,9 +261,7 @@ function aliyunAccount(): AccountOverview {
         },
       },
     ],
-    tags: [
-      { text: '保活 1 台', tone: 'info', tip: '抢占式实例被回收后自动拉起' },
-    ],
+    tags: [],
     quotas: [
       {
         scope: 'account',
@@ -463,7 +461,7 @@ test('AWS 卡片有电源按钮，但没有余额 / 定时 / 保活', () => {
   }
 })
 
-test('阿里云卡片渲染余额与电源操作且不显示抢占式标签', () => {
+test('阿里云卡片渲染余额与电源操作且不显示抢占式与保活标签', () => {
   const card = accountCard(aliyunAccount(), noopHandlers) as unknown as StubNode
   const text = card.deepText
 
@@ -474,6 +472,7 @@ test('阿里云卡片渲染余额与电源操作且不显示抢占式标签', ()
     assert.ok(text.includes(required), `阿里云卡片缺少「${required}」`)
   }
   assert.ok(!text.includes('抢占式'), '卡片不得显示「抢占式」标签')
+  assert.ok(!text.includes('保活 1 台'), '卡片不得显示「保活 1 台」标签')
 })
 
 test('入/出向拆分只对支持的厂商显示', () => {
@@ -731,7 +730,7 @@ test('阿里云停机不显示光帆动态 IPv4 提示', () => {
   assert.ok(!text.includes('新的 IPv4'), '阿里云停机不得误报光帆的换 IPv4 提示')
 })
 
-test('简易定时模式卡片正确显示定时胶囊', () => {
+test('简易定时模式卡片将定时展示在余额与额度下方，IP 展示在左上图标下方', () => {
   const account = aliyunAccount()
   account.instances[0]!.keep_alive = false
   account.instances[0]!.schedule = {
@@ -744,6 +743,19 @@ test('简易定时模式卡片正确显示定时胶囊', () => {
   }
   const card = accountCard(account, noopHandlers) as unknown as StubNode
   assert.ok(card.deepText.includes('定时 08:00-23:00'), 'simple 模式配置了时间时应渲染定时胶囊')
+
+  const side = card.querySelectorAll('.account-card__side')[0]!
+  const billingIdx = side.children.findIndex((child) => child.className === 'account-billing')
+  const schedIdx = side.children.findIndex((child) => child.getAttribute('data-cap') === 'schedule')
+  assert.ok(billingIdx >= 0 && schedIdx > billingIdx, '定时胶囊应位于账户余额与本月额度下方')
+  assert.equal(card.querySelectorAll('[data-cap="tags"]').length, 0, '无其余标签时不渲染多余标签行')
+
+  const main = card.querySelectorAll('.account-card__main')[0]!
+  const identityIdx = main.children.findIndex((child) => child.className === 'account-card__identity')
+  const addressIdx = main.children.findIndex((child) => child.className === 'account-address')
+  assert.ok(identityIdx >= 0 && addressIdx > identityIdx, 'IP 区块应位于左上角图标与标题行下方')
+  const title = card.querySelectorAll('.account-title')[0]!
+  assert.equal(title.querySelectorAll('.account-address').length, 0, 'IP 不应再嵌在标题右侧列中')
 })
 
 test('熔断锁定与保活状态正确禁用电源按钮', () => {

@@ -12,11 +12,11 @@
 //! 3. **能力驱动**。余额只在 `balance_query` 为真时查询；电源策略只写
 //!    `scheduled_power` 为真的 Provider。整个文件不出现 provider 字符串比较。
 
-use crate::db::Db;
+use crate::db::{Db, HistoryPoint, LedgerDay};
 use crate::models::{UsageUpdate, now_ms};
 use crate::provider::{
-    AccountContext, Balance, BillingPeriod, Capabilities, InstanceDescriptor, ProviderClient,
-    ProviderError, ProviderId, QuotaScope, UsageReading,
+    AccountContext, Balance, BillingPeriod, Capabilities, HourlyEntry, InstanceDescriptor,
+    ProviderClient, ProviderError, ProviderId, QuotaScope, UsageReading,
 };
 
 /// 余额刷新间隔：30 分钟。
@@ -72,22 +72,22 @@ impl CollectOutcome {
 /// 采集一个账号。
 ///
 /// 调用方（Job / Cron / 手动刷新）负责加锁与幂等，这里只做「取 → 写」。
-/// `force_balance` 为真时忽略余额刷新间隔（手动刷新路径）。
+/// `force_refresh` 为真时忽略余额刷新间隔并主动刷新 AWS 近 24 小时小时图（首次接入与手动刷新路径）。
 pub async fn collect_account(
     db: &Db,
     ctx: &AccountContext,
     client: &ProviderClient,
     caps: Capabilities,
-    force_balance: bool,
+    force_refresh: bool,
 ) -> CollectOutcome {
     let mut outcome = CollectOutcome::default();
     let started = now_ms();
     let period = client.billing_period(started);
 
-    // 余额刷新预判：30 分钟内已采过就复用；手动刷新（force_balance）跳过前置读库直接重查
+    // 余额刷新预判：30 分钟内已采过就复用；手动刷新（force_refresh）跳过前置读库直接重查
     let (cached_balance, need_balance) = if !caps.balance_query {
         (None, false)
-    } else if force_balance {
+    } else if force_refresh {
         (None, true)
     } else {
         let cached = db.get_balance(ctx.id).await.ok().flatten();
@@ -154,30 +154,26 @@ pub async fn collect_account(
     // -------------------------------------------------------------------
     // 2. 用量
     // -------------------------------------------------------------------
-    // 哪些实例需要整月拉取。
-    //
-    // 只看「账本最早一行是否晚于账期首日」是不够的：月中新建的实例**永远**
-    // 不会有月初记录，若据此判断，每轮 5 分钟巡检都会拉整月并解析 744×2
-    // 个小时点 —— 免费版的 CPU 与 D1 写入配额会被白白烧掉。
-    //
-    // 因此只在两种真正需要补齐的情况下拉整月：
-    //   1. 本账期账本**完全没有**记录（首次同步）；
-    //   2. 断档超过 7 天（7 天回溯窗口已盖不住缺口）。
-    // 月中新建的实例属于第 1 种：拉一次整月把已有数据补齐，之后走 7 天窗口。
-    let mut coverage = std::collections::HashMap::new();
-    let mut needs_full_month = std::collections::HashSet::new();
+    // 实例级账本（AWS 光帆）：
+    //   - 月度流量始终按天（period=86400）从本月 UTC 1 日拉到今天（最多 31 点），
+    //     避免受小时窗口限制漏掉月初数据；
+    //   - 近 24 小时小时图仅在首次接入、手动刷新或小时历史断档（> 1 小时）时并行拉取。
+    let mut sync_states = std::collections::HashMap::new();
+    let mut needs_hourly = std::collections::HashSet::new();
     if caps.quota_scope == QuotaScope::Instance {
-        const GAP_THRESHOLD_MS: i64 = 7 * 86_400_000;
+        let current_hour_ms = started.div_euclid(3_600_000) * 3_600_000;
         for instance in &instances {
-            let previous = db.ledger_coverage(ctx.id, &instance.key, &period.key).await;
-            let last = previous
-                .as_ref()
-                .ok()
-                .and_then(|rows| rows.iter().map(|row| row.synced_at).max());
-            if last.is_none_or(|at| started.saturating_sub(at) > GAP_THRESHOLD_MS) {
-                needs_full_month.insert(instance.key.clone());
+            let state = db
+                .instance_sync_state(ctx.id, &instance.key, &period.key)
+                .await;
+            let gap = state.as_ref().ok().is_none_or(|s| {
+                s.last_hourly_at
+                    .is_none_or(|at| current_hour_ms.saturating_sub(at) > 3_600_000)
+            });
+            if force_refresh || gap {
+                needs_hourly.insert(instance.key.clone());
             }
-            coverage.insert(instance.key.clone(), previous);
+            sync_states.insert(instance.key.clone(), state);
         }
     }
 
@@ -189,7 +185,7 @@ pub async fn collect_account(
                     &period,
                     &instances,
                     discovery_error.as_ref(),
-                    &needs_full_month,
+                    &needs_hourly,
                 )
                 .await
         }
@@ -202,34 +198,48 @@ pub async fn collect_account(
             for reading in readings {
                 let label = subject_label(&reading, &instances, ctx.provider);
                 let result = async {
-                    let (input, output) = if let Some(entries) = &reading.ledger {
-                        use crate::provider::lightsail::{backfill_days, utc_day};
-                        let full = needs_full_month.contains(&reading.subject);
-                        let from =
-                            utc_day(started - backfill_days(full, started, &period) * 86_400_000);
-                        if let Some(previous) = coverage.remove(&reading.subject) {
-                            let previous = previous?;
-                            for old in previous.iter().filter(|row| row.day >= from) {
-                                if !entries.iter().any(|day| {
-                                    day.day == old.day
-                                        && day.hour_mask & old.hour_mask == old.hour_mask
-                                }) {
+                    let (input, output, history_points) = if let Some(entries) = &reading.ledger {
+                        if let Some(state) = sync_states.remove(&reading.subject) {
+                            let state = state?;
+                            for old_day in &state.ledger_days {
+                                if !entries.iter().any(|entry| entry.day == *old_day) {
                                     return Err(worker::Error::RustError(format!(
-                                        "{} 已上报的小时指标不完整",
-                                        old.day
+                                        "{old_day} 已上报的日流量指标缺失"
                                     )));
                                 }
                             }
                         }
                         db.write_ledger(ctx.id, &reading, entries, started).await?;
-                        db.ledger_month_total(ctx.id, reading.scope, &reading.subject, &period.key)
-                            .await?
+                        let month_days = db
+                            .list_ledger_month(ctx.id, reading.scope, &reading.subject, &period.key)
+                            .await?;
+                        let input: i64 = month_days.iter().map(|d| d.in_bytes.max(0)).sum();
+                        let output: i64 = month_days.iter().map(|d| d.out_bytes.max(0)).sum();
+                        let total = input + output;
+                        let mut points =
+                            build_daily_history_points(&month_days, period.day_start_ms(started));
+                        points.extend(build_hourly_history_points(
+                            reading.hourly.as_deref(),
+                            total,
+                            period.start_ms,
+                            started,
+                        ));
+                        (input, output, Some(points))
                     } else {
-                        (reading.in_bytes, reading.out_bytes)
+                        (reading.in_bytes, reading.out_bytes, None)
                     };
                     let quota = effective_quota(db, ctx, &reading).await;
                     persist_usage(
-                        db, ctx, &reading, &label, input, output, quota, &period, started,
+                        db,
+                        ctx,
+                        &reading,
+                        &label,
+                        input,
+                        output,
+                        quota,
+                        &period,
+                        started,
+                        history_points.as_deref(),
                     )
                     .await?;
                     let total = if reading.ledger.is_some() {
@@ -403,6 +413,7 @@ async fn persist_usage(
     quota_bytes: Option<i64>,
     period: &BillingPeriod,
     now: i64,
+    history_points: Option<&[HistoryPoint]>,
 ) -> worker::Result<()> {
     let update = UsageUpdate {
         account_id: ctx.id,
@@ -420,9 +431,119 @@ async fn persist_usage(
     let mut writes = db.writes()?;
     writes.upsert_usage(&update)?;
     writes.ensure_quota_rule(ctx.id, reading.scope, &reading.subject, label, 0, now)?;
-    writes.history(&update, period.day_start_ms(now))?;
+    if let Some(points) = history_points {
+        writes.upsert_history_points(
+            ctx.id,
+            reading.scope,
+            &reading.subject,
+            &period.key,
+            quota_bytes,
+            points,
+        )?;
+    } else {
+        writes.history(&update, period.day_start_ms(now))?;
+    }
     writes.commit().await?;
     Ok(())
+}
+
+/// 由本月日账本生成从「本月首个有数据日」到「今天」的每日累计历史点。
+///
+/// 不触碰上个月的历史记录（数据库里保留的上月数据继续自然展示，没有则留空）；
+/// 月中新建的实例从首个有数据的日期起绘制，不在建机之前伪造 0 值柱子。
+fn build_daily_history_points(ledger_days: &[LedgerDay], today_utc_ms: i64) -> Vec<HistoryPoint> {
+    const DAY_MS: i64 = 86_400_000;
+    let mut by_day_ms = std::collections::BTreeMap::<i64, i64>::new();
+    for row in ledger_days {
+        if let Some(ts) = crate::provider::lightsail::utc_day_to_ms(&row.day) {
+            *by_day_ms.entry(ts).or_default() += row.in_bytes.max(0) + row.out_bytes.max(0);
+        }
+    }
+    let Some((&first_ms, _)) = by_day_ms.first_key_value() else {
+        return vec![HistoryPoint {
+            bucket: "day",
+            recorded_at: today_utc_ms,
+            used_bytes: 0,
+        }];
+    };
+    let last_ms = by_day_ms
+        .last_key_value()
+        .map(|(&ts, _)| ts.max(today_utc_ms))
+        .unwrap_or(today_utc_ms);
+
+    let mut out = Vec::new();
+    let mut running = 0i64;
+    let mut ts = first_ms;
+    while ts <= last_ms {
+        running = running.saturating_add(by_day_ms.get(&ts).copied().unwrap_or(0));
+        out.push(HistoryPoint {
+            bucket: "day",
+            recorded_at: ts,
+            used_bytes: running,
+        });
+        ts += DAY_MS;
+    }
+    out
+}
+
+/// 由近 24 小时小时桶与当前月累计总量，倒推出每个整点的当月累计值。
+///
+/// 无小时回填数据（常规 5 分钟巡检）时仅更新当前整点，避免重复写入历史整点；
+/// 跨月首日不回写上月整点，保留数据库里原有的上月记录。
+fn build_hourly_history_points(
+    hourly: Option<&[HourlyEntry]>,
+    total_month_bytes: i64,
+    period_start_ms: i64,
+    now_ms: i64,
+) -> Vec<HistoryPoint> {
+    const HOUR_MS: i64 = 3_600_000;
+    let current_hour_ms = now_ms.div_euclid(HOUR_MS) * HOUR_MS;
+    let total = total_month_bytes.max(0);
+    let Some(entries) = hourly.filter(|list| !list.is_empty()) else {
+        return vec![HistoryPoint {
+            bucket: "hour",
+            recorded_at: current_hour_ms,
+            used_bytes: total,
+        }];
+    };
+    if current_hour_ms < period_start_ms {
+        return vec![HistoryPoint {
+            bucket: "hour",
+            recorded_at: current_hour_ms,
+            used_bytes: total,
+        }];
+    }
+
+    let window_start_ms = (current_hour_ms - 24 * HOUR_MS).max(period_start_ms);
+    let mut by_hour = std::collections::HashMap::<i64, i64>::with_capacity(entries.len());
+    let mut earliest = current_hour_ms;
+    for entry in entries {
+        if entry.hour_ms >= window_start_ms && entry.hour_ms <= current_hour_ms {
+            *by_hour.entry(entry.hour_ms).or_default() += entry.bytes.max(0);
+            if entry.hour_ms < earliest {
+                earliest = entry.hour_ms;
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut running = total;
+    let mut ts = current_hour_ms;
+    loop {
+        out.push(HistoryPoint {
+            bucket: "hour",
+            recorded_at: ts,
+            used_bytes: running,
+        });
+        if ts <= earliest {
+            break;
+        }
+        let bucket_bytes = by_hour.get(&ts).copied().unwrap_or(0);
+        running = running.saturating_sub(bucket_bytes);
+        ts -= HOUR_MS;
+    }
+    out.reverse();
+    out
 }
 
 fn instance_label(instance: &InstanceDescriptor) -> String {
@@ -551,6 +672,7 @@ mod tests {
             out_bytes: 1,
             quota_bytes: None,
             ledger: None,
+            hourly: None,
         };
         assert_eq!(
             subject_label(&reading, &[], ProviderId::AliyunCdt),
@@ -576,6 +698,7 @@ mod tests {
             out_bytes: 1,
             quota_bytes: None,
             ledger: None,
+            hourly: None,
         };
         let label = subject_label(
             &reading,
@@ -604,5 +727,73 @@ mod tests {
         };
         assert!(ok.summary().contains("1 个配额主体"));
         assert!(ok.summary().contains("1.50 GB"));
+    }
+
+    #[test]
+    fn daily_history_points_accumulate_from_first_day_and_bridge_idle_days() {
+        let d10 = 1_796_860_800_000; // 2026-12-10T00:00:00Z
+        let d11 = d10 + 86_400_000;
+        let d12 = d10 + 2 * 86_400_000;
+        let d13 = d10 + 3 * 86_400_000;
+        let points = build_daily_history_points(
+            &[
+                LedgerDay { day: "2026-12-10".into(), in_bytes: 20, out_bytes: 30 },
+                // 2026-12-11 关机无流量，应顺延累计值
+                LedgerDay { day: "2026-12-12".into(), in_bytes: 40, out_bytes: 10 },
+            ],
+            d13,
+        );
+        assert_eq!(
+            points,
+            vec![
+                HistoryPoint { bucket: "day", recorded_at: d10, used_bytes: 50 },
+                HistoryPoint { bucket: "day", recorded_at: d11, used_bytes: 50 },
+                HistoryPoint { bucket: "day", recorded_at: d12, used_bytes: 100 },
+                HistoryPoint { bucket: "day", recorded_at: d13, used_bytes: 100 },
+            ]
+        );
+
+        // 无账本行时只写今天 0 点
+        assert_eq!(
+            build_daily_history_points(&[], d13),
+            vec![HistoryPoint { bucket: "day", recorded_at: d13, used_bytes: 0 }]
+        );
+    }
+
+    #[test]
+    fn hourly_history_points_back_calculate_exact_cumulative_totals() {
+        const H: i64 = 3_600_000;
+        let period_start = 1_796_083_200_000; // 2026-12-01T00:00:00Z
+        let h08 = period_start + 16 * 86_400_000 + 8 * H;
+        let h09 = h08 + H;
+        let h10 = h09 + H;
+        let now = h10 + 1_800_000; // 10:30
+        let points = build_hourly_history_points(
+            Some(&[
+                HourlyEntry { hour_ms: h08, bytes: 200 },
+                HourlyEntry { hour_ms: h09, bytes: 300 },
+                HourlyEntry { hour_ms: h10, bytes: 100 },
+            ]),
+            1_000,
+            period_start,
+            now,
+        );
+        assert_eq!(
+            points,
+            vec![
+                HistoryPoint { bucket: "hour", recorded_at: h08, used_bytes: 600 },
+                HistoryPoint { bucket: "hour", recorded_at: h09, used_bytes: 900 },
+                HistoryPoint { bucket: "hour", recorded_at: h10, used_bytes: 1_000 },
+            ]
+        );
+        // 相邻槽位差值精确等于对应小时流量
+        assert_eq!(points[1].used_bytes - points[0].used_bytes, 300);
+        assert_eq!(points[2].used_bytes - points[1].used_bytes, 100);
+
+        // 无小时回填（常规 Cron）时只写当前整点
+        assert_eq!(
+            build_hourly_history_points(None, 1_000, period_start, now),
+            vec![HistoryPoint { bucket: "hour", recorded_at: h10, used_bytes: 1_000 }]
+        );
     }
 }

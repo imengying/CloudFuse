@@ -502,7 +502,6 @@ struct OverviewOut {
 /// 的也说明清楚（例如 DDNS 未选分组），避免「看起来开了其实没跑」。
 fn build_tags(
     caps: &Capabilities,
-    instances: &[InstanceRow],
     rules: &[QuotaRuleRow],
     enabled: bool,
 ) -> Vec<TagOut> {
@@ -546,18 +545,6 @@ fn build_tags(
                 text: format!("DDNS {dns_on} 项"),
                 tone: "info",
                 tip: "自动同步 Cloudflare A / AAAA 记录".into(),
-            });
-        }
-    }
-
-    // 手工重置密码等一次性动作之外的自动化状态（定时开关机由前端卡片展示具体时间段）
-    if caps.spot_keep_alive {
-        let keep_alive = instances.iter().filter(|instance| instance.keep_alive_enabled()).count();
-        if keep_alive > 0 {
-            tags.push(TagOut {
-                text: format!("保活 {keep_alive} 台"),
-                tone: "info",
-                tip: "抢占式实例被回收后自动拉起".into(),
             });
         }
     }
@@ -839,7 +826,7 @@ fn assemble_overview(app: &AppCtx, snapshot: db::OverviewSnapshot) -> OverviewOu
 
         let quotas_out =
             build_quotas(provider, &caps, &instances, &rules, &usage, &dns_groups, &dns_records);
-        let tags = build_tags(&caps, &instances, &rules, account.is_enabled());
+        let tags = build_tags(&caps, &rules, account.is_enabled());
         let raw_region = instances
             .first()
             .map(|inst| inst.region.clone())

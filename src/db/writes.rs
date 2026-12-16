@@ -1,6 +1,13 @@
 //! 配置写入先准备语句，校验完成后交由 D1 一次提交。
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HistoryPoint {
+    pub bucket: &'static str,
+    pub recorded_at: i64,
+    pub used_bytes: i64,
+}
+
 pub struct Writes {
     conn: D1Database,
     statements: Vec<D1PreparedStatement>,
@@ -111,6 +118,45 @@ impl Writes {
                 OR usage_history.period<>excluded.period",
             &[j_i64(u.sampled_at / 3_600_000 * 3_600_000),j_i64(day),j_i64(u.account_id),
               j_text(u.scope.as_str()),j_text(&u.subject),j_i64(u.sampled_at)]
+        )
+    }
+
+    /// 批量写入本账期回填的历史槽位（天粒度 1 号至今 + 近 24 小时整点），不触碰上月历史记录。
+    pub fn upsert_history_points(
+        &mut self,
+        account_id: i64,
+        scope: QuotaScope,
+        subject: &str,
+        period: &str,
+        quota_bytes: Option<i64>,
+        points: &[HistoryPoint],
+    ) -> worker::Result<()> {
+        if points.is_empty() {
+            return Ok(());
+        }
+        let rows = serde_json::to_string(points)
+            .map_err(|e| worker::Error::RustError(e.to_string()))?;
+        self.push(
+            "INSERT INTO usage_history
+               (account_id, scope, subject, bucket, recorded_at, period, used_bytes, quota_bytes)
+             SELECT ?, ?, ?, json_extract(value, '$.bucket'), json_extract(value, '$.recorded_at'),
+                    ?, json_extract(value, '$.used_bytes'), ?
+             FROM json_each(?) WHERE true
+             ON CONFLICT(account_id, scope, subject, bucket, recorded_at) DO UPDATE SET
+                period = excluded.period,
+                used_bytes = excluded.used_bytes,
+                quota_bytes = excluded.quota_bytes
+             WHERE usage_history.used_bytes <> excluded.used_bytes
+                OR usage_history.quota_bytes IS NOT excluded.quota_bytes
+                OR usage_history.period <> excluded.period",
+            &[
+                j_i64(account_id),
+                j_text(scope.as_str()),
+                j_text(subject),
+                j_text(period),
+                j_opt_i64(quota_bytes),
+                j_text(&rows),
+            ],
         )
     }
 
