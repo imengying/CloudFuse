@@ -32,6 +32,10 @@ workers_dev = true
 # 关闭 Preview URLs：预览域名会把未发布的版本暴露到公网，而这里存的是云凭据。
 preview_urls = false
 
+# 智能调度：自动将 Worker 调度至离 D1 数据库最近的机房，避免跨区串行查询放大延迟。
+[placement]
+mode = "smart"
+
 # ---------------------------------------------------------------------------
 # D1：刻意不写 database_id
 # wrangler 按 database_name 自动发现并绑定；首次部署时 scripts/deploy.ts

@@ -604,28 +604,37 @@ export function openSettings(
     saving = true
     paintFooter()
     try {
+      let pendingJobId: string | null = null
+      let pendingToast = ''
       if (isEdit && accountDraft.id !== null) {
         const res = await api.updateAccount(accountDraft.id, body)
         if (res.job_id) {
-          toast('已保存，正在校验凭据', 'ok')
-          await runJob(
-            { job_id: res.job_id, status: 'pending', job_type: 'verify_account' },
-            '校验完成',
-          )
+          pendingJobId = res.job_id
+          pendingToast = '已保存，后台正在校验并同步'
         } else {
           toast('已保存', 'ok')
-          await loadOverview()
         }
       } else {
         const created = await api.createAccount(body)
-        toast('实例已添加，正在校验凭据', 'ok')
-        await runJob(
-          { job_id: created.job_id, status: 'pending', job_type: 'verify_account' },
-          '校验完成',
-        )
+        pendingJobId = created.job_id
+        pendingToast = '实例已添加，后台正在校验并同步'
       }
       accountFormOpen = false
       renderAccountsTab()
+      const refreshList = (): void => {
+        if (!closed && activeTab === 'accounts' && !accountFormOpen) renderAccountsTab()
+      }
+      if (pendingJobId) {
+        toast(pendingToast, 'ok')
+        void loadOverview().then(refreshList)
+        void runJob(
+          { job_id: pendingJobId, status: 'pending', job_type: 'verify_account' },
+          '校验并同步完成',
+        ).finally(refreshList)
+      } else {
+        await loadOverview()
+        refreshList()
+      }
     } catch (error) {
       reportError(error, '保存失败')
     } finally {

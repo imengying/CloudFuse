@@ -50,6 +50,7 @@ const checks: [string, boolean][] = [
   ['保留应用错误日志', config.observability?.logs?.enabled === true && config.observability?.logs?.head_sampling_rate === 1],
   ['关闭逐请求调用日志', config.observability?.logs?.invocation_logs === false],
   ['部署不重复构建', config.build === undefined],
+  ['开启智能调度就近访问 D1', config.placement?.mode === 'smart'],
   ['Rust 定时器兼容', config.compatibility_flags?.includes('no_nodejs_global_timers') === true],
   ['只允许公网出站', config.compatibility_flags?.includes('global_fetch_strictly_public') === true],
   ['入口', config.main === 'build/worker/shim.mjs'],

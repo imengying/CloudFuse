@@ -84,12 +84,48 @@ pub async fn collect_account(
     let started = now_ms();
     let period = client.billing_period(started);
 
+    // 余额刷新预判：30 分钟内已采过就复用；手动刷新（force_balance）跳过前置读库直接重查
+    let (cached_balance, need_balance) = if !caps.balance_query {
+        (None, false)
+    } else if force_balance {
+        (None, true)
+    } else {
+        let cached = db.get_balance(ctx.id).await.ok().flatten();
+        let fresh = cached.as_ref().is_some_and(|(_, sampled_at)| {
+            started.saturating_sub(*sampled_at) < BALANCE_REFRESH_INTERVAL_MS
+        });
+        (cached, !fresh)
+    };
+
     // -------------------------------------------------------------------
-    // 1. 实例发现
+    // 1. 实例发现（账号级配额时并发拉取实例、用量与余额，把 3 次串行 RTT 压成 1 次）
     // -------------------------------------------------------------------
+    let (discover_result, prefetched_usage, prefetched_balance) =
+        if caps.quota_scope == QuotaScope::Account {
+            let empty_instances: [InstanceDescriptor; 0] = [];
+            let empty_full = std::collections::HashSet::new();
+            let (disc, (usage, balance)) = crate::runtime::join2(
+                client.discover(),
+                crate::runtime::join2(
+                    client.read_usage(&period, &empty_instances, None, &empty_full),
+                    async {
+                        if need_balance {
+                            Some(client.read_balance().await)
+                        } else {
+                            None
+                        }
+                    },
+                ),
+            )
+            .await;
+            (disc, Some(usage), balance)
+        } else {
+            (client.discover().await, None, None)
+        };
+
     let mut discovery_error: Option<ProviderError> = None;
     let mut discovery_complete = false;
-    let instances: Vec<InstanceDescriptor> = match client.discover().await {
+    let instances: Vec<InstanceDescriptor> = match discover_result {
         Ok(discovered) => {
             discovery_complete = discovered.complete;
             outcome.instances_fresh = !discovered.instances.is_empty() || discovered.complete;
@@ -130,7 +166,7 @@ pub async fn collect_account(
     // 月中新建的实例属于第 1 种：拉一次整月把已有数据补齐，之后走 7 天窗口。
     let mut coverage = std::collections::HashMap::new();
     let mut needs_full_month = std::collections::HashSet::new();
-    if ctx.provider.capabilities().quota_scope == QuotaScope::Instance {
+    if caps.quota_scope == QuotaScope::Instance {
         const GAP_THRESHOLD_MS: i64 = 7 * 86_400_000;
         for instance in &instances {
             let previous = db.ledger_coverage(ctx.id, &instance.key, &period.key).await;
@@ -145,15 +181,21 @@ pub async fn collect_account(
         }
     }
 
-    match client
-        .read_usage(
-            &period,
-            &instances,
-            discovery_error.as_ref(),
-            &needs_full_month,
-        )
-        .await
-    {
+    let usage_result = match prefetched_usage {
+        Some(res) => res,
+        None => {
+            client
+                .read_usage(
+                    &period,
+                    &instances,
+                    discovery_error.as_ref(),
+                    &needs_full_month,
+                )
+                .await
+        }
+    };
+
+    match usage_result {
         Ok(readings) => {
             let mut usage_complete = true;
             let mut seen_subjects = std::collections::HashSet::new();
@@ -276,20 +318,17 @@ pub async fn collect_account(
     }
 
     // -------------------------------------------------------------------
-    // -------------------------------------------------------------------
-    // 4. 余额（仅支持余额查询的厂商）
+    // 3. 余额（仅支持余额查询的厂商）
     // -------------------------------------------------------------------
     if caps.balance_query {
-        // 30 分钟内已采过就复用，不重复打云接口
-        let cached = db.get_balance(ctx.id).await.ok().flatten();
-        let fresh = cached.as_ref().is_some_and(|(_, sampled_at)| {
-            started.saturating_sub(*sampled_at) < BALANCE_REFRESH_INTERVAL_MS
-        });
-
-        if fresh && !force_balance {
-            outcome.balance = cached.map(|(balance, _)| balance);
+        if !need_balance {
+            outcome.balance = cached_balance.map(|(balance, _)| balance);
         } else {
-            match client.read_balance().await {
+            let balance_result = match prefetched_balance {
+                Some(res) => res,
+                None => client.read_balance().await,
+            };
+            match balance_result {
                 Ok(balance) => {
                     if let Err(err) = db.save_balance(ctx.id, &balance, started).await {
                         outcome.warnings.push(format!("余额写入失败：{err}"));
@@ -299,7 +338,11 @@ pub async fn collect_account(
                 Err(ProviderError::Unsupported(_)) => {}
                 Err(err) => {
                     // 查询失败时沿用上次的值，而不是让余额消失
-                    outcome.balance = cached.map(|(balance, _)| balance);
+                    let fallback = match cached_balance {
+                        Some(pair) => Some(pair),
+                        None => db.get_balance(ctx.id).await.ok().flatten(),
+                    };
+                    outcome.balance = fallback.map(|(balance, _)| balance);
                     outcome
                         .warnings
                         .push(format!("余额查询失败：{}", err.short()));

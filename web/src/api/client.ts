@@ -313,6 +313,7 @@ export interface SessionResponse {
   turnstile_site_key: string
   expires_at?: number
   overview?: OverviewResponse
+  settings?: SettingsResponse
 }
 
 type JobStatus = 'unconfirmed' | 'pending' | 'running' | 'success' | 'failed' | 'unknown'
@@ -487,20 +488,32 @@ interface PollOptions {
   timeoutMs?: number
 }
 
+const DEFAULT_POLL_SCHEDULE = [350, 500, 800, 1200]
+
 /** 轮询任务直到终态。超时抛错（任务可能仍在后台执行）。 */
 export async function waitForJob(
   jobId: string,
   options: PollOptions = {},
 ): Promise<JobDto> {
-  const interval = options.intervalMs ?? 1200
+  const fixedInterval = options.intervalMs
   const timeout = options.timeoutMs ?? 90_000
   const deadline = Date.now() + timeout
+  let attempt = 0
+
+  // 先留一小段启动窗口给队列消费者，避免 t=0 立刻发一次必然 pending 的空轮询
+  if (fixedInterval === undefined) {
+    await new Promise((resolve) => setTimeout(resolve, DEFAULT_POLL_SCHEDULE[0]))
+  }
 
   while (Date.now() < deadline) {
     const job = await request<JobDto>(`/jobs/${jobId}`)
     options.onProgress?.(job)
     if (job.status === 'success' || job.status === 'failed' || job.status === 'unconfirmed') return job
-    await new Promise((resolve) => setTimeout(resolve, interval))
+    const delay =
+      fixedInterval ??
+      DEFAULT_POLL_SCHEDULE[Math.min(attempt + 1, DEFAULT_POLL_SCHEDULE.length - 1)]!
+    attempt += 1
+    await new Promise((resolve) => setTimeout(resolve, delay))
   }
   throw new ApiError('任务仍在执行，请稍后在日志中查看结果', 408, 'job_timeout')
 }
@@ -536,7 +549,7 @@ export const api = {
   session: (overview = false) =>
     request<SessionResponse>(`/auth/session${overview ? '?overview=1' : ''}`),
   login: (username: string, password: string, turnstileToken: string) =>
-    request<{ authenticated: boolean }>('/auth/login', json({ username, password, turnstile_token: turnstileToken })),
+    request<SessionResponse>('/auth/login', json({ username, password, turnstile_token: turnstileToken })),
   logout: () => request<{ authenticated: boolean }>('/auth/logout', { method: 'POST' }),
 
   // 只读

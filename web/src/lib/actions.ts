@@ -8,7 +8,7 @@
 import { ApiError, api, waitForJob, type AcceptedJob } from '@/api/client'
 import { store, toast } from '@/lib/store'
 
-/** 探测会话，已登录时顺带拿回概览，避免二次往返。 */
+/** 探测会话，已登录时顺带拿回概览与设置，单次请求直达主页。 */
 export async function bootstrap(): Promise<void> {
   try {
     const session = await api.session(true)
@@ -17,9 +17,10 @@ export async function bootstrap(): Promise<void> {
         phase: 'ready',
         session,
         overview: session.overview ?? null,
+        settings: session.settings ?? null,
         bootError: '',
       })
-      void loadSettings()
+      if (!session.settings) void loadSettings()
       if (!session.overview) void loadOverview()
     } else {
       store.update({ phase: 'unauthenticated', session, bootError: '' })
@@ -35,11 +36,19 @@ export async function login(
   password: string,
   turnstileToken: string,
 ): Promise<void> {
-  await api.login(username, password, turnstileToken)
-  await bootstrap()
-  if (store.get().phase !== 'ready') {
+  const session = await api.login(username, password, turnstileToken)
+  if (!session.authenticated) {
     throw new ApiError('登录会话未生效，请检查浏览器 Cookie 设置', 0)
   }
+  store.update({
+    phase: 'ready',
+    session,
+    overview: session.overview ?? null,
+    settings: session.settings ?? null,
+    bootError: '',
+  })
+  if (!session.settings) void loadSettings()
+  if (!session.overview) void loadOverview()
 }
 
 export async function logout(): Promise<void> {

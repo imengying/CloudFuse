@@ -69,6 +69,7 @@ use crate::provider::{
 // ===========================================================================
 
 const LOGIN_FAILURE_DELAY_MS: u64 = 350;
+const SESSION_TOUCH_INTERVAL_MS: i64 = 300_000;
 const MAX_JOBS: u32 = 50;
 const MAX_EVENTS: u32 = 200;
 
@@ -141,11 +142,8 @@ struct AppCtx {
 }
 
 impl AppCtx {
-    async fn load(env: &Env) -> worker::Result<Self> {
-        let master = MasterKey::from_env(env)
-            .map_err(|err| worker::Error::RustError(err.to_string()))?;
-        let db = Db::new(env);
-        let settings_map = db.get_settings_map().await?;
+    fn from_settings(env: Env, master: MasterKey, settings_map: HashMap<String, String>) -> Self {
+        let db = Db::new(&env);
         let timezone = settings_map
             .get(setting_key::TIMEZONE)
             .cloned()
@@ -154,14 +152,22 @@ impl AppCtx {
         let advanced = models::AdvancedConfig::from_map(&settings_map);
         logging::set_level(logging::Level::parse(&advanced.log_level));
 
-        Ok(Self {
-            env: env.clone(),
+        Self {
+            env,
             db,
             crypto: Crypto::new(master),
             timezone,
             advanced,
             settings_map,
-        })
+        }
+    }
+
+    async fn load(env: &Env) -> worker::Result<Self> {
+        let master = MasterKey::from_env(env)
+            .map_err(|err| worker::Error::RustError(err.to_string()))?;
+        let db = Db::new(env);
+        let settings_map = db.get_settings_map().await?;
+        Ok(Self::from_settings(env.clone(), master, settings_map))
     }
 
     fn turnstile_gate(&self) -> TurnstileGate {
@@ -191,23 +197,27 @@ impl AppCtx {
             String::new()
         }
     }
+}
 
-    fn session_claims(&self, req: &Request) -> Option<SessionClaims> {
-        let header = req.headers().get("Cookie").ok().flatten();
-        let token = session_token_from_cookie(header.as_deref())?;
-        match SessionToken::new(self.crypto.key()).verify(&token, now_ms()) {
-            TokenState::Valid { expires_at, sid } => Some(SessionClaims { expires_at, sid }),
-            _ => None,
-        }
+fn session_claims_with_key(master: &MasterKey, req: &Request, now: i64) -> Option<SessionClaims> {
+    let header = req.headers().get("Cookie").ok().flatten();
+    let token = session_token_from_cookie(header.as_deref())?;
+    match SessionToken::new(master).verify(&token, now) {
+        TokenState::Valid { expires_at, sid } => Some(SessionClaims { expires_at, sid }),
+        _ => None,
     }
+}
 
-    async fn session_from_request(&self, req: &Request) -> Option<SessionClaims> {
-        let claims = self.session_claims(req)?;
-        match self.db.session_is_active(&claims.sid, now_ms()).await {
-            Ok(true) => Some(claims),
-            _ => None,
-        }
+/// 仅在距上次活跃超过 5 分钟时通过 `wait_until` 异步刷新 `last_seen_at`，不阻塞响应路径。
+fn maybe_touch_session(ctx: &Context, db: &Db, sid: &str, last_seen_at: i64, now: i64) {
+    if now.saturating_sub(last_seen_at) < SESSION_TOUCH_INTERVAL_MS {
+        return;
     }
+    let db = db.clone();
+    let sid = sid.to_string();
+    ctx.wait_until(async move {
+        let _ = db.touch_session(&sid, now).await;
+    });
 }
 
 struct SessionClaims {
@@ -737,6 +747,10 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
 
 async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
     // 1 次 D1 `batch()` RPC 替代 O(5N+5) N+1 查询，最大化降低延迟与请求开销。
+    Ok(assemble_overview(app, app.db.load_overview_snapshot().await?))
+}
+
+fn assemble_overview(app: &AppCtx, snapshot: db::OverviewSnapshot) -> OverviewOut {
     let db::OverviewSnapshot {
         accounts,
         dns_groups,
@@ -745,7 +759,7 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
         usage: all_usage,
         dns_records: mut dns_records_map,
         balances: mut balances_map,
-    } = app.db.load_overview_snapshot().await?;
+    } = snapshot;
 
     let mut instances_map: HashMap<i64, Vec<InstanceRow>> = HashMap::new();
     for row in all_instances {
@@ -886,12 +900,12 @@ async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
 
     let groups_dto = assemble_dns_group_dtos(&dns_groups, &accounts, &all_rules);
     let summary = build_summary(&out);
-    Ok(OverviewOut {
+    OverviewOut {
         accounts: out,
         summary,
         timezone: app.timezone.clone(),
         dns_groups: groups_dto,
-    })
+    }
 }
 
 /// 实例 DTO。**电源相关字段只在能力允许时出现**，前端无需二次判断。
@@ -1075,29 +1089,67 @@ fn build_quotas(
 // 认证
 // ===========================================================================
 
-async fn handle_session(app: &AppCtx, req: &Request) -> worker::Result<Response> {
+#[derive(Serialize)]
+struct SessionOut {
+    authenticated: bool,
+    turnstile_site_key: String,
+    expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overview: Option<OverviewOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settings: Option<serde_json::Value>,
+}
+
+async fn handle_session(
+    env: Env,
+    ctx: &Context,
+    db: Db,
+    master: MasterKey,
+    req: &Request,
+    now: i64,
+) -> worker::Result<Response> {
     let params = query_map(req);
     let want_overview = query_str(&params, "overview") == Some("1");
-    let claims = app.session_from_request(req).await;
-    let mut overview = None;
-    if want_overview && let Some(claims) = &claims {
-        let _ = app.db.touch_session(&claims.sid, now_ms()).await;
-        overview = Some(build_overview(app).await?);
+    let cookie_claims = session_claims_with_key(&master, req, now);
+
+    if want_overview && let Some(claims) = cookie_claims {
+        let (settings_map, last_seen, snapshot) =
+            db.load_bootstrap_snapshot(&claims.sid, now).await?;
+        let app = AppCtx::from_settings(env, master, settings_map);
+        return if let Some(last_seen) = last_seen {
+            maybe_touch_session(ctx, &app.db, &claims.sid, last_seen, now);
+            ok(&SessionOut {
+                authenticated: true,
+                turnstile_site_key: app.turnstile_site_key(),
+                expires_at: Some(claims.expires_at),
+                overview: Some(assemble_overview(&app, snapshot)),
+                settings: Some(settings_payload(&app)),
+            })
+        } else {
+            ok(&SessionOut {
+                authenticated: false,
+                turnstile_site_key: app.turnstile_site_key(),
+                expires_at: None,
+                overview: None,
+                settings: None,
+            })
+        };
     }
 
-    #[derive(Serialize)]
-    struct Out {
-        authenticated: bool,
-        turnstile_site_key: String,
-        expires_at: Option<i64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        overview: Option<OverviewOut>,
+    let sid = cookie_claims.as_ref().map(|c| c.sid.as_str());
+    let (settings_map, last_seen) = db.load_request_context(sid, now).await?;
+    let app = AppCtx::from_settings(env, master, settings_map);
+    let active_claims = cookie_claims.filter(|_| last_seen.is_some());
+    if let (Some(claims), Some(last_seen)) = (&active_claims, last_seen) {
+        maybe_touch_session(ctx, &app.db, &claims.sid, last_seen, now);
     }
-    ok(&Out {
-        authenticated: claims.is_some(),
+
+    ok(&SessionOut {
+        authenticated: active_claims.is_some(),
         turnstile_site_key: app.turnstile_site_key(),
-        expires_at: claims.as_ref().map(|c| c.expires_at),
-        overview,
+        expires_at: active_claims.as_ref().map(|c| c.expires_at),
+        overview: None,
+        settings: None,
     })
 }
 
@@ -1116,7 +1168,13 @@ fn request_is_https(req: &Request) -> bool {
         .unwrap_or(true)
 }
 
-async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
+async fn handle_login(
+    env: Env,
+    db: Db,
+    master: MasterKey,
+    mut req: Request,
+    now: i64,
+) -> worker::Result<Response> {
     if !same_origin_ok(&req) {
         return error_with_code(403, "跨站请求被拒绝", "cross_origin");
     }
@@ -1127,15 +1185,15 @@ async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response
     let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
     sha2::Digest::update(&mut hasher, ip.as_bytes());
     let bucket = format!("ip:{}", hex::encode(sha2::Digest::finalize(hasher)));
-    if !app
-        .db
-        .allow_login(&bucket, now_ms(), 10, 5 * 60_000)
-        .await?
-    {
+    let (settings_map, allowed) = db
+        .load_login_bootstrap(&bucket, now, 10, 5 * 60_000)
+        .await?;
+    if !allowed {
         let mut response = error_with_code(429, "登录尝试过于频繁，请 5 分钟后重试", "login_rate_limited")?;
         response.headers_mut().set("Retry-After", "300")?;
         return Ok(response);
     }
+    let app = AppCtx::from_settings(env, master, settings_map);
 
     let payload: LoginRequest = match read_json(&mut req).await {
         Ok(payload) => payload,
@@ -1177,7 +1235,7 @@ async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response
     if username.is_empty() || payload.password.is_empty() {
         return error_response(400, "请填写用户名与密码");
     }
-    if env_value(app, "ADMIN_USERNAME").is_none() || env_value(app, "ADMIN_PASSWORD").is_none() {
+    if env_value(&app, "ADMIN_USERNAME").is_none() || env_value(&app, "ADMIN_PASSWORD").is_none() {
         return error_with_code(
             500,
             "尚未配置登录凭据：请在 Cloudflare 控制台 Settings → Variables and Secrets 中添加 ADMIN_USERNAME 与 ADMIN_PASSWORD（类型为 Secret）",
@@ -1185,34 +1243,43 @@ async fn handle_login(app: &AppCtx, mut req: Request) -> worker::Result<Response
         );
     }
 
-    if !verify_credentials(app, username, &payload.password) {
+    if !verify_credentials(&app, username, &payload.password) {
         sleep_ms(LOGIN_FAILURE_DELAY_MS).await;
         return error_with_code(401, "用户名或密码不正确", "invalid_credentials");
     }
 
+    let issued_at = now_ms();
     let sid = random_hex(16)?;
+    let expires_at = issued_at + app.advanced.session_ttl_ms;
     let token = SessionToken::new(app.crypto.key()).issue(
-        now_ms(),
+        issued_at,
         app.advanced.session_ttl_ms,
         &sid,
     )?;
-    let previous = app.session_claims(&req).map(|c| c.sid);
-    app.db
-        .create_session(
+    let previous = session_claims_with_key(app.crypto.key(), &req, issued_at).map(|c| c.sid);
+    let snapshot = app
+        .db
+        .create_session_with_overview(
             &models::SessionRow {
                 sid: sid.clone(),
                 ua: client_ua(&req),
                 ip,
-                created_at: now_ms(),
-                last_seen_at: now_ms(),
-                expires_at: now_ms() + app.advanced.session_ttl_ms,
+                created_at: issued_at,
+                last_seen_at: issued_at,
+                expires_at,
             },
             previous.as_deref(),
         )
         .await?;
 
     json_response(
-        &serde_json::json!({ "authenticated": true }),
+        &SessionOut {
+            authenticated: true,
+            turnstile_site_key: app.turnstile_site_key(),
+            expires_at: Some(expires_at),
+            overview: Some(assemble_overview(&app, snapshot)),
+            settings: Some(settings_payload(&app)),
+        },
         200,
         Some(session_cookie(
             &token,
@@ -1264,9 +1331,9 @@ async fn verify_turnstile(
         .unwrap_or(false))
 }
 
-async fn handle_logout(app: &AppCtx, req: &Request) -> worker::Result<Response> {
-    if let Some(claims) = app.session_claims(req) {
-        let _ = app.db.delete_session(&claims.sid).await;
+async fn handle_logout(db: &Db, master: &MasterKey, req: &Request, now: i64) -> worker::Result<Response> {
+    if let Some(claims) = session_claims_with_key(master, req, now) {
+        let _ = db.delete_session(&claims.sid).await;
     }
     json_response(
         &serde_json::json!({ "authenticated": false }),
@@ -1328,10 +1395,13 @@ async fn handle_cron_preview(req: &Request) -> worker::Result<Response> {
 // 路由
 // ===========================================================================
 
-async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
+async fn route_request(
+    env: Env,
+    ctx: Context,
+    req: Request,
+    path: &str,
+) -> worker::Result<Response> {
     let method = req.method();
-    let url = req.url()?;
-    let path = url.path().to_string();
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     // segments[0] = "api", [1] = "v1", [2] = 资源 ...
     if segments.len() < 3 || segments[0] != "api" || segments[1] != "v1" {
@@ -1339,38 +1409,100 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
     }
     let resource = segments[2];
 
-    // ---- 公开路由 ----
+    // ---- 零 D1 公开路由 ----
     match (resource, method.clone()) {
-        ("auth", Method::Get) if segments.get(3) == Some(&"session") => {
-            return handle_session(app, &req).await;
-        }
-        ("auth", Method::Post) if segments.get(3) == Some(&"login") => {
-            return handle_login(app, req).await;
-        }
-        ("auth", Method::Post) if segments.get(3) == Some(&"logout") => {
-            return handle_logout(app, &req).await;
-        }
-        ("providers", Method::Get) => {
-            return ok(&provider_meta());
-        }
+        ("providers", Method::Get) => return ok(&provider_meta()),
         ("cron", Method::Get) if segments.get(3) == Some(&"preview") => {
             return handle_cron_preview(&req).await;
         }
         _ => {}
     }
 
-    // ---- 受保护路由 ----
-    let Some(claims) = app.session_from_request(&req).await else {
+    let master = match MasterKey::from_env(&env) {
+        Ok(key) => key,
+        Err(err) => {
+            let err = worker::Error::RustError(err.to_string());
+            log_error!("初始化失败：{err}");
+            return error_response(500, migration_hint(&err));
+        }
+    };
+    let db = Db::new(&env);
+    let now = now_ms();
+
+    // ---- 认证路由（各自走最小 D1 批次） ----
+    match (resource, method.clone()) {
+        ("auth", Method::Get) if segments.get(3) == Some(&"session") => {
+            return handle_session(env, &ctx, db, master, &req, now).await;
+        }
+        ("auth", Method::Post) if segments.get(3) == Some(&"login") => {
+            return handle_login(env, db, master, req, now).await;
+        }
+        ("auth", Method::Post) if segments.get(3) == Some(&"logout") => {
+            return handle_logout(&db, &master, &req, now).await;
+        }
+        _ => {}
+    }
+
+    // ---- 受保护路由：先验 HMAC Cookie（未登录直接 401，零 D1 往返） ----
+    let Some(claims) = session_claims_with_key(&master, &req, now) else {
         return error_with_code(401, "请先登录", "unauthenticated");
     };
-    let _ = app.db.touch_session(&claims.sid, now_ms()).await;
+
+    // 高频读路径直连单次 D1 batch：概览页 1 次 RTT，任务轮询免读 settings 1 次 RTT
+    if method == Method::Get
+        && (resource == "overview" || (resource == "accounts" && segments.len() == 3))
+    {
+        let (settings_map, last_seen, snapshot) =
+            db.load_bootstrap_snapshot(&claims.sid, now).await?;
+        let Some(last_seen) = last_seen else {
+            return error_with_code(401, "请先登录", "unauthenticated");
+        };
+        let app = AppCtx::from_settings(env, master, settings_map);
+        maybe_touch_session(&ctx, &app.db, &claims.sid, last_seen, now);
+        return ok(&assemble_overview(&app, snapshot));
+    }
+
+    if method == Method::Get
+        && resource == "jobs"
+        && segments.len() == 4
+        && !segments[3].is_empty()
+        && segments[3].len() <= 64
+    {
+        let (last_seen, job) = db.load_job_with_session(&claims.sid, segments[3], now).await?;
+        let Some(last_seen) = last_seen else {
+            return error_with_code(401, "请先登录", "unauthenticated");
+        };
+        maybe_touch_session(&ctx, &db, &claims.sid, last_seen, now);
+        return match job {
+            Some(row) => ok(&JobDto::from(&row)),
+            None => error_response(404, "任务不存在"),
+        };
+    }
+
+    let (settings_map, last_seen) = db.load_request_context(Some(&claims.sid), now).await?;
+    let Some(last_seen) = last_seen else {
+        return error_with_code(401, "请先登录", "unauthenticated");
+    };
+    let app = AppCtx::from_settings(env, master, settings_map);
+    maybe_touch_session(&ctx, &app.db, &claims.sid, last_seen, now);
+
     // 写操作校验同源（纵深防御，SameSite=Strict 之外再挡一层）
     if !matches!(method, Method::Get) && !same_origin_ok(&req) {
         return error_with_code(403, "跨站请求被拒绝", "cross_origin");
     }
 
+    route_protected(&app, &claims, req, method, resource, &segments).await
+}
+
+async fn route_protected(
+    app: &AppCtx,
+    claims: &SessionClaims,
+    mut req: Request,
+    method: Method,
+    resource: &str,
+    segments: &[&str],
+) -> worker::Result<Response> {
     match (resource, method.clone()) {
-        ("overview", Method::Get) => return ok(&build_overview(app).await?),
         ("refresh", Method::Post) => {
             let accounts = app.db.enabled_account_ids().await?;
             let job_id = random_id()?;
@@ -1514,9 +1646,6 @@ async fn route_api(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
         // 账号集合：只有 /accounts 恰好两段时才是「新建」
         ("accounts", Method::Post) if segments.len() == 3 => {
             return handle_create_account(app, req).await;
-        }
-        ("accounts", Method::Get) if segments.len() == 3 => {
-            return ok(&build_overview(app).await?);
         }
         _ => {}
     }
@@ -1675,7 +1804,7 @@ async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response>
     })
 }
 
-fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
+fn settings_payload(app: &AppCtx) -> serde_json::Value {
     let telegram: models::TelegramConfig =
         Db::json_from_map(&app.settings_map, setting_key::TELEGRAM);
     let bark: models::BarkConfig = Db::json_from_map(&app.settings_map, setting_key::BARK);
@@ -1685,7 +1814,7 @@ fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
         Db::json_from_map(&app.settings_map, setting_key::DAILY_REPORT);
 
     // 只下发「是否已配置」，绝不下发密文
-    ok(&serde_json::json!({
+    serde_json::json!({
         "timezone": app.timezone,
         "timezone_options": models::TIMEZONE_OPTIONS,
         "advanced": app.advanced,
@@ -1708,7 +1837,11 @@ fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
         },
         "daily_report": daily_report,
         "providers": provider_meta(),
-    }))
+    })
+}
+
+fn handle_get_settings(app: &AppCtx) -> worker::Result<Response> {
+    ok(&settings_payload(app))
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -1862,21 +1995,20 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
 // ===========================================================================
 
 #[event(fetch)]
-pub async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
-    if !req.url()?.path().starts_with("/api/") {
+pub async fn fetch(req: Request, env: Env, ctx: Context) -> worker::Result<Response> {
+    let path = req.url()?.path().to_string();
+    if !path.starts_with("/api/") {
         return env.assets("ASSETS")?.fetch_request(req).await;
     }
-    let app = match AppCtx::load(&env).await {
-        Ok(app) => app,
-        Err(err) => {
-            log_error!("初始化失败：{err}");
-            return error_response(500, migration_hint(&err));
-        }
-    };
 
-    match route_api(&app, req).await {
+    match route_request(env, ctx, req, &path).await {
         Ok(response) => Ok(response),
         Err(err) => {
+            let lowered = err.to_string().to_ascii_lowercase();
+            if lowered.contains("no such table") || lowered.contains("no such column") {
+                log_error!("初始化失败：{err}");
+                return error_response(500, migration_hint(&err));
+            }
             log_error!("请求处理失败：{err}");
             error_with_code(500, "服务器内部错误", "internal_error")
         }

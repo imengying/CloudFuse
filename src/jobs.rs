@@ -155,9 +155,11 @@ pub async fn execute(
                         return Err(message);
                     }
                 }
-                let _ = db.set_cloud_account_id(*account_id, &identity).await;
             }
-            let _ = db.set_account_verified(*account_id, None, now_ms()).await;
+            let cloud_id = (!identity.is_empty()).then_some(identity.as_str());
+            let _ = db
+                .mark_account_verified(*account_id, cloud_id, None, now_ms())
+                .await;
 
             // 顺带做一次完整采集：让用户保存账号后立刻看到实例与用量，
             // 而不是等到下一轮 Cron。失败不影响「凭据有效」这个结论。

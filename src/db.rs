@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use serde::de::DeserializeOwned;
 use worker::wasm_bindgen::JsValue;
-use worker::{D1Database, D1PreparedStatement, Env};
+use worker::{D1Database, D1PreparedStatement, D1Result, Env};
 
 use crate::models::{
     AccountRow, CHART_DAILY_POINTS, CHART_HOURLY_POINTS, EventLogFilter, EventLogRow,
@@ -198,13 +198,140 @@ impl Db {
 
     /// 一次读取全部配置键值。
     pub async fn get_settings_map(&self) -> worker::Result<HashMap<String, String>> {
-        #[derive(serde::Deserialize)]
-        struct KvRow {
-            key: String,
-            value: String,
+        let stmt = self.stmt("SELECT key, value FROM settings")?;
+        let result = stmt.all().await?;
+        parse_settings_result(&result)
+    }
+
+    /// 单次 `D1 batch()` 拉取 `settings` 与当前会话的 `last_seen_at`（用于所有常规 API 请求）。
+    pub async fn load_request_context(
+        &self,
+        sid: Option<&str>,
+        now: i64,
+    ) -> worker::Result<(HashMap<String, String>, Option<i64>)> {
+        let Some(sid) = sid else {
+            return Ok((self.get_settings_map().await?, None));
+        };
+        let conn = self.conn()?;
+        let results = conn
+            .batch(vec![
+                conn.prepare("SELECT key, value FROM settings"),
+                conn.prepare("SELECT last_seen_at FROM sessions WHERE sid = ? AND expires_at > ?")
+                    .bind(&[j_text(sid), j_i64(now)])?,
+            ])
+            .await?;
+        if results.len() != 2 {
+            return Err(worker::Error::RustError("D1 请求上下文批量查询结果数异常".into()));
         }
-        let rows: Vec<KvRow> = self.query("SELECT key, value FROM settings", &[]).await?;
-        Ok(rows.into_iter().map(|row| (row.key, row.value)).collect())
+        Ok((
+            parse_settings_result(&results[0])?,
+            parse_session_last_seen(&results[1])?,
+        ))
+    }
+
+    /// 单次 `D1 batch()` 拉取主页首屏所需的 `settings`、`sessions` 与 7 张概览表。
+    pub async fn load_bootstrap_snapshot(
+        &self,
+        sid: &str,
+        now: i64,
+    ) -> worker::Result<(HashMap<String, String>, Option<i64>, OverviewSnapshot)> {
+        let conn = self.conn()?;
+        let mut stmts = Vec::with_capacity(9);
+        stmts.push(conn.prepare("SELECT key, value FROM settings"));
+        stmts.push(
+            conn.prepare("SELECT last_seen_at FROM sessions WHERE sid = ? AND expires_at > ?")
+                .bind(&[j_text(sid), j_i64(now)])?,
+        );
+        stmts.extend(overview_statements(&conn));
+        let results = conn.batch(stmts).await?;
+        if results.len() != 9 {
+            return Err(worker::Error::RustError("D1 首屏批量查询结果数异常".into()));
+        }
+        let settings = parse_settings_result(&results[0])?;
+        let last_seen = parse_session_last_seen(&results[1])?;
+        let overview = parse_overview_results(&results[2..])?;
+        Ok((settings, last_seen, overview))
+    }
+
+    /// 单次 `D1 batch()` 读取登录所需 `settings` 并原子递增 IP 登录计数。
+    pub async fn load_login_bootstrap(
+        &self,
+        bucket: &str,
+        now: i64,
+        limit: i64,
+        window_ms: i64,
+    ) -> worker::Result<(HashMap<String, String>, bool)> {
+        let conn = self.conn()?;
+        let results = conn
+            .batch(vec![
+                conn.prepare("SELECT key, value FROM settings"),
+                conn.prepare(
+                    "INSERT INTO login_attempts (bucket, attempts, expires_at) VALUES (?, 1, ?)
+                     ON CONFLICT(bucket) DO UPDATE SET
+                        attempts = CASE WHEN login_attempts.expires_at <= ? THEN 1
+                                        ELSE login_attempts.attempts + 1 END,
+                        expires_at = CASE WHEN login_attempts.expires_at <= ? THEN excluded.expires_at
+                                          ELSE login_attempts.expires_at END
+                     WHERE login_attempts.expires_at <= ? OR login_attempts.attempts < ?",
+                )
+                .bind(&[
+                    j_text(bucket),
+                    j_i64(now + window_ms),
+                    j_i64(now),
+                    j_i64(now),
+                    j_i64(now),
+                    j_i64(limit),
+                ])?,
+            ])
+            .await?;
+        if results.len() != 2 {
+            return Err(worker::Error::RustError("D1 登录前置批量查询结果数异常".into()));
+        }
+        let settings = parse_settings_result(&results[0])?;
+        if !results[1].success() {
+            return Err(worker::Error::RustError(
+                results[1]
+                    .error()
+                    .unwrap_or_else(|| "D1 登录限流写入失败".into()),
+            ));
+        }
+        let allowed = results[1]
+            .meta()?
+            .and_then(|meta| meta.changes)
+            .unwrap_or(0)
+            > 0;
+        Ok((settings, allowed))
+    }
+
+    /// 单次 `D1 batch()` 校验会话并读取单条任务状态（供轮询 `GET /jobs/:id` 使用，免去读 `settings`）。
+    pub async fn load_job_with_session(
+        &self,
+        sid: &str,
+        job_id: &str,
+        now: i64,
+    ) -> worker::Result<(Option<i64>, Option<JobRow>)> {
+        let conn = self.conn()?;
+        let results = conn
+            .batch(vec![
+                conn.prepare("SELECT last_seen_at FROM sessions WHERE sid = ? AND expires_at > ?")
+                    .bind(&[j_text(sid), j_i64(now)])?,
+                conn.prepare("SELECT * FROM jobs WHERE id = ?")
+                    .bind(&[j_text(job_id)])?,
+            ])
+            .await?;
+        if results.len() != 2 {
+            return Err(worker::Error::RustError("D1 任务状态批量查询结果数异常".into()));
+        }
+        let last_seen = parse_session_last_seen(&results[0])?;
+        if !results[1].success() {
+            return Err(worker::Error::RustError(
+                results[1]
+                    .error()
+                    .unwrap_or_else(|| "D1 任务查询失败".into()),
+            ));
+        }
+        let job = results[1].results::<JobRow>()?.into_iter().next();
+        Ok((last_seen, job))
     }
 
     pub async fn set_setting(&self, key: &str, value: &str, now: i64) -> worker::Result<()> {
@@ -390,11 +517,32 @@ impl Db {
             .collect())
     }
 
-    /// 写入云端账号 ID。
-    pub async fn set_cloud_account_id(&self, id: i64, cloud_id: &str) -> worker::Result<()> {
+    /// 一次性写入账号校验状态（可选同时写入 `cloud_account_id`，减少一次 D1 往返）。
+    pub async fn mark_account_verified(
+        &self,
+        id: i64,
+        cloud_id: Option<&str>,
+        error: Option<&str>,
+        now: i64,
+    ) -> worker::Result<()> {
         self.exec(
-            "UPDATE accounts SET cloud_account_id = ? WHERE id = ?",
-            &[j_text(cloud_id), j_i64(id)],
+            "UPDATE accounts
+             SET cloud_account_id = COALESCE(?, cloud_account_id),
+                 verified_at = ?,
+                 last_error = ?,
+                 updated_at = ?
+             WHERE id = ?",
+            &[
+                j_opt_text(cloud_id),
+                if error.is_none() {
+                    j_i64(now)
+                } else {
+                    JsValue::NULL
+                },
+                j_opt_text(error),
+                j_i64(now),
+                j_i64(id),
+            ],
         )
         .await?;
         Ok(())
@@ -428,21 +576,7 @@ impl Db {
         error: Option<&str>,
         now: i64,
     ) -> worker::Result<()> {
-        self.exec(
-            "UPDATE accounts SET verified_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
-            &[
-                if error.is_none() {
-                    j_i64(now)
-                } else {
-                    JsValue::NULL
-                },
-                j_opt_text(error),
-                j_i64(now),
-                j_i64(id),
-            ],
-        )
-        .await?;
-        Ok(())
+        self.mark_account_verified(id, None, error, now).await
     }
 
     /// 仅更新账号的最近错误（不清除已通过的 `verified_at`）。
@@ -1271,129 +1405,9 @@ impl Db {
 
     /// 一次 D1 `batch()` RPC 原子拉取概览页所需的全部 7 张表快照。
     pub async fn load_overview_snapshot(&self) -> worker::Result<OverviewSnapshot> {
-        #[derive(serde::Deserialize)]
-        struct DnsGroupRow {
-            id: i64,
-            name: String,
-            zone_id: String,
-            suffix: String,
-            token_enc: String,
-            created_at: i64,
-            updated_at: i64,
-        }
-        #[derive(serde::Deserialize)]
-        struct DnsRecRow {
-            account_id: i64,
-            scope: String,
-            subject: String,
-            record_type: String,
-            published_ip: Option<String>,
-            desired_state: String,
-            last_error: Option<String>,
-        }
-        #[derive(serde::Deserialize)]
-        struct BalanceRow {
-            account_id: i64,
-            amount: f64,
-            currency: Option<String>,
-            cash: Option<f64>,
-            credit: Option<f64>,
-            sampled_at: i64,
-        }
-
         let conn = self.conn()?;
-        let results = conn
-            .batch(vec![
-                conn.prepare("SELECT * FROM accounts ORDER BY id"),
-                conn.prepare(
-                    "SELECT id, name, zone_id, suffix, token_enc, created_at, updated_at
-                     FROM dns_groups ORDER BY name COLLATE NOCASE",
-                ),
-                conn.prepare("SELECT * FROM instances ORDER BY account_id, region, instance_key"),
-                conn.prepare("SELECT * FROM quota_rules ORDER BY account_id, scope, subject"),
-                conn.prepare("SELECT * FROM usage_current ORDER BY account_id, scope, subject"),
-                conn.prepare(
-                    "SELECT account_id, scope, subject, record_type, published_ip, desired_state, last_error
-                     FROM dns_records",
-                ),
-                conn.prepare(
-                    "SELECT account_id, amount, currency, cash, credit, sampled_at FROM balances",
-                ),
-            ])
-            .await?;
-
-        if results.len() != 7 {
-            return Err(worker::Error::RustError("D1 概览批量查询结果数异常".into()));
-        }
-        for res in &results {
-            if !res.success() {
-                return Err(worker::Error::RustError(
-                    res.error().unwrap_or_else(|| "D1 概览批量查询失败".into()),
-                ));
-            }
-        }
-
-        let accounts: Vec<AccountRow> = results[0].results()?;
-        let dns_groups: Vec<crate::dns::DnsGroup> = results[1]
-            .results::<DnsGroupRow>()?
-            .into_iter()
-            .map(|row| crate::dns::DnsGroup {
-                id: row.id,
-                name: row.name,
-                zone_id: row.zone_id,
-                suffix: row.suffix,
-                token_enc: row.token_enc,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-            })
-            .collect();
-        let instances: Vec<InstanceRow> = results[2].results()?;
-        let rules: Vec<QuotaRuleRow> = results[3].results()?;
-        let usage: Vec<UsageCurrentRow> = results[4].results()?;
-
-        let mut dns_records: HashMap<i64, Vec<DnsRecordView>> = HashMap::new();
-        for row in results[5].results::<DnsRecRow>()? {
-            dns_records
-                .entry(row.account_id)
-                .or_default()
-                .push(DnsRecordView {
-                    scope: row.scope,
-                    subject: row.subject,
-                    record_type: row.record_type,
-                    published_ip: row.published_ip,
-                    desired_state: row.desired_state,
-                    last_error: row.last_error,
-                });
-        }
-
-        let balances: HashMap<i64, (crate::provider::Balance, i64)> = results[6]
-            .results::<BalanceRow>()?
-            .into_iter()
-            .map(|r| {
-                (
-                    r.account_id,
-                    (
-                        crate::provider::Balance {
-                            amount: r.amount,
-                            currency: r.currency,
-                            cash: r.cash,
-                            credit: r.credit,
-                        },
-                        r.sampled_at,
-                    ),
-                )
-            })
-            .collect();
-
-        Ok(OverviewSnapshot {
-            accounts,
-            dns_groups,
-            instances,
-            rules,
-            usage,
-            dns_records,
-            balances,
-        })
+        let results = conn.batch(overview_statements(&conn)).await?;
+        parse_overview_results(&results)
     }
 
     pub async fn get_dns_record(
@@ -1639,71 +1653,49 @@ impl Db {
     // sessions / 登录限流
     // =======================================================================
 
-    /// 固定窗口原子计数：并发请求不能绕过额度，超额请求不继续写库。
-    pub async fn allow_login(
-        &self,
-        bucket: &str,
-        now: i64,
-        limit: i64,
-        window_ms: i64,
-    ) -> worker::Result<bool> {
-        Ok(self
-            .exec(
-                "INSERT INTO login_attempts (bucket, attempts, expires_at) VALUES (?, 1, ?)
-                 ON CONFLICT(bucket) DO UPDATE SET
-                    attempts = CASE WHEN login_attempts.expires_at <= ? THEN 1
-                                    ELSE login_attempts.attempts + 1 END,
-                    expires_at = CASE WHEN login_attempts.expires_at <= ? THEN excluded.expires_at
-                                      ELSE login_attempts.expires_at END
-                 WHERE login_attempts.expires_at <= ? OR login_attempts.attempts < ?",
-                &[
-                    j_text(bucket),
-                    j_i64(now + window_ms),
-                    j_i64(now),
-                    j_i64(now),
-                    j_i64(now),
-                    j_i64(limit),
-                ],
-            )
-            .await?
-            > 0)
-    }
-
-    pub async fn create_session(
+    /// 单次 `D1 batch()` 创建会话（必要时删除旧会话）并顺带拉取概览快照，登录一次往返直达主页。
+    pub async fn create_session_with_overview(
         &self,
         row: &SessionRow,
         previous_sid: Option<&str>,
-    ) -> worker::Result<()> {
+    ) -> worker::Result<OverviewSnapshot> {
+        let conn = self.conn()?;
+        let mut stmts = Vec::with_capacity(9);
         if let Some(sid) = previous_sid {
-            self.delete_session(sid).await?;
+            stmts.push(
+                conn.prepare("DELETE FROM sessions WHERE sid = ?")
+                    .bind(&[j_text(sid)])?,
+            );
         }
-        self.exec(
-            "INSERT INTO sessions (sid, ua, ip, created_at, last_seen_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
-            &[
+        stmts.push(
+            conn.prepare(
+                "INSERT INTO sessions (sid, ua, ip, created_at, last_seen_at, expires_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&[
                 j_text(&row.sid),
                 j_text(&row.ua),
                 j_text(&row.ip),
                 j_i64(row.created_at),
                 j_i64(row.last_seen_at),
                 j_i64(row.expires_at),
-            ],
-        )
-        .await?;
-        Ok(())
+            ])?,
+        );
+        let overview_offset = stmts.len();
+        stmts.extend(overview_statements(&conn));
+
+        let results = conn.batch(stmts).await?;
+        for res in &results[..overview_offset] {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "D1 创建会话失败".into()),
+                ));
+            }
+        }
+        parse_overview_results(&results[overview_offset..])
     }
 
-    pub async fn session_is_active(&self, sid: &str, now: i64) -> worker::Result<bool> {
-        Ok(self
-            .query_first::<serde_json::Value>(
-                "SELECT 1 FROM sessions WHERE sid = ? AND expires_at > ?",
-                &[j_text(sid), j_i64(now)],
-            )
-            .await?
-            .is_some())
-    }
-
-    /// 刷新 `last_seen_at`（节流：5 分钟内不重复写，省 D1 写配额）。
+    /// 刷新 `last_seen_at`（节流：5 分钟内不重复写，由调用方丢进 `ctx.wait_until` 异步执行）。
     pub async fn touch_session(&self, sid: &str, now: i64) -> worker::Result<()> {
         self.exec(
             "UPDATE sessions SET last_seen_at = ?
@@ -1857,6 +1849,164 @@ pub fn status_key(status: &InstanceStatus) -> &str {
         InstanceStatus::Pending => "pending",
         InstanceStatus::Unknown(_) => "unknown",
     }
+}
+
+fn parse_settings_result(res: &D1Result) -> worker::Result<HashMap<String, String>> {
+    if !res.success() {
+        return Err(worker::Error::RustError(
+            res.error().unwrap_or_else(|| "D1 配置查询失败".into()),
+        ));
+    }
+    #[derive(serde::Deserialize)]
+    struct KvRow {
+        key: String,
+        value: String,
+    }
+    Ok(res
+        .results::<KvRow>()?
+        .into_iter()
+        .map(|row| (row.key, row.value))
+        .collect())
+}
+
+fn parse_session_last_seen(res: &D1Result) -> worker::Result<Option<i64>> {
+    if !res.success() {
+        return Err(worker::Error::RustError(
+            res.error().unwrap_or_else(|| "D1 会话查询失败".into()),
+        ));
+    }
+    #[derive(serde::Deserialize)]
+    struct LastSeenRow {
+        last_seen_at: i64,
+    }
+    Ok(res
+        .results::<LastSeenRow>()?
+        .into_iter()
+        .next()
+        .map(|row| row.last_seen_at))
+}
+
+fn overview_statements(conn: &D1Database) -> Vec<D1PreparedStatement> {
+    vec![
+        conn.prepare("SELECT * FROM accounts ORDER BY id"),
+        conn.prepare(
+            "SELECT id, name, zone_id, suffix, token_enc, created_at, updated_at
+             FROM dns_groups ORDER BY name COLLATE NOCASE",
+        ),
+        conn.prepare("SELECT * FROM instances ORDER BY account_id, region, instance_key"),
+        conn.prepare("SELECT * FROM quota_rules ORDER BY account_id, scope, subject"),
+        conn.prepare("SELECT * FROM usage_current ORDER BY account_id, scope, subject"),
+        conn.prepare(
+            "SELECT account_id, scope, subject, record_type, published_ip, desired_state, last_error
+             FROM dns_records",
+        ),
+        conn.prepare("SELECT account_id, amount, currency, cash, credit, sampled_at FROM balances"),
+    ]
+}
+
+fn parse_overview_results(results: &[D1Result]) -> worker::Result<OverviewSnapshot> {
+    #[derive(serde::Deserialize)]
+    struct DnsGroupRow {
+        id: i64,
+        name: String,
+        zone_id: String,
+        suffix: String,
+        token_enc: String,
+        created_at: i64,
+        updated_at: i64,
+    }
+    #[derive(serde::Deserialize)]
+    struct DnsRecRow {
+        account_id: i64,
+        scope: String,
+        subject: String,
+        record_type: String,
+        published_ip: Option<String>,
+        desired_state: String,
+        last_error: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct BalanceRow {
+        account_id: i64,
+        amount: f64,
+        currency: Option<String>,
+        cash: Option<f64>,
+        credit: Option<f64>,
+        sampled_at: i64,
+    }
+
+    if results.len() != 7 {
+        return Err(worker::Error::RustError("D1 概览批量查询结果数异常".into()));
+    }
+    for res in results {
+        if !res.success() {
+            return Err(worker::Error::RustError(
+                res.error().unwrap_or_else(|| "D1 概览批量查询失败".into()),
+            ));
+        }
+    }
+
+    let accounts: Vec<AccountRow> = results[0].results()?;
+    let dns_groups: Vec<crate::dns::DnsGroup> = results[1]
+        .results::<DnsGroupRow>()?
+        .into_iter()
+        .map(|row| crate::dns::DnsGroup {
+            id: row.id,
+            name: row.name,
+            zone_id: row.zone_id,
+            suffix: row.suffix,
+            token_enc: row.token_enc,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+        .collect();
+    let instances: Vec<InstanceRow> = results[2].results()?;
+    let rules: Vec<QuotaRuleRow> = results[3].results()?;
+    let usage: Vec<UsageCurrentRow> = results[4].results()?;
+
+    let mut dns_records: HashMap<i64, Vec<DnsRecordView>> = HashMap::new();
+    for row in results[5].results::<DnsRecRow>()? {
+        dns_records
+            .entry(row.account_id)
+            .or_default()
+            .push(DnsRecordView {
+                scope: row.scope,
+                subject: row.subject,
+                record_type: row.record_type,
+                published_ip: row.published_ip,
+                desired_state: row.desired_state,
+                last_error: row.last_error,
+            });
+    }
+
+    let balances: HashMap<i64, (crate::provider::Balance, i64)> = results[6]
+        .results::<BalanceRow>()?
+        .into_iter()
+        .map(|r| {
+            (
+                r.account_id,
+                (
+                    crate::provider::Balance {
+                        amount: r.amount,
+                        currency: r.currency,
+                        cash: r.cash,
+                        credit: r.credit,
+                    },
+                    r.sampled_at,
+                ),
+            )
+        })
+        .collect();
+
+    Ok(OverviewSnapshot {
+        accounts,
+        dns_groups,
+        instances,
+        rules,
+        usage,
+        dns_records,
+        balances,
+    })
 }
 
 #[cfg(test)]

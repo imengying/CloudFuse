@@ -306,12 +306,16 @@ pub async fn refresh_account(
     };
 
     // 首次采集顺带确认云侧身份（识别「换号」而非「换密钥」）
-    if runtime.ctx.cloud_account_id.is_none()
-        && let Ok(identity) = runtime.client.probe().await
-        && !identity.is_empty()
-    {
-        let _ = db.set_cloud_account_id(account.id, &identity).await;
-    }
+    let probed_cloud_id = if runtime.ctx.cloud_account_id.is_none() {
+        runtime
+            .client
+            .probe()
+            .await
+            .ok()
+            .filter(|id| !id.is_empty())
+    } else {
+        None
+    };
 
     // 手动刷新路径：余额也强制重查
     let outcome =
@@ -320,13 +324,23 @@ pub async fn refresh_account(
     if outcome.success {
         let warning_text = (!outcome.warnings.is_empty()).then(|| outcome.warnings.join("；"));
         let _ = db
-            .set_account_verified(account.id, warning_text.as_deref(), now_ms())
+            .mark_account_verified(
+                account.id,
+                probed_cloud_id.as_deref(),
+                warning_text.as_deref(),
+                now_ms(),
+            )
             .await;
     } else {
         // 记录账号级错误，让卡片上能直接看到「为什么没数据」
         let detail = outcome.warnings.join("；");
         let _ = db
-            .set_account_verified(account.id, Some(&detail), now_ms())
+            .mark_account_verified(
+                account.id,
+                probed_cloud_id.as_deref(),
+                Some(&detail),
+                now_ms(),
+            )
             .await;
     }
     if !outcome.success && claim_collect_failure_cooldown(db, account.id, now_ms()).await {

@@ -534,6 +534,14 @@ async function login(): Promise<void> {
   assert.equal(response.status, 200, await response.clone().text())
   const setCookie = response.headers.get('set-cookie')
   assert.ok(setCookie, '登录应下发会话 Cookie')
+  const payload = await json<{
+    authenticated: boolean
+    overview?: { accounts: unknown[]; summary: unknown }
+    settings?: { providers: unknown[]; timezone: string }
+  }>(response)
+  assert.equal(payload.authenticated, true)
+  assert.ok(payload.overview && Array.isArray(payload.overview.accounts), '登录响应应直接携带概览快照')
+  assert.ok(payload.settings && Array.isArray(payload.settings.providers), '登录响应应直接携带系统设置')
   cookie = setCookie.split(';')[0] ?? ''
 }
 
@@ -691,6 +699,15 @@ test('未登录访问受保护接口返回 401', async () => {
 
 test('登录后可以读取概览，登出后失效', async () => {
   await login()
+  const boot = await json<{
+    authenticated: boolean
+    overview?: { accounts: unknown[] }
+    settings?: { providers: unknown[] }
+  }>(await call('/api/v1/auth/session?overview=1'))
+  assert.equal(boot.authenticated, true)
+  assert.ok(boot.overview && Array.isArray(boot.overview.accounts), '首屏会话探测应直出概览')
+  assert.ok(boot.settings && Array.isArray(boot.settings.providers), '首屏会话探测应直出设置')
+
   const overview = await call('/api/v1/overview')
   assert.equal(overview.status, 200)
 
