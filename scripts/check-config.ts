@@ -51,6 +51,7 @@ const checks: [string, boolean][] = [
   ['关闭逐请求调用日志', config.observability?.logs?.invocation_logs === false],
   ['部署不重复构建', config.build === undefined],
   ['开启智能调度就近访问 D1', config.placement?.mode === 'smart'],
+  ['关闭默认 workers.dev 与预览域名', config.workers_dev === false && config.preview_urls === false],
   ['Rust 定时器兼容', config.compatibility_flags?.includes('no_nodejs_global_timers') === true],
   ['只允许公网出站', config.compatibility_flags?.includes('global_fetch_strictly_public') === true],
   ['入口', config.main === 'build/worker/shim.mjs'],

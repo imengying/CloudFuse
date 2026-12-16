@@ -24,7 +24,7 @@
 | `ADMIN_USERNAME` | 登录用户名 |
 | `ADMIN_PASSWORD` | 登录密码 |
 
-3. 打开部署域名登录，在网页「设置」中添加云账号、DDNS、Telegram / Bark、日报与 Turnstile。
+3. 在 Worker 的 **Settings → Domains & Routes** 添加自定义域名（默认已关闭 `*.workers.dev` 与 Preview URLs），打开自定义域名登录，在网页「设置」中添加云账号、DDNS、Telegram / Bark、日报与 Turnstile。
 
 ## 权限配置
 

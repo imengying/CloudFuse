@@ -27,9 +27,9 @@ compatibility_date = "2026-10-01"
 # worker::Delay 使用 Web 标准的数字 timer ID，禁用 Node.js Timeout 对象。
 compatibility_flags = ["global_fetch_strictly_public", "no_nodejs_global_timers"]
 
-workers_dev = true
-
-# 关闭 Preview URLs：预览域名会把未发布的版本暴露到公网，而这里存的是云凭据。
+# 默认关闭 *.workers.dev 与 Preview URLs，避免将管理面板暴露在默认公网子域；
+# 部署后请在 Cloudflare 控制台 Settings → Domains & Routes 绑定自己的自定义域名。
+workers_dev = false
 preview_urls = false
 
 # 智能调度：自动将 Worker 调度至离 D1 数据库最近的机房，避免跨区串行查询放大延迟。
