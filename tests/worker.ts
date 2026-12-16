@@ -1485,17 +1485,21 @@ test('DDNS：实例开启联动后发布到所选分组', async () => {
   })
   assert.equal(saved.status, 200)
 
-  // 概览里应能看出「会发布成什么域名」
+  // 概览里应能看出「会发布成什么域名」，且卡片策略标签不再堆叠「DDNS N 项」
   const overview = await json<{
     accounts: {
       id: number
+      tags: { text: string; tone: string }[]
       quotas: { subject: string; dns_record_name: string | null; dns_group_id: number | null }[]
     }[]
     dns_groups: { id: number; members: { account_id: number; record_name: string }[] }[]
   }>(await call('/api/v1/overview'))
-  const quota = overview.accounts
-    .find((item) => item.id === accountId)
-    ?.quotas.find((item) => item.subject === 'us-east-1:dns-2')
+  const account = overview.accounts.find((item) => item.id === accountId)
+  assert.ok(
+    !(account?.tags ?? []).some((tag) => tag.text.startsWith('DDNS ')),
+    `正常配置 DDNS 后不应下发 DDNS 数量标签，实际：${JSON.stringify(account?.tags)}`,
+  )
+  const quota = account?.quotas.find((item) => item.subject === 'us-east-1:dns-2')
   assert.equal(quota?.dns_group_id, groupId)
   // 留空 = 用实例名
   assert.equal(quota?.dns_record_name, 'dns-2.blog.example.com')

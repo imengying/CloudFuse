@@ -2,8 +2,8 @@
  * 实例卡片（能力驱动 + 完整对齐 CDT-Monitor 4 段式玻璃卡结构）
  * ============================================================================
  *   ┌ 头部：左（图标+名称/地域 · 图标下方公网 IP） · 右（状态胶囊 / 余额·额度 / 定时） ┐
- *   ├ 标签：策略胶囊（静态 IP / DDNS / 异常提示）                                      ┤
- *   ├ 流量：大号用量 + 历史图标 · 进度条 + 阈值刻度 · 百分比 / 阈值 / 入出向 / DDNS     ┤
+ *   ├ 标签：策略胶囊（静态 IP / 异常提示）                                             ┤
+ *   ├ 流量：大号用量 + 历史图标 · 进度条 + 阈值刻度 · 百分比 / 阈值 / 入出向           ┤
  *   └ 底部：最近同步时间 · 设置 / 刷新 / 换 IP（支持时） / 开机·关机                     ┘
  *
  * 规则：判断控件显隐一律用 `can(caps, 'xxx')`，不允许厂商 ID 字符串分支。
@@ -14,7 +14,7 @@ import type { AccountOverview, InstanceInfo, QuotaInfo } from '@/api/client'
 import { formatTime, relativeTime } from '@/api/client'
 import { can } from '@/lib/capabilities'
 import { icons } from '@/lib/icons'
-import { refreshAccount } from '@/lib/actions'
+import { preloadSettingsModal, refreshAccount } from '@/lib/actions'
 import { openHistory, preloadHistoryChart } from '@/components/HistoryModal'
 import { toast } from '@/lib/store'
 
@@ -361,22 +361,6 @@ function quotaRow(account: AccountOverview, quota: QuotaInfo): HTMLElement {
     if (!quota.dns_group_id) {
       badges.push(el('span', { class: 'strategy-pill strategy-pill--warn', text: 'DDNS 未选分组' }))
     } else {
-      const name = quota.dns?.name ?? quota.dns_record_name ?? ''
-      const group = quota.dns?.group_name
-      const tipParts: string[] = []
-      if (quota.dns?.published_ip) tipParts.push(`A：${quota.dns.published_ip}`)
-      if (quota.dns?.published_ipv6) tipParts.push(`AAAA：${quota.dns.published_ipv6}`)
-      if (tipParts.length === 0) {
-        tipParts.push(quota.dns?.desired_state === 'withdrawn' ? '已摘除' : '未同步')
-      }
-      badges.push(
-        el('span', {
-          class: 'strategy-pill strategy-pill--info',
-          'data-cap': 'dns_record',
-          'data-tip': tipParts.join('\n'),
-          text: group ? `${group} · ${name}` : name,
-        }),
-      )
       if (quota.dns?.desired_state === 'withdrawn') {
         badges.push(el('span', { class: 'strategy-pill strategy-pill--warn', text: 'DNS 已摘除' }))
       }
@@ -510,14 +494,15 @@ function footer(account: AccountOverview, handlers: AccountCardHandlers): HTMLEl
 
   const controls = el('div', { class: 'control-group' })
 
-  controls.append(
-    iconButton({
-      label: '实例设置',
-      icon: icons.settings,
-      size: 16,
-      onClick: () => handlers.onEdit(account),
-    }),
-  )
+  const settingsBtn = iconButton({
+    label: '实例设置',
+    icon: icons.settings,
+    size: 16,
+    onClick: () => handlers.onEdit(account),
+  })
+  settingsBtn.addEventListener('pointerenter', preloadSettingsModal)
+  settingsBtn.addEventListener('focus', preloadSettingsModal)
+  controls.append(settingsBtn)
 
   const refreshBtn = iconButton({
     label: '刷新实例',

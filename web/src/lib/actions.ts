@@ -106,16 +106,48 @@ export async function loadOverview(): Promise<void> {
   }
 }
 
+let settingsRequest: { session: unknown; promise: Promise<void> } | null = null
+
 export async function loadSettings(): Promise<void> {
   const { session } = store.get()
-  try {
-    const settings = await api.settings()
-    if (store.get().session === session) store.update({ settings })
-  } catch (error) {
-    if (store.get().session !== session || (error instanceof ApiError && error.isUnauthorized)) return
-    const message = error instanceof Error ? error.message : String(error)
-    toast(`读取设置失败：${message}`, 'danger')
+  if (settingsRequest && settingsRequest.session === session) {
+    return settingsRequest.promise
   }
+  const current: { session: unknown; promise: Promise<void> } = {
+    session,
+    promise: Promise.resolve(),
+  }
+  current.promise = (async () => {
+    try {
+      const settings = await api.settings()
+      if (store.get().session === session) store.update({ settings })
+    } catch (error) {
+      if (store.get().session !== session || (error instanceof ApiError && error.isUnauthorized)) return
+      const message = error instanceof Error ? error.message : String(error)
+      toast(`读取设置失败：${message}`, 'danger')
+    } finally {
+      if (settingsRequest === current) settingsRequest = null
+    }
+  })()
+  settingsRequest = current
+  return current.promise
+}
+
+type SettingsModalModule = typeof import('@/components/SettingsModal')
+let settingsModalPromise: Promise<SettingsModalModule> | null = null
+
+/** 按需加载设置弹窗模块并缓存 Promise；失败时重置以便下次重试。 */
+export function loadSettingsModal(): Promise<SettingsModalModule> {
+  settingsModalPromise ??= import('@/components/SettingsModal').catch((error) => {
+    settingsModalPromise = null
+    throw error
+  })
+  return settingsModalPromise
+}
+
+/** 空闲或悬停时静默预加载设置弹窗 chunk，避免首次点击等待网络下载。 */
+export function preloadSettingsModal(): void {
+  void loadSettingsModal().catch(() => {})
 }
 
 /** 即使任务失败，也要展示已经写入的配置、采集错误和部分完成的结果。 */

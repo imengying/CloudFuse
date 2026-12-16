@@ -18,7 +18,9 @@ import {
   handleUnauthorized,
   loadOverview,
   loadSettings,
+  loadSettingsModal,
   logout,
+  preloadSettingsModal,
   refreshAll,
   reportError,
   runJob,
@@ -55,10 +57,12 @@ export class App {
   private errorBanner: HTMLElement | null = null
   private refreshProgress: HTMLElement | null = null
   private refreshButton: HTMLButtonElement | null = null
+  private settingsButton: HTMLButtonElement | null = null
   private mobileMenuButton: HTMLButtonElement | null = null
   private actionsBox: HTMLElement | null = null
   private pollTimer: number | null = null
   private logoutConfirmTimer: number | null = null
+  private cancelSettingsPreload: (() => void) | null = null
   private cleanupThemeListener: (() => void) | null = null
   private cleanupMenuListeners: (() => void) | null = null
   private cleanupLogin: (() => void) | null = null
@@ -228,20 +232,25 @@ export class App {
       },
     })
 
+    const settingsButton = iconButton({
+      label: '设置',
+      icon: icons.settings,
+      onClick: () => {
+        this.closeMenu()
+        void this.openSettingsModal()
+      },
+    })
+    settingsButton.addEventListener('pointerenter', preloadSettingsModal)
+    settingsButton.addEventListener('focus', preloadSettingsModal)
+    this.settingsButton = settingsButton
+
     // 顶栏严格对齐 CDT-Monitor：刷新 / 主题 / 设置 / 退出
     const actions = el(
       'div',
       { class: 'topbar-actions', id: 'dashboard-actions' },
       refreshButton,
       themeButton,
-      iconButton({
-        label: '设置',
-        icon: icons.settings,
-        onClick: () => {
-          this.closeMenu()
-          this.openSettingsModal()
-        },
-      }),
+      settingsButton,
       logoutButton,
     )
     this.actionsBox = actions
@@ -287,7 +296,11 @@ export class App {
       {
         class: 'empty-state',
         type: 'button',
-        on: { click: () => this.openSettingsModal({ startWithAdd: true }) },
+        on: {
+          click: () => void this.openSettingsModal({ startWithAdd: true }),
+          pointerenter: preloadSettingsModal,
+          focus: preloadSettingsModal,
+        },
       },
       iconSvg(icons.brandLogo, 36),
       el('h3', { text: '添加第一个云端实例' }),
@@ -304,6 +317,25 @@ export class App {
     const shell = el('main', { class: 'app-shell' }, header, banner, metrics, grid, emptyCard)
     this.root.replaceChildren(shell)
     this.updateShell(state, true)
+    this.scheduleSettingsPreload()
+  }
+
+  /** 进入主页后利用浏览器空闲期预加载设置弹窗 chunk，不阻塞首屏且消除首次点击延迟。 */
+  private scheduleSettingsPreload(): void {
+    this.cancelSettingsPreload?.()
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(() => {
+        this.cancelSettingsPreload = null
+        preloadSettingsModal()
+      }, { timeout: 1500 })
+      this.cancelSettingsPreload = () => window.cancelIdleCallback(id)
+      return
+    }
+    const id = window.setTimeout(() => {
+      this.cancelSettingsPreload = null
+      preloadSettingsModal()
+    }, 150)
+    this.cancelSettingsPreload = () => window.clearTimeout(id)
   }
 
   private updateShell(state: Readonly<AppState>, force = false): void {
@@ -438,6 +470,8 @@ export class App {
     this.pollTimer = null
     if (this.logoutConfirmTimer !== null) window.clearTimeout(this.logoutConfirmTimer)
     this.logoutConfirmTimer = null
+    this.cancelSettingsPreload?.()
+    this.cancelSettingsPreload = null
     this.cleanupThemeListener?.()
     this.cleanupThemeListener = null
     this.cleanupMenuListeners?.()
@@ -450,6 +484,7 @@ export class App {
     this.errorBanner = null
     this.refreshProgress = null
     this.refreshButton = null
+    this.settingsButton = null
     this.mobileMenuButton = null
     this.actionsBox = null
     this.menuOpen = false
@@ -461,30 +496,30 @@ export class App {
     this.root.replaceChildren()
   }
 
-  private requireSettings() {
-    const settings = store.get().settings
-    if (!settings) {
-      toast('设置尚未加载，正在重试…', 'warn')
-      void loadSettings()
-      return null
-    }
-    return settings
-  }
-
   private loadingSettingsModal = false
+
+  private setSettingsBusy(busy: boolean): void {
+    if (!this.settingsButton) return
+    this.settingsButton.classList.toggle('is-spinning', busy)
+    this.settingsButton.setAttribute('aria-busy', String(busy))
+  }
 
   private async openSettingsModal(options: OpenSettingsOptions = {}): Promise<void> {
     if (this.loadingSettingsModal) return
-    const settings = this.requireSettings()
-    if (!settings) return
     this.loadingSettingsModal = true
+    this.setSettingsBusy(true)
     try {
-      const { openSettings } = await import('@/components/SettingsModal')
-      if (store.get().phase === 'ready') openSettings(settings, options)
+      const [{ openSettings }] = await Promise.all([
+        loadSettingsModal(),
+        store.get().settings ? Promise.resolve() : loadSettings(),
+      ])
+      const settings = store.get().settings
+      if (store.get().phase === 'ready' && settings) openSettings(settings, options)
     } catch (error) {
       reportError(error, '设置加载失败')
     } finally {
       this.loadingSettingsModal = false
+      this.setSettingsBusy(false)
     }
   }
 

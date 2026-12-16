@@ -527,26 +527,17 @@ fn build_tags(
         });
     }
 
-    // DDNS：区分「真的在发布」与「开了但没选分组」
-    let dns_on = active_rules.iter().filter(|r| r.dns_on()).count();
-    if dns_on > 0 {
-        let missing_group = active_rules
-            .iter()
-            .filter(|r| r.dns_on() && r.dns_group_id.is_none())
-            .count();
-        if missing_group > 0 {
-            tags.push(TagOut {
-                text: format!("DDNS 未完成 {missing_group} 项"),
-                tone: "warn",
-                tip: "已开启 DDNS 但未选择分组，这些主体不会发布记录".into(),
-            });
-        } else {
-            tags.push(TagOut {
-                text: format!("DDNS {dns_on} 项"),
-                tone: "info",
-                tip: "自动同步 Cloudflare A / AAAA 记录".into(),
-            });
-        }
+    // 仅在 DDNS 已开启但未选分组时提醒；正常配置的 DDNS 不在卡片上堆叠标签
+    let missing_group = active_rules
+        .iter()
+        .filter(|r| r.dns_on() && r.dns_group_id.is_none())
+        .count();
+    if missing_group > 0 {
+        tags.push(TagOut {
+            text: format!("DDNS 未完成 {missing_group} 项"),
+            tone: "warn",
+            tip: "已开启 DDNS 但未选择分组，这些主体不会发布记录".into(),
+        });
     }
 
     tags

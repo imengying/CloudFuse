@@ -337,9 +337,7 @@ function awsAccount(): AccountOverview {
         // 后端在 AWS 下不会下发这些字段（stop_mode / schedule / keep_alive）
       },
     ],
-    tags: [
-      { text: 'DDNS 1 项', tone: 'info', tip: '运行中自动同步到 Cloudflare A / AAAA 记录' },
-    ],
+    tags: [],
     quotas: [
       {
         scope: 'instance',
@@ -576,10 +574,13 @@ test('双栈地址按 IPv4 在上 IPv6 在下展示，无固定标签且各自�
  * 关键行为是「开了但没选分组」不能假装已发布 —— 否则用户会以为
  * 记录已经生效，等到发现域名不解析已经过去很久。
  */
-test('DDNS 徽标展示分组名与完整域名', () => {
+test('已配置 DDNS 时卡片不显示分组与域名徽标', () => {
   const account = awsAccount()
-  const text = (accountCard(account, noopHandlers) as unknown as StubNode).deepText
-  assert.ok(text.includes('主站 · web-1.lightsail.example.com'), `实际文本：${text}`)
+  const card = accountCard(account, noopHandlers) as unknown as StubNode
+  const text = card.deepText
+  assert.equal(card.querySelectorAll('[data-cap="dns_record"]').length, 0, '不应渲染 DDNS 域名徽标')
+  assert.ok(!text.includes('主站 · web-1.lightsail.example.com'), `不应在卡片显示分组与域名，实际文本：${text}`)
+  assert.ok(!text.includes('DDNS 1 项'), `不应在卡片显示 DDNS 数量标签，实际文本：${text}`)
 })
 
 test('开了 DDNS 但未选分组时明确提示', () => {
@@ -684,9 +685,11 @@ test('换 IP 按钮只出现在支持该能力且未绑定静态 IP 的实例', 
 
 test('策略标签按后端的色阶渲染且不包含已移除的冗余徽标', () => {
   const account = awsAccount()
+  account.tags = [{ text: '未设阈值', tone: 'warn', tip: '没有任何主体设置告警阈值，超量不会提醒' }]
   const card = accountCard(account, noopHandlers) as unknown as StubNode
   const text = card.deepText
-  assert.ok(text.includes('DDNS 1 项'))
+  assert.ok(text.includes('未设阈值'))
+  assert.ok(!text.includes('DDNS 1 项'))
   assert.ok(!text.includes('告警 1 项'))
   assert.ok(!text.includes('超限停机 1 项'))
   assert.ok(!text.includes('抢占式'))
