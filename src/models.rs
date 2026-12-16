@@ -444,7 +444,6 @@ pub enum JobType {
     StopInstance,
     RotateIp,
     DnsSync,
-    NotifyTest,
     DailyReport,
     Unknown,
 }
@@ -459,7 +458,6 @@ impl JobType {
             "stop_instance" => JobType::StopInstance,
             "rotate_ip" => JobType::RotateIp,
             "dns_sync" => JobType::DnsSync,
-            "notify_test" => JobType::NotifyTest,
             "daily_report" => JobType::DailyReport,
             _ => JobType::Unknown,
         }
@@ -474,7 +472,6 @@ impl JobType {
             JobType::StopInstance => "stop_instance",
             JobType::RotateIp => "rotate_ip",
             JobType::DnsSync => "dns_sync",
-            JobType::NotifyTest => "notify_test",
             JobType::DailyReport => "daily_report",
             JobType::Unknown => "unknown",
         }
@@ -580,30 +577,6 @@ impl PushLevel {
             PushLevel::Active => "active",
             PushLevel::TimeSensitive => "timeSensitive",
             PushLevel::Critical => "critical",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NotifyChannel {
-    Telegram,
-    Bark,
-}
-
-impl NotifyChannel {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "telegram" => Some(NotifyChannel::Telegram),
-            "bark" => Some(NotifyChannel::Bark),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            NotifyChannel::Telegram => "telegram",
-            NotifyChannel::Bark => "bark",
         }
     }
 }
@@ -969,7 +942,6 @@ mod tests {
             JobType::StartInstance,
             JobType::StopInstance,
             JobType::DnsSync,
-            JobType::NotifyTest,
             JobType::DailyReport,
         ] {
             assert_eq!(JobType::parse(kind.as_str()), kind);

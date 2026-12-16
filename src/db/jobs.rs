@@ -154,28 +154,6 @@ impl Db {
         .await
     }
 
-    pub async fn job_counts(&self) -> worker::Result<(i64, i64, i64)> {
-        #[derive(serde::Deserialize)]
-        struct Count {
-            status: String,
-            n: i64,
-        }
-        let rows = self
-            .query::<Count>(
-                "SELECT status,COUNT(*) AS n FROM jobs
-            WHERE status IN ('pending','running','unconfirmed') AND job_type<>'refresh_all'
-            GROUP BY status",
-                &[],
-            )
-            .await?;
-        let count = |state: &str| {
-            rows.iter()
-                .find(|row| row.status == state)
-                .map_or(0, |row| row.n)
-        };
-        Ok((count("pending"), count("running"), count("unconfirmed")))
-    }
-
     pub async fn list_jobs(
         &self,
         account_id: Option<i64>,

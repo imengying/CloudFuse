@@ -1484,7 +1484,7 @@ async fn route_request(
 async fn route_protected(
     app: &AppCtx,
     claims: &SessionClaims,
-    mut req: Request,
+    req: Request,
     method: Method,
     resource: &str,
     segments: &[&str],
@@ -1529,15 +1529,6 @@ async fn route_protected(
         // 测试连接：不落库，直接用提交的凭据打一次 Cloudflare
         ("dns-groups", Method::Post) if segments.get(3) == Some(&"test") => {
             return handle_test_dns_group(app, req).await;
-        }
-        ("monitoring", Method::Get) => {
-            let targets = app.db.cron_targets().await?;
-            let (pending,running,unconfirmed) = app.db.job_counts().await?;
-            return ok(&serde_json::json!({
-                "enabled": targets.len(),
-                "fast": targets.iter().filter(|t| t.fast != 0).count(),
-                "pending":pending,"running":running,"unconfirmed":unconfirmed,
-            }));
         }
         ("settings", Method::Get) => return handle_get_settings(app),
         ("settings", Method::Put) => return handle_update_settings(app, req).await,
@@ -1616,16 +1607,7 @@ async fn route_protected(
             return ok(&serde_json::json!({ "jobs": items }));
         }
         ("notify", Method::Post) if segments.get(3) == Some(&"test") => {
-            #[derive(serde::Deserialize)]
-            struct TestInput {
-                #[serde(default)]
-                channel: Option<String>,
-            }
-            let input: TestInput = read_json(&mut req)
-                .await
-                .unwrap_or(TestInput { channel: None });
-            let channel = input.channel.as_deref().and_then(models::NotifyChannel::parse);
-            return submit_job(app, jobs::JobTask::NotifyTest { channel }, None).await;
+            return handle_test_notify(app, req).await;
         }
         ("notify", Method::Post) if segments.get(3) == Some(&"report") => {
             return submit_job(app, jobs::JobTask::DailyReport, None).await;
@@ -1899,13 +1881,10 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
         if let Some(server_url) = value.get("server_url").and_then(|v| v.as_str()) {
             let trimmed = server_url.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
-                let Ok(parsed) = url::Url::parse(trimmed) else {
-                    return error_response(400, "Bark Server URL 格式不合法");
-                };
-                if !matches!(parsed.scheme(), "https" | "http") {
-                    return error_response(400, "Bark Server URL 必须是 http 或 https 地址");
+                match parse_bark_server_url(trimmed) {
+                    Ok(url) => config.server_url = url,
+                    Err(msg) => return error_response(400, msg),
                 }
-                config.server_url = trimmed.to_string();
             }
         }
         if let Some(key) = value.get("device_key").and_then(|v| v.as_str())
@@ -1975,6 +1954,128 @@ async fn handle_update_settings(app: &AppCtx, mut req: Request) -> worker::Resul
     app.db.set_settings_batch(&writes, now).await?;
 
     ok(&serde_json::json!({ "updated": true }))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct NotifyTestInput {
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    chat_id: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    server_url: Option<String>,
+    #[serde(default)]
+    device_key: Option<String>,
+    #[serde(default)]
+    normal_level: Option<String>,
+    #[serde(default)]
+    alert_level: Option<String>,
+}
+
+fn parse_bark_server_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = url::Url::parse(trimmed).map_err(|_| "Bark Server URL 格式不合法")?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err("Bark Server URL 必须是 http 或 https 地址");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 同步测试通知渠道：不落库、不要求先启用，直接用表单当前值发送（密钥留空时回退已存密文）。
+async fn handle_test_notify(app: &AppCtx, mut req: Request) -> worker::Result<Response> {
+    let input: NotifyTestInput = match read_json(&mut req).await {
+        Ok(input) => input,
+        Err(err) => return error_response(400, err),
+    };
+
+    let mut channels = notifier::Channels::default();
+    match input.channel.trim() {
+        "telegram" => {
+            let saved: models::TelegramConfig =
+                Db::json_from_map(&app.settings_map, setting_key::TELEGRAM);
+            let chat_id = match input.chat_id.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+                None => saved.chat_id,
+            };
+            let Some(chat_id) = chat_id else {
+                return error_response(400, "请填写 Telegram Chat ID");
+            };
+            let token = input
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    saved.token_enc.as_deref().and_then(|enc| {
+                        app.crypto.try_decrypt(enc, &crypto::aad("telegram", "token"))
+                    })
+                });
+            let Some(token) = token else {
+                return error_response(400, "请填写 Telegram Bot Token");
+            };
+            channels.telegram = Some(notifier::TelegramChannel { token, chat_id });
+        }
+        "bark" => {
+            let saved: models::BarkConfig = Db::json_from_map(&app.settings_map, setting_key::BARK);
+            let server_url = match input
+                .server_url
+                .as_deref()
+                .map(|s| s.trim().trim_end_matches('/'))
+                .filter(|v| !v.is_empty())
+            {
+                Some(raw) => match parse_bark_server_url(raw) {
+                    Ok(url) => url,
+                    Err(msg) => return error_response(400, msg),
+                },
+                None => saved.server_url,
+            };
+            let device_key = input
+                .device_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    saved.device_key_enc.as_deref().and_then(|enc| {
+                        app.crypto
+                            .try_decrypt(enc, &crypto::aad("bark", "device_key"))
+                    })
+                });
+            let Some(device_key) = device_key else {
+                return error_response(400, "请填写 Bark Device Key");
+            };
+            let normal_level = input
+                .normal_level
+                .as_deref()
+                .map(models::PushLevel::parse)
+                .unwrap_or(saved.normal_level);
+            let alert_level = input
+                .alert_level
+                .as_deref()
+                .map(models::PushLevel::parse)
+                .unwrap_or(saved.alert_level);
+            channels.bark = Some(notifier::BarkChannel {
+                server_url,
+                device_key,
+                normal_level,
+                alert_level,
+            });
+        }
+        _ => return error_response(400, "未知的通知渠道"),
+    }
+
+    let outcome = notifier::send_test(&channels).await;
+    if outcome.any_success() {
+        ok(&serde_json::json!({ "ok": true, "message": outcome.summary() }))
+    } else {
+        error_response(502, outcome.summary())
+    }
 }
 
 // ===========================================================================

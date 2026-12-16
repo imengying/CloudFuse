@@ -413,16 +413,6 @@ h2 {
   line-height: 16px;
 }
 
-.polling-status {
-  display: grid;
-  gap: 6px;
-  font-variant-numeric: tabular-nums;
-}
-
-.polling-status .text-danger {
-  color: var(--red);
-}
-
 .field-hint {
   display: block;
   margin: 7px 0 0 3px;

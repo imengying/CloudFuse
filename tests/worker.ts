@@ -3427,9 +3427,6 @@ test('定时补发只处理可重新收敛的任务，普通巡检降频不影�
       method:'PUT', body: JSON.stringify({advanced: {...JSON.parse(prior), poll_interval_minutes: 60}}),
     })
     assert.equal(settings.status, 200)
-    const current = await json<{enabled: number; fast: number}>(await call('/api/v1/monitoring'))
-    assert.equal(current.enabled, 2)
-    assert.equal(current.fast, 1)
     const now = Date.now()
     await db.prepare('UPDATE accounts SET last_cron_at=?').bind(now-1).run()
     await db.prepare("INSERT INTO jobs (id,job_type,account_id,created_at) VALUES ('lost-command','rotate_ip',?,?)")
@@ -3446,6 +3443,70 @@ test('定时补发只处理可重新收敛的任务，普通巡检降频不影�
   } finally {
     await db.prepare("UPDATE settings SET value=? WHERE key='advanced'").bind(prior).run()
   }
+})
+
+test('通知测试无需先保存或启用，留空密钥时自动回退已存密文', async () => {
+  resetState()
+  // 未保存、未启用时直接用表单值测试 Telegram 与 Bark
+  const tgDirect = await call('/api/v1/notify/test', {
+    method: 'POST',
+    body: JSON.stringify({ channel: 'telegram', chat_id: '998877', token: 'bot-direct-token' }),
+  })
+  assert.equal(tgDirect.status, 200, await tgDirect.clone().text())
+  assert.equal(state.lastTelegram?.path, '/botbot-direct-token/sendMessage')
+  assert.match(state.lastTelegram?.body ?? '', /chat_id=998877/)
+
+  const barkDirect = await call('/api/v1/notify/test', {
+    method: 'POST',
+    body: JSON.stringify({
+      channel: 'bark',
+      server_url: 'https://bark.example.test',
+      device_key: 'direct-bark-key',
+      normal_level: 'active',
+      alert_level: 'timeSensitive',
+    }),
+  })
+  assert.equal(barkDirect.status, 200, await barkDirect.clone().text())
+  assert.match(state.lastBark?.body ?? '', /"device_key":"direct-bark-key"/)
+
+  // 缺参或非法 URL 直接 400
+  const badUrl = await call('/api/v1/notify/test', {
+    method: 'POST',
+    body: JSON.stringify({ channel: 'bark', server_url: 'ftp://bad.example', device_key: 'k' }),
+  })
+  assert.equal(badUrl.status, 400)
+
+  // 保存为未启用状态（enabled = false），再测时密钥留空应自动复用已存密文
+  const saved = await call('/api/v1/settings', {
+    method: 'PUT',
+    body: JSON.stringify({
+      telegram: { enabled: false, chat_id: '112233', token: 'saved-tg-token' },
+      bark: { enabled: false, server_url: 'https://api.day.app', device_key: 'saved-bark-key' },
+    }),
+  })
+  assert.equal(saved.status, 200)
+
+  // 清空表单里的 chat_id 时不应静默沿用旧值
+  const tgEmptyChat = await call('/api/v1/notify/test', {
+    method: 'POST',
+    body: JSON.stringify({ channel: 'telegram', chat_id: '', token: '' }),
+  })
+  assert.equal(tgEmptyChat.status, 400)
+
+  const tgFallback = await call('/api/v1/notify/test', {
+    method: 'POST',
+    body: JSON.stringify({ channel: 'telegram', chat_id: '112233', token: '' }),
+  })
+  assert.equal(tgFallback.status, 200, await tgFallback.clone().text())
+  assert.equal(state.lastTelegram?.path, '/botsaved-tg-token/sendMessage')
+  assert.match(state.lastTelegram?.body ?? '', /chat_id=112233/)
+
+  const barkFallback = await call('/api/v1/notify/test', {
+    method: 'POST',
+    body: JSON.stringify({ channel: 'bark', server_url: '', device_key: '' }),
+  })
+  assert.equal(barkFallback.status, 200, await barkFallback.clone().text())
+  assert.match(state.lastBark?.body ?? '', /"device_key":"saved-bark-key"/)
 })
 
 // ===========================================================================

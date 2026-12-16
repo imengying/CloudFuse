@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
-use crate::models::{JobType, NotifyChannel, now_ms};
+use crate::models::{JobType, now_ms};
 use crate::provider::PowerAction;
 use crate::scheduler::NotifyGate;
 
@@ -43,9 +43,6 @@ pub enum JobTask {
     DnsSync {
         account_id: i64,
     },
-    NotifyTest {
-        channel: Option<NotifyChannel>,
-    },
     DailyReport,
 }
 
@@ -60,7 +57,6 @@ impl JobTask {
             },
             JobTask::RotateIp { .. } => JobType::RotateIp,
             JobTask::DnsSync { .. } => JobType::DnsSync,
-            JobTask::NotifyTest { .. } => JobType::NotifyTest,
             JobTask::DailyReport => JobType::DailyReport,
         }
     }
@@ -416,14 +412,6 @@ pub async fn execute(
                 return Err(report.notes.join("；"));
             }
             Ok(format!("DNS 同步完成，{changed} 条记录有变更"))
-        }
-        JobTask::NotifyTest { channel } => {
-            let outcome = gate.send_test(channel.map(|c| c.as_str())).await;
-            if outcome.any_success() {
-                Ok(outcome.summary())
-            } else {
-                Err(outcome.summary())
-            }
         }
         JobTask::DailyReport => {
             let message = crate::scheduler::build_daily_report(db, now_ms(), &app.timezone)

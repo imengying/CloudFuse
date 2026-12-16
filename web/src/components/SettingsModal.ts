@@ -145,33 +145,6 @@ export function openSettings(
     [5, 10, 15, 30, 60].map((n) => ({ value: String(n), label: `${n} 分钟` })),
     String(settings.advanced.poll_interval_minutes),
   )
-  const estimate = el('span', { class: 'field-hint', role: 'status' })
-  const queueStatus = el('div', { class: 'field-hint' })
-  const pollStatus = el('div', { class: 'field-hint' })
-  let counts: Awaited<ReturnType<typeof api.monitoring>> | undefined
-  const paintEstimate = (): void => {
-    if (!counts) return
-    const { enabled, fast } = counts
-    const daily = 3 * (fast * 288 + (enabled - fast) * (1440 / Number(interval.value)))
-    estimate.textContent = `预计巡检 ${daily.toLocaleString('zh-CN')} 次操作/天 · 免费额度 10,000`
-    estimate.classList.toggle('text-danger', daily >= 10_000)
-  }
-  interval.addEventListener('change', paintEstimate)
-  async function loadMonitoring(): Promise<void> {
-    try {
-      counts = await api.monitoring()
-      const { enabled, fast, pending, running, unconfirmed } = counts
-      pollStatus.textContent = `启用 ${enabled} 个账号，其中 ${fast} 个固定每 5 分钟巡检`
-      queueStatus.textContent = `任务　排队 ${pending}　执行中 ${running}　待确认 ${unconfirmed}`
-      queueStatus.classList.toggle('text-danger', unconfirmed > 0)
-      paintEstimate()
-    } catch (error) {
-      counts = undefined
-      pollStatus.textContent = '暂时无法读取巡检状态'
-      queueStatus.textContent = estimate.textContent = ''
-      reportError(error, '获取巡检状态失败')
-    }
-  }
   const logPanel = createLogPanel()
   const devicesPanel = createDevicesPanel()
 
@@ -1049,7 +1022,10 @@ export function openSettings(
           'div',
           { class: 'inline-action-row' },
           telegramEnabled,
-          ghostButton('测试', () => void testNotify('telegram')),
+          (() => {
+            const btn = ghostButton('测试', () => void testNotify('telegram', btn))
+            return btn
+          })(),
         ),
       ),
       el(
@@ -1067,7 +1043,10 @@ export function openSettings(
           'div',
           { class: 'inline-action-row' },
           barkEnabled,
-          ghostButton('测试', () => void testNotify('bark')),
+          (() => {
+            const btn = ghostButton('测试', () => void testNotify('bark', btn))
+            return btn
+          })(),
         ),
       ),
     ),
@@ -1105,7 +1084,6 @@ export function openSettings(
         field('任务结果确认时限（分钟）', lockMinutes),
       ),
       field('普通巡检间隔', interval),
-      el('div', { class: 'polling-status' }, pollStatus, estimate, queueStatus),
       devicesPanel.element,
     ),
   }
@@ -1176,7 +1154,6 @@ export function openSettings(
     if (activeTab === 'ddns') renderDdnsTab()
     if (activeTab === 'logs') logPanel.refresh()
     if (activeTab === 'system') {
-      void loadMonitoring()
       devicesPanel.refresh()
     }
     paintFooter()
@@ -1200,12 +1177,31 @@ export function openSettings(
   modalDialog = modal.dialog
   switchTab(activeTab)
 
-  async function testNotify(channel: string): Promise<void> {
+  async function testNotify(channel: 'telegram' | 'bark', btn: HTMLButtonElement): Promise<void> {
+    if (btn.disabled) return
+    btn.disabled = true
+    btn.textContent = '测试中…'
     try {
-      const submitted = await api.testNotify(channel)
-      await runJob(submitted, '测试通知已发送')
+      const result =
+        channel === 'telegram'
+          ? await api.testNotify({
+              channel,
+              chat_id: telegramChatId.value.trim(),
+              token: telegramToken.value.trim(),
+            })
+          : await api.testNotify({
+              channel,
+              server_url: barkUrl.value.trim(),
+              device_key: barkKey.value.trim(),
+              normal_level: barkNormalLevel.value,
+              alert_level: barkAlertLevel.value,
+            })
+      toast(result.message || '测试通知已发送', 'ok')
     } catch (error) {
       reportError(error, '发送失败')
+    } finally {
+      btn.disabled = false
+      btn.textContent = '测试'
     }
   }
 

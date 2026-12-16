@@ -325,7 +325,6 @@ type JobType =
   | 'stop_instance'
   | 'rotate_ip'
   | 'dns_sync'
-  | 'notify_test'
   | 'daily_report'
   | 'unknown'
 
@@ -560,13 +559,6 @@ export const api = {
       `/history?account_id=${accountId}&scope=${scope}&subject=${encodeURIComponent(subject)}`,
     ),
   events: (query = '') => request<{ events: EventLog[] }>(`/events${query}`),
-  monitoring: () => request<{
-    enabled: number
-    fast: number
-    pending: number
-    running: number
-    unconfirmed: number
-  }>('/monitoring'),
   sessions: () => request<{ sessions: SessionDevice[] }>('/sessions'),
   cronPreview: (expression: string, timezone: string) =>
     request<{ next: number[]; next_formatted: string[] }>(
@@ -615,8 +607,15 @@ export const api = {
   // 设置
   updateSettings: (body: unknown) =>
     request<{ updated: boolean }>('/settings', { ...json(body), method: 'PUT' }),
-  testNotify: (channel?: string) =>
-    request<AcceptedJob>('/notify/test', json({ channel: channel ?? null })),
+  testNotify: (input: {
+    channel: 'telegram' | 'bark'
+    chat_id?: string
+    token?: string
+    server_url?: string
+    device_key?: string
+    normal_level?: string
+    alert_level?: string
+  }) => request<{ ok: boolean; message: string }>('/notify/test', json(input)),
   sendReport: () => request<AcceptedJob>('/notify/report', { method: 'POST' }),
 
   // 设备

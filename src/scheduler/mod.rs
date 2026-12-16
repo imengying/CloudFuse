@@ -157,10 +157,6 @@ impl NotifyGate {
         !self.channels.is_empty()
     }
 
-    pub async fn send_test(&self, channel: Option<&str>) -> NotifyOutcome {
-        crate::notifier::send_test(&self.channels, channel).await
-    }
-
     /// 用于日报等一次性消息。
     pub async fn send(&self, message: Message) -> NotifyOutcome {
         if self.channels.is_empty() {

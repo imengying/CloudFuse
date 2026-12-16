@@ -483,8 +483,8 @@ pub async fn dispatch(channels: &Channels, message: &Message) -> NotifyOutcome {
     NotifyOutcome { results }
 }
 
-/// 通知渠道测试（设置面板的「测试发送」）。
-pub async fn send_test(channels: &Channels, requested: Option<&str>) -> NotifyOutcome {
+/// 通知渠道测试（设置面板的「测试」）。
+pub async fn send_test(channels: &Channels) -> NotifyOutcome {
     let message = Message::info(
         "CloudFuse 测试通知",
         "如果你看到这条消息，说明通知渠道配置正确。",
@@ -495,25 +495,7 @@ pub async fn send_test(channels: &Channels, requested: Option<&str>) -> NotifyOu
     ))
     .with_detail("来源：Cloudflare Workers");
 
-    match requested.map(|s| s.to_ascii_lowercase()) {
-        Some(name) if name == "telegram" => {
-            let mut results = Vec::new();
-            match &channels.telegram {
-                Some(channel) => results.push(send_telegram(channel, &message).await),
-                None => results.push(ChannelResult::fail("telegram", "未启用或未配置")),
-            }
-            NotifyOutcome { results }
-        }
-        Some(name) if name == "bark" => {
-            let mut results = Vec::new();
-            match &channels.bark {
-                Some(channel) => results.push(send_bark(channel, &message).await),
-                None => results.push(ChannelResult::fail("bark", "未启用或未配置")),
-            }
-            NotifyOutcome { results }
-        }
-        _ => dispatch(channels, &message).await,
-    }
+    dispatch(channels, &message).await
 }
 
 // ===========================================================================
