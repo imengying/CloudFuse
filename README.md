@@ -79,7 +79,7 @@
 
 ### Cloudflare DDNS
 
-在「设置 → DDNS」中新建分组，填入域名后缀、Zone ID 与具备该 Zone **DNS Edit** 权限的 API Token 并关联实例。面板会自动维护 `A` / `AAAA` 记录（TTL 300、仅 DNS），实例停机或超限停机时自动摘除。
+在「设置 → DDNS」中新建分组，填入根域名、Zone ID 与具备该 Zone **DNS Edit** 权限的 API Token 并关联实例。面板会自动维护 `A` / `AAAA` 记录（TTL 300、仅 DNS），实例停机或超限停机时自动摘除。
 
 ## 本地开发
 

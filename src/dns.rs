@@ -175,7 +175,7 @@ impl DnsGroupInput {
             .trim_end_matches('.')
             .to_ascii_lowercase();
         if !valid_domain(&suffix) {
-            return Err("请填写完整域名，例如 lightsail.example.com".into());
+            return Err("请填写有效的根域名，例如 example.com".into());
         }
         let token = self
             .api_token

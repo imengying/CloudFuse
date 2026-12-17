@@ -774,7 +774,7 @@ export function openSettings(
       ddnsDraft.name = nameInput.value
     })
 
-    const suffixInput = textInput(ddnsDraft.suffix, { placeholder: 'nodes.example.com' })
+    const suffixInput = textInput(ddnsDraft.suffix, { placeholder: 'example.com' })
     suffixInput.addEventListener('input', () => {
       ddnsDraft.suffix = suffixInput.value
     })
@@ -913,7 +913,7 @@ export function openSettings(
         'div',
         { class: 'form-grid account-fields' },
         field('分组名称', nameInput),
-        field('域名', suffixInput),
+        field('根域名', suffixInput),
         field('Zone ID', zoneInput),
         tokenField,
         pickerRow,

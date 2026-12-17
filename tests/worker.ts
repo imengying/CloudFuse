@@ -3513,6 +3513,81 @@ test('通知测试无需先保存或启用，留空密钥时自动回退已存�
   assert.match(state.lastBark?.body ?? '', /"device_key":"saved-bark-key"/)
 })
 
+test('单次或短时采集失败不推送通知，连续满 12 小时才发采集停滞告警且每 12 小时至多一次', async () => {
+  resetState()
+  await clearAccounts()
+  await call('/api/v1/settings', {
+    method: 'PUT',
+    body: JSON.stringify({
+      telegram: { enabled: true, chat_id: '556677', token: 'tg-stall-token' },
+      bark: { enabled: false },
+    }),
+  })
+
+  state.cdtOverseasGb = 2
+  const accountId = await createAccount({
+    provider: 'aliyun_cdt',
+    name: '香港阿里云',
+    credentials: { access_key_id: 'LTAI-stall', access_key_secret: 'secret' },
+    config: { site: 'china', region_id: 'cn-hongkong', instance_id: 'i-fixture' },
+    enabled: true,
+  })
+  await refreshAccount(accountId)
+
+  // 1. 注入采集失败：单次刷新与定时巡检都只更新错误与日志，不推通知
+  state.lastTelegram = null
+  state.cdtFailed = true
+  await refreshAccount(accountId)
+  assert.equal(state.lastTelegram, null, '单次刷新失败不应发通知')
+  const now = Date.now()
+  await deliver({ Cron: { account_id: accountId, scheduled_at: now } })
+  assert.equal(state.lastTelegram, null, '定时巡检单次失败不应发通知')
+
+  const worker = await mf.getWorker()
+  // 防止 Cron 顺带再次派发采集，把 last_cron_at 置为未来，只测停滞告警判定
+  await db
+    .prepare('UPDATE accounts SET last_cron_at = ? WHERE id = ?')
+    .bind(now + 60_000, accountId)
+    .run()
+
+  // 2. 失联 6 小时仍不告警
+  const sixHoursAgo = now - 6 * 3_600_000
+  await db
+    .prepare('UPDATE usage_current SET sampled_at = ? WHERE account_id = ?')
+    .bind(sixHoursAgo, accountId)
+    .run()
+  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: new Date(now) })
+  assert.equal(state.lastTelegram, null, '未满 12 小时不应触发采集停滞告警')
+
+  // 3. 失联满 12 小时：触发告警并附带最近错误
+  const twelveHoursAgo = now - (12 * 3_600_000 + 60_000)
+  await db
+    .prepare('UPDATE usage_current SET sampled_at = ? WHERE account_id = ?')
+    .bind(twelveHoursAgo, accountId)
+    .run()
+  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: new Date(now) })
+  const sent = state.lastTelegram as { path: string; body: string } | null
+  assert.ok(sent, '连续 12 小时未采集到新数据应发告警')
+  const firstBody = decodeURIComponent(sent.body)
+  assert.match(firstBody, /采集停滞/)
+  assert.match(firstBody, /香港阿里云/)
+  assert.match(firstBody, /12 小时/)
+  assert.match(firstBody, /用量查询失败/)
+
+  // 4. 冷却期（12 小时内）不再重复推送
+  state.lastTelegram = null
+  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: new Date(now + 1000) })
+  assert.equal(state.lastTelegram, null, '12 小时冷却期内不应重复推送')
+
+  // 5. 满 12 小时冷却后允许再次提醒
+  await db
+    .prepare('UPDATE dedupe_keys SET created_at = ? WHERE key = ?')
+    .bind(now - (12 * 3_600_000 + 60_000), `health_stalled:${accountId}`)
+    .run()
+  await worker.scheduled({ cron: '*/5 * * * *', scheduledTime: new Date(now + 2000) })
+  assert.ok(state.lastTelegram, '满 12 小时冷却后应允许再次提醒')
+})
+
 // ===========================================================================
 // 5. 收尾
 // ===========================================================================

@@ -116,14 +116,7 @@ pub async fn dispatch_cron(env: &Env, scheduled_at: i64) -> Result<()> {
     // 采集停滞检查：仅在存在启用账号时执行，且不经过队列避免队列积压自堵。
     if !accounts.is_empty() {
         let gate = NotifyGate::from_settings(&app);
-        if let Err(err) =
-            crate::scheduler::check_collection_health(db, &accounts, minutes, &gate, now).await
-        {
-            log_error!(
-                "{}",
-                serde_json::json!({ "event": "health_check_failed", "error": err })
-            );
-        }
+        crate::scheduler::check_collection_health(db, &accounts, &gate, now).await;
     }
 
     // 维护任务：仅在日报到期或距离上次清理已满 6 小时时派发（从 288 次/天降到约 4–5 次/天）。

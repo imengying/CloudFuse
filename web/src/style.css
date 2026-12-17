@@ -1712,18 +1712,60 @@ dialog.modal--settings .modal-foot .button--primary {
 
 .dns-members {
   display: grid;
-  gap: 10px;
+  gap: 0;
+  border-radius: 12px;
+  background: var(--surface-raised);
+  box-shadow: 0 0 0 1px var(--line);
 }
 
 .dns-member-row {
   display: grid;
-  grid-template-columns: minmax(120px, 1fr) minmax(150px, 1.2fr) auto;
+  grid-template-columns: minmax(120px, 1fr) minmax(150px, 1.3fr) auto;
   gap: 10px;
   align-items: center;
-  padding: 8px 12px;
-  border-radius: 12px;
-  background: var(--surface-raised);
-  box-shadow: 0 0 0 1px var(--line);
+  padding: 9px 12px;
+  transition: background var(--duration-fast) ease;
+}
+
+.dns-member-row:not(:first-child) {
+  border-top: 1px solid var(--hairline);
+}
+
+.dns-member-row:first-child {
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+}
+
+.dns-member-row:last-child {
+  border-bottom-left-radius: 12px;
+  border-bottom-right-radius: 12px;
+}
+
+.dns-member-row .input {
+  min-height: 36px;
+  border-radius: 9px;
+  font-size: 13px;
+}
+
+.dns-member-row .icon-button,
+.account-editor__actions .icon-button {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+}
+
+.dns-member-row > [data-tip]:last-child::after,
+.account-editor__actions > [data-tip]:last-child::after {
+  left: auto;
+  right: 0;
+  transform: translate(0, 4px);
+}
+
+.dns-member-row > [data-tip]:last-child:hover:not(:disabled)::after,
+.dns-member-row > [data-tip]:last-child:focus-visible::after,
+.account-editor__actions > [data-tip]:last-child:hover:not(:disabled)::after,
+.account-editor__actions > [data-tip]:last-child:focus-visible::after {
+  transform: translate(0, 0);
 }
 
 .dns-member-row__name {
@@ -1829,17 +1871,74 @@ dialog.modal--chart .modal-body {
   gap: 14px;
 }
 
-.dns-groups {
-  display: grid;
-  gap: 10px;
-}
-
 .account-editor {
   padding: 14px 16px;
   border-radius: 14px;
   background: var(--surface-muted);
   border: 1px solid var(--highlight-soft);
   box-shadow: 0 0 0 1px var(--line);
+}
+
+/* 设置内的分组列表（实例 / DDNS / 日志 / 登录设备）：合并为一块圆角容器，行间用细线分隔 */
+.account-settings-list,
+.log-list,
+.device-list {
+  display: grid;
+  gap: 0;
+  border-radius: 14px;
+  background: var(--surface-muted);
+  border: 1px solid var(--highlight-soft);
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.account-settings-list > .account-editor--row,
+.log-row,
+.device-row {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  transition: background var(--duration-fast) ease;
+}
+
+.account-settings-list > .account-editor--row {
+  padding: 13px 16px;
+}
+
+.account-settings-list > :not(:first-child),
+.log-list > :not(:first-child),
+.device-list > :not(:first-child) {
+  border-top: 1px solid var(--hairline);
+}
+
+.account-settings-list > .account-editor--row:hover,
+.log-row:hover,
+.device-row:hover {
+  background: var(--surface-hover);
+}
+
+.account-settings-list > :first-child,
+.log-list > :first-child,
+.device-list > :first-child {
+  border-top-left-radius: 13px;
+  border-top-right-radius: 13px;
+}
+
+.account-settings-list > :last-child,
+.log-list > :last-child,
+.device-list > :last-child {
+  border-bottom-left-radius: 13px;
+  border-bottom-right-radius: 13px;
+}
+
+.log-list > .empty-hint,
+.log-list > .text-danger,
+.device-list > .empty-hint,
+.device-list > .text-danger {
+  margin: 0;
+  padding: 24px 16px;
+  text-align: center;
+  font-size: 13px;
 }
 
 .account-editor__head {
@@ -1927,22 +2026,22 @@ dialog.modal--chart .modal-body {
   min-width: 160px;
 }
 
-.log-list {
-  display: grid;
-  gap: 8px;
-}
-
 .log-row,
 .device-row {
   padding: 11px 14px;
-  border-radius: 12px;
-  background: var(--surface-muted);
-  box-shadow: 0 0 0 1px var(--line);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px 12px;
   font-size: 12.5px;
+}
+
+.device-row__info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  min-width: 0;
 }
 
 .log-time,
@@ -2173,7 +2272,22 @@ dialog.modal--chart .modal-body {
   }
 
   .dns-member-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .dns-member-row__name {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .dns-member-row > .icon-button {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .dns-member-row > .input {
+    grid-column: 1 / -1;
+    grid-row: 2;
   }
 
   .toast-stack {

@@ -609,21 +609,21 @@ pub fn alert_dedupe_key(
     )
 }
 
-/// 采集失败告警最短间隔（一小时）：避免抖动时刷屏。
-pub const COLLECT_FAILURE_COOLDOWN_MS: i64 = 60 * 60 * 1000;
+/// 采集失败审计日志的写入冷却间隔（1 小时）：避免短时抖动刷满日志表（不触发推送通知）。
+const COLLECT_FAILURE_LOG_COOLDOWN_MS: i64 = 60 * 60 * 1000;
 
-/// 原子占位 1 小时采集失败冷却桶。返回 `true` 表示本小时尚未告警。
-pub async fn claim_collect_failure_cooldown(db: &Db, account_id: i64, now: i64) -> bool {
-    let bucket = now / COLLECT_FAILURE_COOLDOWN_MS;
-    let key = format!("collect_failed:{account_id}:{bucket}");
-    db.claim_dedupe_key(&key, now).await.unwrap_or(false)
-}
-
-/// 写入采集失败审计日志（独立于冷却去重表）。
+/// 按 1 小时冷却写入采集失败审计日志（不推送外部通知）。
 pub async fn record_collect_failure(db: &Db, account_id: i64, detail: &str, now: i64) {
-    let _ = db
-        .add_event(Some(account_id), "", "", "collect_failed", "", detail, now)
-        .await;
+    let key = format!("collect_failed:{account_id}");
+    if db
+        .claim_cooldown_key(&key, now, COLLECT_FAILURE_LOG_COOLDOWN_MS)
+        .await
+        .unwrap_or(false)
+    {
+        let _ = db
+            .add_event(Some(account_id), "", "", "collect_failed", "", detail, now)
+            .await;
+    }
 }
 
 #[cfg(test)]

@@ -30,8 +30,7 @@ use threshold::evaluate_thresholds;
 pub use threshold::is_threshold_stop_blocked;
 
 use crate::collector::{
-    CollectOutcome, SubjectUsage, alert_dedupe_key, claim_collect_failure_cooldown, collect_account,
-    record_collect_failure,
+    CollectOutcome, SubjectUsage, alert_dedupe_key, collect_account, record_collect_failure,
 };
 
 use crate::db::Db;
@@ -152,7 +151,6 @@ impl NotifyGate {
         Self::default()
     }
 
-    #[cfg(test)]
     pub fn has_channels(&self) -> bool {
         !self.channels.is_empty()
     }
@@ -288,15 +286,7 @@ pub async fn refresh_account(
             let _ = db
                 .set_account_verified(account.id, Some(&message), started)
                 .await;
-            if claim_collect_failure_cooldown(db, account.id, started).await {
-                record_collect_failure(db, account.id, &message, started).await;
-                gate
-                    .send(
-                        Message::alert(format!("{} 凭据不可用", account.name), message)
-                            .with_group("CloudFuse"),
-                    )
-                    .await;
-            }
+            record_collect_failure(db, account.id, &message, started).await;
             return CollectOutcome::default();
         }
     };
@@ -339,15 +329,9 @@ pub async fn refresh_account(
             )
             .await;
     }
-    if !outcome.success && claim_collect_failure_cooldown(db, account.id, now_ms()).await {
+    if !outcome.success {
         let detail = outcome.warnings.join("；");
         record_collect_failure(db, account.id, &detail, now_ms()).await;
-        gate
-            .send(
-                Message::alert(format!("{} 采集失败", account.name), detail)
-                    .with_group("CloudFuse"),
-            )
-            .await;
     }
 
     let _ = evaluate_thresholds(db, account, &runtime, &outcome, gate).await;
@@ -615,17 +599,14 @@ pub async fn run_account_cron(
     let runtime = match build_runtime(crypto, account) {
         Ok(runtime) => runtime,
         Err(err) => {
+            let message = err.short();
             report.accounts_failed = 1;
-            report.notes.push(err.short());
-            // 凭据问题无法做任何自动化，但仍要告警
-            if claim_collect_failure_cooldown(db, account.id, now_ms()).await {
-                record_collect_failure(db, account.id, &err.short(), now_ms()).await;
-                gate.send(
-                    Message::alert(format!("{} 凭据不可用", account.name), err.short())
-                        .with_group("CloudFuse"),
-                )
+            report.notes.push(message.clone());
+            let now = now_ms();
+            let _ = db
+                .set_account_last_error(account.id, Some(&message), now)
                 .await;
-            }
+            record_collect_failure(db, account.id, &message, now).await;
             return report;
         }
     };
@@ -647,14 +628,7 @@ pub async fn run_account_cron(
         let _ = db
             .set_account_verified(account.id, Some(&detail), now_ms())
             .await;
-        if claim_collect_failure_cooldown(db, account.id, now_ms()).await {
-            record_collect_failure(db, account.id, &detail, now_ms()).await;
-            gate.send(
-                Message::alert(format!("{} 采集失败", account.name), detail)
-                    .with_group("CloudFuse"),
-            )
-            .await;
-        }
+        record_collect_failure(db, account.id, &detail, now_ms()).await;
     }
     report.notes.extend(outcome.warnings.clone());
     if report.retry_collection {
@@ -828,92 +802,120 @@ async fn run_keep_alive(
     }
 }
 
-/// 采集停滞告警的判定窗口。
-///
-/// 巡检间隔 5 分钟，15 分钟即连续 3 轮没有成功数据 —— 那已经不能算抖动。
-pub const STALL_THRESHOLD_MS: i64 = 15 * 60_000;
+/// 采集停滞/连续失败告警的判定窗口（12 小时 / 半天）：
+/// 单次超时或短时云接口抖动只更新页面状态并写日志，不发推送打扰用户；
+/// 只有连续至少半天没有新采集数据才发告警。
+pub const STALL_THRESHOLD_MS: i64 = 12 * 60 * 60 * 1000;
+
+/// 同一账号持续停滞时的重复提醒间隔（12 小时 / 半天）。
+pub const STALL_ALERT_COOLDOWN_MS: i64 = 12 * 60 * 60 * 1000;
 
 /// 一次采集停滞告警的内容。
 #[derive(Debug, Clone, PartialEq)]
-pub struct StalledAccount {
-    pub account_id: i64,
-    pub name: String,
+struct StalledAccount {
+    account_id: i64,
+    name: String,
     /// 距上次成功采集的分钟数。
-    pub minutes: i64,
+    minutes: i64,
+    last_error: Option<String>,
 }
 
-/// 找出「长时间没有成功采集」的账号（纯函数）。
+/// 找出「连续至少半天没有成功采集」的账号（纯函数）。
 ///
 /// 判定依据是**最后一次成功采样时间**，而不是 `last_error` 是否为空：
 /// 连续失败时 `last_error` 会被反复覆盖，看不出「已经停了多久」。
 /// 从未成功过的账号以创建时间为起点计时，避免新账号立刻告警。
-fn stalled_accounts(
-    accounts: &[crate::db::CronTarget], minutes:i64, now:i64,
-) -> Vec<StalledAccount> {
-    accounts.iter().filter_map(|account| {
-        let age = now.saturating_sub(account.last_sample.unwrap_or(account.created_at));
-        let threshold = (account.interval(minutes) * 3 * 60_000).max(STALL_THRESHOLD_MS);
-        (age >= threshold).then(|| StalledAccount {
-            account_id: account.id,
-            name: account.name.clone(),
-            minutes: age / 60_000,
+fn stalled_accounts(accounts: &[crate::db::CronTarget], now: i64) -> Vec<StalledAccount> {
+    accounts
+        .iter()
+        .filter_map(|account| {
+            let age = now.saturating_sub(account.last_sample.unwrap_or(account.created_at));
+            (age >= STALL_THRESHOLD_MS).then(|| StalledAccount {
+                account_id: account.id,
+                name: account.name.clone(),
+                minutes: age / 60_000,
+                last_error: account.last_error.clone(),
+            })
         })
-    }).collect()
+        .collect()
 }
 
-/// 检查采集是否停滞，并在需要时告警。
+fn format_stalled_detail(item: &StalledAccount) -> String {
+    let hours = item.minutes / 60;
+    match item
+        .last_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(err) => format!("{}：已 {} 小时未采集到新数据（{}）", item.name, hours, err),
+        None => format!("{}：已 {} 小时未采集到新数据", item.name, hours),
+    }
+}
+
+/// 检查采集是否长期停滞，并在需要时告警。
 ///
 /// 为什么必须有这条：如果云接口一直失败，卡片上的用量会停在旧值，
 /// 而**熔断正是靠用量触发的** —— 采集停了，熔断就静默失效了。
-/// 这类失效比超限本身更危险，因为它看起来一切正常。
+/// 同时为了避免短时抖动刷屏，单次失败不推送，统一在此处满足 12 小时后才告警，
+/// 且每个账号每 12 小时至多提醒一次。
 ///
 /// 调用点在 Cron 派发端（`tasks::dispatch_cron`）：即使队列积压，
 /// 也能独立发现停滞。
 pub async fn check_collection_health(
     db: &Db,
     accounts: &[crate::db::CronTarget],
-    minutes: i64,
     gate: &NotifyGate,
     now: i64,
-) -> Result<Vec<StalledAccount>, String> {
-    let stalled = stalled_accounts(accounts, minutes, now);
-    if stalled.is_empty() {
-        return Ok(Vec::new());
+) {
+    let stalled = stalled_accounts(accounts, now);
+    if stalled.is_empty() || !gate.has_channels() {
+        return;
     }
 
-    let details: Vec<String> = stalled
-        .iter()
-        .map(|item| format!("{}：已 {} 分钟未采集到新数据", item.name, item.minutes))
-        .collect();
+    let mut due = Vec::new();
+    let mut claimed_keys = Vec::new();
+    for item in &stalled {
+        let key = format!("health_stalled:{}", item.account_id);
+        if db
+            .claim_cooldown_key(&key, now, STALL_ALERT_COOLDOWN_MS)
+            .await
+            .unwrap_or(false)
+        {
+            due.push(item);
+            claimed_keys.push(key);
+        }
+    }
+    if due.is_empty() {
+        return;
+    }
+
+    let details: Vec<String> = due.iter().map(|item| format_stalled_detail(item)).collect();
     let message = Message::alert(
         "采集停滞",
-        "用量停止更新后熔断将不再生效，请检查云接口、队列积压与 Worker 日志",
+        "用量已连续超过 12 小时未更新，熔断可能失效，请检查云接口、凭据或日志",
     )
     .with_details(details.clone())
     .with_group("CloudFuse");
 
-    // 合并所有停滞账号只发一条汇总告警，每小时至多一次；失败释放去重键。
-    let hour_bucket = now / 3_600_000;
-    let key = format!("health_stalled:{hour_bucket}");
-    if db.claim_dedupe_key(&key, now).await.unwrap_or(false) {
-        let outcome = gate.send(message).await;
-        if outcome.any_success() {
-            let _ = db
-                .add_event(
-                    None,
-                    "",
-                    "",
-                    "collection_stalled",
-                    "",
-                    &details.join("；"),
-                    now,
-                )
-                .await;
-        } else if !outcome.results.is_empty() {
-            let _ = db.release_dedupe_key(&key).await;
+    let outcome = gate.send(message).await;
+    if outcome.any_success() {
+        let _ = db
+            .add_event(
+                None,
+                "",
+                "",
+                "collection_stalled",
+                "",
+                &details.join("；"),
+                now,
+            )
+            .await;
+    } else if !outcome.results.is_empty() {
+        for key in &claimed_keys {
+            let _ = db.release_dedupe_key(key).await;
         }
     }
-    Ok(stalled)
 }
 
 // ===========================================================================
@@ -1152,36 +1154,46 @@ mod tests {
         assert!(!dns_wants_published(&caps, &no_ip, None, Some(&rule)));
     }
 
-    /// 采集停滞判定。
-    ///
-    /// 这条告警是「熔断静默失效」的唯一防线：采集停了，阈值就永远不会触发，
-    /// 而界面看起来只是「数字没变」。
+    /// 采集停滞判定（连续满 12 小时才触发）。
     #[test]
     fn stalled_accounts_respect_threshold_and_creation_time() {
         let now = 1_800_000_000_000;
-        let target = |id, age, last_sample| crate::db::CronTarget {
-            id, name: format!("test-{id}"), created_at: now-age, last_sample, last_cron_at: None, fast: 0,
+        let hour = 3_600_000;
+        let target = |id, age, last_sample, last_error: Option<&str>| crate::db::CronTarget {
+            id,
+            name: format!("test-{id}"),
+            created_at: now - age,
+            last_sample,
+            last_cron_at: None,
+            last_error: last_error.map(str::to_string),
+            fast: 1,
         };
         let accounts = [
-            target(1, 3_600_000, Some(now-60_000)),
-            target(2, 3_600_000, Some(now-20*60_000)),
-            target(3, 60_000, None),
-            target(4, 3_600_000, None),
+            // 刚采过：不告警
+            target(1, 24 * hour, Some(now - 60_000), None),
+            // 失联 11 小时 59 分：未满半天不告警
+            target(2, 24 * hour, Some(now - (12 * hour - 60_000)), Some("超时")),
+            // 失联满 12 小时：触发告警并附带最近错误
+            target(3, 24 * hour, Some(now - 12 * hour), Some("网络超时")),
+            // 新账号 6 小时内从未成功：不告警
+            target(4, 6 * hour, None, None),
+            // 创建满 13 小时仍从未成功：触发告警
+            target(5, 13 * hour, None, None),
         ];
-        let stalled = stalled_accounts(&accounts, 5, now);
-        assert_eq!(stalled.iter().map(|item| item.account_id).collect::<Vec<_>>(), vec![2,4]);
-        assert_eq!(stalled[0].minutes,20);
-    }
-
-    #[test]
-    fn hourly_polling_keeps_fast_alerts_for_automation() {
-        let now = 1_800_000_000_000;
-        let mut account = crate::db::CronTarget {
-            id:1, name:"test".into(), created_at:now-3_600_000, last_sample:None, last_cron_at:None, fast:0,
-        };
-        assert!(stalled_accounts(std::slice::from_ref(&account),60,now).is_empty());
-        account.fast = 1;
-        assert_eq!(stalled_accounts(&[account],60,now).len(),1);
+        let stalled = stalled_accounts(&accounts, now);
+        assert_eq!(
+            stalled.iter().map(|item| item.account_id).collect::<Vec<_>>(),
+            vec![3, 5]
+        );
+        assert_eq!(stalled[0].minutes, 12 * 60);
+        assert_eq!(
+            format_stalled_detail(&stalled[0]),
+            "test-3：已 12 小时未采集到新数据（网络超时）"
+        );
+        assert_eq!(
+            format_stalled_detail(&stalled[1]),
+            "test-5：已 13 小时未采集到新数据"
+        );
     }
 
     #[test]

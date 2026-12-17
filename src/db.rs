@@ -133,6 +133,7 @@ pub struct CronTarget {
     pub name: String,
     pub created_at: i64,
     pub last_cron_at: Option<i64>,
+    pub last_error: Option<String>,
     pub last_sample: Option<i64>,
     pub fast: i64,
 }
@@ -413,7 +414,7 @@ impl Db {
 
     /// 派发和停滞检查共享同一快照，不读取凭据。
     pub async fn cron_targets(&self) -> worker::Result<Vec<CronTarget>> {
-        self.query("SELECT a.id,a.name,a.created_at,a.last_cron_at,
+        self.query("SELECT a.id,a.name,a.created_at,a.last_cron_at,a.last_error,
             (SELECT MAX(sampled_at) FROM usage_current WHERE account_id=a.id) AS last_sample,
             (EXISTS(SELECT 1 FROM quota_rules r WHERE r.account_id=a.id AND
                 ((r.over_limit_action='stop_and_notify' AND r.threshold_bytes>0) OR r.dns_enabled=1))
@@ -465,7 +466,8 @@ impl Db {
     pub async fn delete_account(&self, id: i64) -> worker::Result<()> {
         let conn = self.conn()?;
         let alert = format!("alert_sent:%:{id}:%");
-        let collect = format!("collect_failed:{id}:%");
+        let collect = format!("collect_failed:{id}");
+        let stalled = format!("health_stalled:{id}");
         let mut stmts = Vec::with_capacity(10);
         for sql in [
             "DELETE FROM balances WHERE account_id = ?",
@@ -481,8 +483,8 @@ impl Db {
             stmts.push(conn.prepare(sql).bind(&[j_i64(id)])?);
         }
         stmts.push(
-            conn.prepare("DELETE FROM dedupe_keys WHERE key LIKE ? OR key LIKE ?")
-                .bind(&[j_text(&alert), j_text(&collect)])?,
+            conn.prepare("DELETE FROM dedupe_keys WHERE key LIKE ? OR key IN (?, ?)")
+                .bind(&[j_text(&alert), j_text(&collect), j_text(&stalled)])?,
         );
         let results = conn.batch(stmts).await?;
         for res in results {
@@ -1562,6 +1564,24 @@ impl Db {
             .exec(
                 "INSERT OR IGNORE INTO dedupe_keys (key, created_at) VALUES (?, ?)",
                 &[j_text(key), j_i64(now)],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
+
+    /// 按冷却时长原子占位：键不存在或距上次占位已满 `cooldown_ms` 时更新并返回 `true`。
+    pub async fn claim_cooldown_key(
+        &self,
+        key: &str,
+        now: i64,
+        cooldown_ms: i64,
+    ) -> worker::Result<bool> {
+        let changed = self
+            .exec(
+                "INSERT INTO dedupe_keys (key, created_at) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET created_at = excluded.created_at
+                 WHERE ?2 - dedupe_keys.created_at >= ?3",
+                &[j_text(key), j_i64(now), j_i64(cooldown_ms)],
             )
             .await?;
         Ok(changed > 0)

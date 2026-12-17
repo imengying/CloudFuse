@@ -47,11 +47,11 @@ export function createDevicesPanel(): { element: HTMLElement; refresh: () => voi
             { class: 'device-row' },
             el(
               'div',
-              {},
+              { class: 'device-row__info' },
               el('span', { class: 'device-name', text: session.device || '未知设备' }),
               el('span', {
                 class: 'device-meta',
-                text: `  ${session.ip} · ${relativeTime(session.last_seen_at)}`,
+                text: `${session.ip} · ${relativeTime(session.last_seen_at)}`,
               }),
             ),
             session.current

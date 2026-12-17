@@ -96,7 +96,7 @@ pub const KNOWN_REGIONS: &[(&str, &str)] = &[
 ];
 
 const MAX_ATTEMPTS: usize = 3;
-const REQUEST_TIMEOUT_MS: u64 = 4_000;
+const REQUEST_TIMEOUT_MS: u64 = 8_000;
 
 // ===========================================================================
 // 配置与凭据
