@@ -70,7 +70,6 @@ use crate::provider::{
 
 const LOGIN_FAILURE_DELAY_MS: u64 = 350;
 const SESSION_TOUCH_INTERVAL_MS: i64 = 300_000;
-const MAX_JOBS: u32 = 50;
 const MAX_EVENTS: u32 = 200;
 
 // ===========================================================================
@@ -1591,11 +1590,6 @@ async fn route_protected(
                 Some(row) => ok(&JobDto::from(&row)),
                 None => error_response(404, "任务不存在"),
             };
-        }
-        ("jobs", Method::Get) => {
-            let jobs = app.db.list_jobs(None, MAX_JOBS).await?;
-            let items: Vec<JobDto> = jobs.iter().map(JobDto::from).collect();
-            return ok(&serde_json::json!({ "jobs": items }));
         }
         ("notify", Method::Post) if segments.get(3) == Some(&"test") => {
             return handle_test_notify(app, req).await;

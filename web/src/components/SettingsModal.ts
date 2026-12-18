@@ -929,14 +929,26 @@ export function openSettings(
     if (btn.disabled) return
     btn.disabled = true
     try {
+      const typedSuffix = ddnsDraft.suffix.trim().toLowerCase().replace(/\.+$/, '')
       const res = await api.testDnsGroup({
         id: ddnsDraft.id ?? undefined,
         name: ddnsDraft.name.trim() || 'test',
         zone_id: ddnsDraft.zoneId.trim(),
-        suffix: ddnsDraft.suffix.trim() || 'example.com',
+        suffix: typedSuffix || 'example.com',
         api_token: ddnsDraft.apiToken,
       })
-      ddnsDraft.testResult = { text: `连接成功：${res.zone_name}`, tone: 'ok' }
+      const zone = res.zone_name.trim().toLowerCase().replace(/\.+$/, '')
+      if (!typedSuffix && zone) {
+        ddnsDraft.suffix = zone
+      }
+      if (typedSuffix && zone && typedSuffix !== zone && !typedSuffix.endsWith(`.${zone}`)) {
+        ddnsDraft.testResult = {
+          text: `连接成功（Zone：${res.zone_name}），但根域名「${typedSuffix}」不属于该 Zone`,
+          tone: 'danger',
+        }
+      } else {
+        ddnsDraft.testResult = { text: `连接成功：${res.zone_name}`, tone: 'ok' }
+      }
     } catch (error) {
       ddnsDraft.testResult = {
         text: error instanceof Error ? error.message : '校验失败',
@@ -964,15 +976,20 @@ export function openSettings(
     saving = true
     paintFooter()
     try {
-      if (ddnsDraft.id !== null) {
-        await api.updateDnsGroup(ddnsDraft.id, input)
-      } else {
-        await api.createDnsGroup(input)
-      }
+      const isEdit = ddnsDraft.id !== null
+      const res = isEdit
+        ? await api.updateDnsGroup(ddnsDraft.id!, input)
+        : await api.createDnsGroup(input)
       await loadOverview()
       ddnsFormOpen = false
       renderDdnsTab()
-      toast(ddnsDraft.id !== null ? '已保存' : '已创建', 'ok')
+      if (res.sync_errors && res.sync_errors.length > 0) {
+        toast(`已保存，但 DNS 同步异常：${res.sync_errors[0]}`, 'warn')
+      } else if (input.members.length > 0) {
+        toast(isEdit ? '已保存并完成 DNS 校验' : '已创建并完成 DNS 校验', 'ok')
+      } else {
+        toast(isEdit ? '已保存' : '已创建', 'ok')
+      }
     } catch (error) {
       reportError(error, '保存失败')
     } finally {
@@ -1058,7 +1075,10 @@ export function openSettings(
         'div',
         { class: 'inline-action-row' },
         reportEnabled,
-        ghostButton('立即推送', () => void sendReportNow()),
+        (() => {
+          const btn = ghostButton('立即推送', () => void sendReportNow(btn))
+          return btn
+        })(),
       ),
     ),
     turnstile: el(
@@ -1172,6 +1192,7 @@ export function openSettings(
       tabResize.disconnect()
       if (previewTimer !== null) window.clearTimeout(previewTimer)
       logPanel.dispose()
+      devicesPanel.dispose()
     },
   })
   modalDialog = modal.dialog
@@ -1205,12 +1226,18 @@ export function openSettings(
     }
   }
 
-  async function sendReportNow(): Promise<void> {
+  async function sendReportNow(btn: HTMLButtonElement): Promise<void> {
+    if (btn.disabled) return
+    btn.disabled = true
+    btn.textContent = '推送中…'
     try {
       const submitted = await api.sendReport()
       await runJob(submitted, '日报已推送')
     } catch (error) {
       reportError(error, '推送失败')
+    } finally {
+      btn.disabled = false
+      btn.textContent = '立即推送'
     }
   }
 
@@ -1264,8 +1291,9 @@ export function openSettings(
           job_lock_ttl_ms: Math.round(lockMin * 60_000),
         },
       })
+      const tzChanged = timezoneSelect.value !== settings.timezone
       toast('已保存', 'ok')
-      await loadSettings()
+      await Promise.all([loadSettings(), ...(tzChanged ? [loadOverview()] : [])])
       modal.close()
     } catch (error) {
       reportError(error, '保存失败')

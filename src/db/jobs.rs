@@ -16,15 +16,24 @@ impl Db {
         let rows =
             serde_json::to_string(children).map_err(|e| worker::Error::RustError(e.to_string()))?;
         let total = children.len() as i64;
-        conn.batch(vec![
-            conn.prepare("INSERT INTO jobs (id,job_type,status,total,created_at,started_at,finished_at,result_msg)
-                VALUES (?1,'refresh_all',iif(?2=0,'success','running'),?2,?3,?3,iif(?2=0,?3,NULL),iif(?2=0,'没有启用的账号',NULL))")
-                .bind(&[j_text(id),j_i64(total),j_i64(now)])?,
-            conn.prepare("INSERT INTO jobs (id,account_id,job_type,status,payload_json,parent_id,created_at)
-                SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),'refresh_account','pending',
-                       json_extract(value,'$[2]'),?,? FROM json_each(?)")
-                .bind(&[j_text(id),j_i64(now),j_text(&rows)])?,
-        ]).await?;
+        let results = conn
+            .batch(vec![
+                conn.prepare("INSERT INTO jobs (id,job_type,status,total,created_at,started_at,finished_at,result_msg)
+                    VALUES (?1,'refresh_all',iif(?2=0,'success','running'),?2,?3,?3,iif(?2=0,?3,NULL),iif(?2=0,'没有启用的账号',NULL))")
+                    .bind(&[j_text(id), j_i64(total), j_i64(now)])?,
+                conn.prepare("INSERT INTO jobs (id,account_id,job_type,status,payload_json,parent_id,created_at)
+                    SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),'refresh_account','pending',
+                           json_extract(value,'$[2]'),?,? FROM json_each(?)")
+                    .bind(&[j_text(id), j_i64(now), j_text(&rows)])?,
+            ])
+            .await?;
+        for res in results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "创建批量刷新任务失败".into()),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -152,29 +161,5 @@ impl Db {
             &[j_i64(now - 30_000)],
         )
         .await
-    }
-
-    pub async fn list_jobs(
-        &self,
-        account_id: Option<i64>,
-        limit: u32,
-    ) -> worker::Result<Vec<JobRow>> {
-        let limit = limit.clamp(1, 50) as i64;
-        match account_id {
-            Some(id) => {
-                self.query(
-                    "SELECT * FROM jobs WHERE account_id = ? ORDER BY created_at DESC LIMIT ?",
-                    &[j_i64(id), j_i64(limit)],
-                )
-                .await
-            }
-            None => {
-                self.query(
-                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
-                    &[j_i64(limit)],
-                )
-                .await
-            }
-        }
     }
 }

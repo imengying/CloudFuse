@@ -213,14 +213,67 @@ pub(super) async fn save_dns_group(
             "dns_cleanup_failed",
         );
     }
-    let jobs = dns_jobs(affected)?;
-    writes.dns_jobs(&jobs, now)?;
     writes.commit().await?;
-    tasks::dispatch_jobs(&app.env, &jobs).await;
-    if existing.is_some() {
-        ok(&serde_json::json!({ "updated": true }))
+
+    // 保存后立即向 Cloudflare 校验并收敛受影响账号的 A / AAAA 记录；
+    // 超过 8 个账号或单次调用失败时回退至队列重试，确保配置已落库且最终收敛。
+    let mut affected_ids: Vec<i64> = affected.into_iter().collect();
+    affected_ids.sort_unstable();
+    let mut sync_errors: Vec<String> = Vec::new();
+    let mut retry_ids = std::collections::HashSet::new();
+    if affected_ids.len() <= 8 {
+        for account_id in affected_ids {
+            let Some(account) = app.db.get_account(account_id).await? else {
+                continue;
+            };
+            let runtime = match scheduler::build_runtime(&app.crypto, &account) {
+                Ok(rt) => rt,
+                Err(err) => {
+                    sync_errors.push(format!("{}：{}", account.name, err.short()));
+                    continue;
+                }
+            };
+            let mut report = scheduler::CronReport::default();
+            match scheduler::reconcile_account_dns(
+                &app.db,
+                &app.crypto,
+                &account,
+                &runtime,
+                &mut report,
+            )
+            .await
+            {
+                Ok(_) if !report.retry_needed => {}
+                Ok(_) => {
+                    let detail = report.notes.join("；");
+                    sync_errors.push(format!("{}：{detail}", account.name));
+                    retry_ids.insert(account_id);
+                }
+                Err(err) => {
+                    sync_errors.push(format!("{}：{err}", account.name));
+                    retry_ids.insert(account_id);
+                }
+            }
+        }
     } else {
-        json_response(&serde_json::json!({ "id": id }), 201, None)
+        retry_ids.extend(affected_ids);
+    }
+    if !retry_ids.is_empty() {
+        let jobs = dns_jobs(retry_ids)?;
+        let mut retry_writes = app.db.writes()?;
+        retry_writes.dns_jobs(&jobs, now)?;
+        retry_writes.commit().await?;
+        tasks::dispatch_jobs(&app.env, &jobs).await;
+    }
+
+    if existing.is_some() {
+        ok(&serde_json::json!({ "updated": true, "sync_errors": sync_errors }))
+    } else {
+        json_response(
+            &serde_json::json!({ "id": id, "sync_errors": sync_errors }),
+            201,
+            None,
+        )
     }
 }
 

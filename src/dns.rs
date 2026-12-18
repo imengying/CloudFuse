@@ -34,6 +34,8 @@ use worker::{Headers, Method, Request, RequestInit, wasm_bindgen::JsValue};
 
 /// 记录 TTL（秒）。Cloudflare 反代模式会忽略此值，因此固定走「仅 DNS」。
 pub const TTL: u32 = 300;
+/// Cloudflare DNS API 单次请求超时（毫秒），与其他云接口对齐。
+const REQUEST_TIMEOUT_MS: u64 = 8_000;
 
 /// Cloudflare DNS 记录类型（IPv4 `A` 或 IPv6 `AAAA`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -43,8 +45,6 @@ pub enum RecordType {
 }
 
 impl RecordType {
-    pub const ALL: [RecordType; 2] = [RecordType::A, RecordType::Aaaa];
-
     pub const fn as_str(self) -> &'static str {
         match self {
             RecordType::A => "A",
@@ -69,7 +69,7 @@ impl RecordType {
 ///
 /// 分组的价值在于「实例名 + 全局后缀」没法表达多业务线：不同 Zone、
 /// 不同 Cloudflare 账号必须能共存。
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct DnsGroup {
     pub id: i64,
     pub name: String,
@@ -363,7 +363,7 @@ impl CloudflareDns<'_> {
         )
         .map_err(|_| "请求构造失败")?;
 
-        let (status, text) = crate::runtime::fetch_text(request, 4_000)
+        let (status, text) = crate::runtime::fetch_text(request, REQUEST_TIMEOUT_MS)
             .await
             .map_err(|_| "Cloudflare 请求失败或超时")?;
         let value: Value = serde_json::from_str(&text).map_err(|_| "Cloudflare 返回了无效响应")?;
@@ -416,7 +416,7 @@ impl CloudflareDns<'_> {
         )
         .map_err(|_| "DNS 请求构造失败")?;
 
-        let (status, text) = crate::runtime::fetch_text(request, 4_000)
+        let (status, text) = crate::runtime::fetch_text(request, REQUEST_TIMEOUT_MS)
             .await
             .map_err(|_| "Cloudflare DNS 请求失败或超时，结果尚未确认")?;
 

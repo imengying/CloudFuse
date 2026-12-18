@@ -3588,6 +3588,147 @@ test('单次或短时采集失败不推送通知，连续满 12 小时才发采�
   assert.ok(state.lastTelegram, '满 12 小时冷却后应允许再次提醒')
 })
 
+test('DDNS：保存时即时校验远端 A/AAAA，互换名字（aws1 ↔ aws2）不误删且远端缺失自动补建', async () => {
+  resetState()
+  await clearAccounts()
+  state.lightsailInstances = [
+    {
+      name: 'node-1',
+      bundleId: 'nano_3_0',
+      state: 'running',
+      region: 'us-east-1',
+      ipv4: '54.10.0.1',
+      ipv6: '2600:1f18::101',
+    },
+    {
+      name: 'node-2',
+      bundleId: 'nano_3_0',
+      state: 'running',
+      region: 'us-east-1',
+      ipv4: '54.10.0.2',
+      ipv6: '2600:1f18::102',
+    },
+  ]
+  state.lightsailTraffic = {}
+
+  const acc1 = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS-1',
+    credentials: { access_key_id: 'AKIDSWAP1', secret_access_key: 'secret' },
+    config: { region: 'us-east-1', instance_name: 'node-1' },
+    enabled: true,
+  })
+  const acc2 = await createAccount({
+    provider: 'aws_lightsail',
+    name: 'AWS-2',
+    credentials: { access_key_id: 'AKIDSWAP2', secret_access_key: 'secret' },
+    config: { region: 'us-east-1', instance_name: 'node-2' },
+    enabled: true,
+  })
+  await refreshAccount(acc1)
+  await refreshAccount(acc2)
+
+  // 1. 创建分组并绑定 aws1 / aws2：保存返回时应已直接校验并建好全部 4 条 A / AAAA 记录
+  const createRes = await call('/api/v1/dns-groups', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: '互换校验组',
+      zone_id: 'a'.repeat(32),
+      suffix: 'example.com',
+      api_token: 'fixture',
+      members: [
+        { account_id: acc1, dns_label: 'aws1' },
+        { account_id: acc2, dns_label: 'aws2' },
+      ],
+    }),
+  })
+  assert.equal(createRes.status, 201)
+  const { id: groupId, sync_errors: createErrors } = await json<{
+    id: number
+    sync_errors: string[]
+  }>(createRes)
+  assert.deepEqual(createErrors, [])
+  assert.equal(state.dnsRecords.length, 4, '保存分组后应立即建好双栈共 4 条记录')
+
+  // 2. 互换记录名：aws1 → aws2、aws2 → aws1，不得误删任何 A/AAAA，且 IP 准确对调
+  const deletesBeforeSwap = state.dnsDeletes
+  const swapRes = await call(`/api/v1/dns-groups/${groupId}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      name: '互换校验组',
+      zone_id: 'a'.repeat(32),
+      suffix: 'example.com',
+      members: [
+        { account_id: acc1, dns_label: 'aws2' },
+        { account_id: acc2, dns_label: 'aws1' },
+      ],
+    }),
+  })
+  assert.equal(swapRes.status, 200)
+  assert.deepEqual((await json<{ sync_errors: string[] }>(swapRes)).sync_errors, [])
+  assert.equal(state.dnsDeletes, deletesBeforeSwap, '互换记录名时不应删除远端既有 A/AAAA 记录')
+  assert.equal(state.dnsRecords.length, 4, '互换后仍应保持完整 4 条 A/AAAA 记录')
+  assert.ok(
+    state.dnsRecords.some((r) => r.name === 'aws2.example.com' && r.type === 'A' && r.content === '54.10.0.1'),
+    `aws2 A 应指向 acc1：${JSON.stringify(state.dnsRecords)}`,
+  )
+  assert.ok(
+    state.dnsRecords.some((r) => r.name === 'aws2.example.com' && r.type === 'AAAA' && r.content === '2600:1f18::101'),
+    `aws2 AAAA 应指向 acc1：${JSON.stringify(state.dnsRecords)}`,
+  )
+  assert.ok(
+    state.dnsRecords.some((r) => r.name === 'aws1.example.com' && r.type === 'A' && r.content === '54.10.0.2'),
+    `aws1 A 应指向 acc2：${JSON.stringify(state.dnsRecords)}`,
+  )
+  assert.ok(
+    state.dnsRecords.some((r) => r.name === 'aws1.example.com' && r.type === 'AAAA' && r.content === '2600:1f18::102'),
+    `aws1 AAAA 应指向 acc2：${JSON.stringify(state.dnsRecords)}`,
+  )
+
+  // 3. 模拟远端手工误删 AAAA 并篡改 A 的 IP：重新保存分组（或刷新）应实时校验并自动补建/修复
+  state.dnsRecords = state.dnsRecords.filter(
+    (r) => !(r.name === 'aws1.example.com' && r.type === 'AAAA'),
+  )
+  const drifted = state.dnsRecords.find(
+    (r) => r.name === 'aws2.example.com' && r.type === 'A',
+  )
+  assert.ok(drifted)
+  drifted.content = '1.2.3.4'
+
+  const healRes = await call(`/api/v1/dns-groups/${groupId}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      name: '互换校验组',
+      zone_id: 'a'.repeat(32),
+      suffix: 'example.com',
+      members: [
+        { account_id: acc1, dns_label: 'aws2' },
+        { account_id: acc2, dns_label: 'aws1' },
+      ],
+    }),
+  })
+  assert.equal(healRes.status, 200)
+  assert.deepEqual((await json<{ sync_errors: string[] }>(healRes)).sync_errors, [])
+  assert.ok(
+    state.dnsRecords.some((r) => r.name === 'aws1.example.com' && r.type === 'AAAA' && r.content === '2600:1f18::102'),
+    `远端被删的 AAAA 应自动补建：${JSON.stringify(state.dnsRecords)}`,
+  )
+  assert.ok(
+    state.dnsRecords.some((r) => r.name === 'aws2.example.com' && r.type === 'A' && r.content === '54.10.0.1'),
+    `远端漂移的 A 记录应自动修正：${JSON.stringify(state.dnsRecords)}`,
+  )
+
+  // 4. 远端再次被删 A 记录后，单独刷新实例也应自动补建
+  state.dnsRecords = state.dnsRecords.filter(
+    (r) => !(r.name === 'aws2.example.com' && r.type === 'A'),
+  )
+  await refreshAccount(acc1)
+  assert.ok(
+    state.dnsRecords.some((r) => r.name === 'aws2.example.com' && r.type === 'A' && r.content === '54.10.0.1'),
+    `刷新实例时应校验并补建缺失的 A 记录：${JSON.stringify(state.dnsRecords)}`,
+  )
+})
+
 // ===========================================================================
 // 5. 收尾
 // ===========================================================================

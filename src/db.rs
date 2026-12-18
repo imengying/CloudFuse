@@ -1222,16 +1222,6 @@ impl Db {
         Vec<AccountRow>,
         Vec<QuotaRuleRow>,
     )> {
-        #[derive(serde::Deserialize)]
-        struct DnsGroupRow {
-            id: i64,
-            name: String,
-            zone_id: String,
-            suffix: String,
-            token_enc: String,
-            created_at: i64,
-            updated_at: i64,
-        }
         let conn = self.conn()?;
         let results = conn
             .batch(vec![
@@ -1253,22 +1243,11 @@ impl Db {
                 ));
             }
         }
-        let groups = results[0]
-            .results::<DnsGroupRow>()?
-            .into_iter()
-            .map(|row| crate::dns::DnsGroup {
-                id: row.id,
-                name: row.name,
-                zone_id: row.zone_id,
-                suffix: row.suffix,
-                token_enc: row.token_enc,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-            })
-            .collect();
-        let accounts = results[1].results()?;
-        let rules = results[2].results()?;
-        Ok((groups, accounts, rules))
+        Ok((
+            results[0].results()?,
+            results[1].results()?,
+            results[2].results()?,
+        ))
     }
 
     /// 一次 D1 `batch()` RPC 拉取单账号 DNS 收敛所需的规则、用量与实例快照。
@@ -1318,35 +1297,12 @@ impl Db {
     // =======================================================================
 
     pub async fn list_dns_groups(&self) -> worker::Result<Vec<crate::dns::DnsGroup>> {
-        #[derive(serde::Deserialize)]
-        struct Row {
-            id: i64,
-            name: String,
-            zone_id: String,
-            suffix: String,
-            token_enc: String,
-            created_at: i64,
-            updated_at: i64,
-        }
-        let rows: Vec<Row> = self
-            .query(
-                "SELECT id, name, zone_id, suffix, token_enc, created_at, updated_at
-                 FROM dns_groups ORDER BY name COLLATE NOCASE",
-                &[],
-            )
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| crate::dns::DnsGroup {
-                id: row.id,
-                name: row.name,
-                zone_id: row.zone_id,
-                suffix: row.suffix,
-                token_enc: row.token_enc,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
-            })
-            .collect())
+        self.query(
+            "SELECT id, name, zone_id, suffix, token_enc, created_at, updated_at
+             FROM dns_groups ORDER BY name COLLATE NOCASE",
+            &[],
+        )
+        .await
     }
 
     pub async fn get_dns_group(&self, id: i64) -> worker::Result<Option<crate::dns::DnsGroup>> {
@@ -1392,22 +1348,7 @@ impl Db {
             crate::dns::DnsRecordState,
         )>,
     > {
-        #[derive(serde::Deserialize)]
-        struct Row {
-            scope: String,
-            subject: String,
-            record_type: String,
-            group_id: Option<i64>,
-            zone_id: String,
-            name: String,
-            record_id: Option<String>,
-            published_ip: Option<String>,
-            desired_state: String,
-            pending_ip: Option<String>,
-            last_error: Option<String>,
-            updated_at: i64,
-        }
-        let rows: Vec<Row> = self
+        let rows: Vec<DnsRecordDbRow> = self
             .query(
                 "SELECT scope, subject, record_type, group_id, zone_id, name, record_id, published_ip,
                         desired_state, pending_ip, last_error, updated_at
@@ -1420,22 +1361,8 @@ impl Db {
             .filter_map(|row| {
                 let scope = QuotaScope::parse(&row.scope)?;
                 let record_type = crate::dns::RecordType::parse(&row.record_type)?;
-                Some((
-                    scope,
-                    row.subject,
-                    record_type,
-                    crate::dns::DnsRecordState {
-                        group_id: row.group_id,
-                        zone_id: row.zone_id,
-                        name: row.name,
-                        record_id: row.record_id,
-                        published_ip: row.published_ip,
-                        desired_state: crate::dns::DesiredState::parse(&row.desired_state),
-                        pending_ip: row.pending_ip,
-                        last_error: row.last_error,
-                        updated_at: row.updated_at,
-                    },
-                ))
+                let subject = row.subject.clone();
+                Some((scope, subject, record_type, row.into_state()))
             })
             .collect())
     }
@@ -1458,22 +1385,10 @@ impl Db {
         subject: &str,
         record_type: crate::dns::RecordType,
     ) -> worker::Result<Option<crate::dns::DnsRecordState>> {
-        #[derive(serde::Deserialize)]
-        struct Row {
-            group_id: Option<i64>,
-            zone_id: String,
-            name: String,
-            record_id: Option<String>,
-            published_ip: Option<String>,
-            desired_state: String,
-            pending_ip: Option<String>,
-            last_error: Option<String>,
-            updated_at: i64,
-        }
         Ok(self
-            .query_first::<Row>(
-                "SELECT group_id, zone_id, name, record_id, published_ip, desired_state,
-                        pending_ip, last_error, updated_at
+            .query_first::<DnsRecordDbRow>(
+                "SELECT scope, subject, record_type, group_id, zone_id, name, record_id, published_ip,
+                        desired_state, pending_ip, last_error, updated_at
                  FROM dns_records
                  WHERE account_id = ? AND scope = ? AND subject = ? AND record_type = ?",
                 &[
@@ -1484,17 +1399,7 @@ impl Db {
                 ],
             )
             .await?
-            .map(|row| crate::dns::DnsRecordState {
-                group_id: row.group_id,
-                zone_id: row.zone_id,
-                name: row.name,
-                record_id: row.record_id,
-                published_ip: row.published_ip,
-                desired_state: crate::dns::DesiredState::parse(&row.desired_state),
-                pending_ip: row.pending_ip,
-                last_error: row.last_error,
-                updated_at: row.updated_at,
-            }))
+            .map(DnsRecordDbRow::into_state))
     }
 
     pub async fn list_dns_records_for_subject(
@@ -1503,11 +1408,21 @@ impl Db {
         scope: QuotaScope,
         subject: &str,
     ) -> worker::Result<Vec<(crate::dns::RecordType, crate::dns::DnsRecordState)>> {
-        let all = self.list_dns_records_full(account_id).await?;
-        Ok(all
+        let rows: Vec<DnsRecordDbRow> = self
+            .query(
+                "SELECT scope, subject, record_type, group_id, zone_id, name, record_id, published_ip,
+                        desired_state, pending_ip, last_error, updated_at
+                 FROM dns_records
+                 WHERE account_id = ? AND scope = ? AND subject = ?",
+                &[j_i64(account_id), j_text(scope.as_str()), j_text(subject)],
+            )
+            .await?;
+        Ok(rows
             .into_iter()
-            .filter(|(s, sub, _, _)| *s == scope && sub == subject)
-            .map(|(_, _, rt, state)| (rt, state))
+            .filter_map(|row| {
+                let record_type = crate::dns::RecordType::parse(&row.record_type)?;
+                Some((record_type, row.into_state()))
+            })
             .collect())
     }
 
@@ -1519,22 +1434,48 @@ impl Db {
         record_type: crate::dns::RecordType,
         state: &crate::dns::DnsRecordState,
     ) -> worker::Result<()> {
-        self.exec(
-            "INSERT INTO dns_records
-               (account_id, scope, subject, record_type, group_id, zone_id, name, record_id,
-                published_ip, desired_state, pending_ip, last_error, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(account_id, scope, subject, record_type) DO UPDATE SET
-                group_id = excluded.group_id,
-                zone_id = excluded.zone_id,
-                name = excluded.name,
-                record_id = excluded.record_id,
-                published_ip = excluded.published_ip,
-                desired_state = excluded.desired_state,
-                pending_ip = excluded.pending_ip,
-                last_error = excluded.last_error,
-                updated_at = excluded.updated_at",
-            &[
+        let conn = self.conn()?;
+        let mut stmts = Vec::with_capacity(2);
+        // 同一 Zone 内的同一个 Cloudflare record_id 只能归属一条主体：
+        // 认领或接管既有记录时原子释放其他主体的旧引用，防止互换/改名后误删对方刚接管的记录。
+        if let Some(record_id) = state.record_id.as_deref().filter(|id| !id.is_empty()) {
+            stmts.push(
+                conn.prepare(
+                    "UPDATE dns_records
+                        SET record_id = NULL, published_ip = NULL, pending_ip = NULL,
+                            desired_state = 'withdrawn', last_error = NULL, updated_at = ?
+                      WHERE zone_id = ? AND record_id = ?
+                        AND NOT (account_id = ? AND scope = ? AND subject = ? AND record_type = ?)",
+                )
+                .bind(&[
+                    j_i64(state.updated_at),
+                    j_text(&state.zone_id),
+                    j_text(record_id),
+                    j_i64(account_id),
+                    j_text(scope.as_str()),
+                    j_text(subject),
+                    j_text(record_type.as_str()),
+                ])?,
+            );
+        }
+        stmts.push(
+            conn.prepare(
+                "INSERT INTO dns_records
+                   (account_id, scope, subject, record_type, group_id, zone_id, name, record_id,
+                    published_ip, desired_state, pending_ip, last_error, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(account_id, scope, subject, record_type) DO UPDATE SET
+                    group_id = excluded.group_id,
+                    zone_id = excluded.zone_id,
+                    name = excluded.name,
+                    record_id = excluded.record_id,
+                    published_ip = excluded.published_ip,
+                    desired_state = excluded.desired_state,
+                    pending_ip = excluded.pending_ip,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at",
+            )
+            .bind(&[
                 j_i64(account_id),
                 j_text(scope.as_str()),
                 j_text(subject),
@@ -1548,9 +1489,16 @@ impl Db {
                 j_opt_text(state.pending_ip.as_deref()),
                 j_opt_text(state.last_error.as_deref()),
                 j_i64(state.updated_at),
-            ],
-        )
-        .await?;
+            ])?,
+        );
+        let results = conn.batch(stmts).await?;
+        for res in results {
+            if !res.success() {
+                return Err(worker::Error::RustError(
+                    res.error().unwrap_or_else(|| "保存 DNS 状态失败".into()),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1890,6 +1838,38 @@ impl Db {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct DnsRecordDbRow {
+    scope: String,
+    subject: String,
+    record_type: String,
+    group_id: Option<i64>,
+    zone_id: String,
+    name: String,
+    record_id: Option<String>,
+    published_ip: Option<String>,
+    desired_state: String,
+    pending_ip: Option<String>,
+    last_error: Option<String>,
+    updated_at: i64,
+}
+
+impl DnsRecordDbRow {
+    fn into_state(self) -> crate::dns::DnsRecordState {
+        crate::dns::DnsRecordState {
+            group_id: self.group_id,
+            zone_id: self.zone_id,
+            name: self.name,
+            record_id: self.record_id,
+            published_ip: self.published_ip,
+            desired_state: crate::dns::DesiredState::parse(&self.desired_state),
+            pending_ip: self.pending_ip,
+            last_error: self.last_error,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
 /// 清理结果。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HousekeepingReport {
@@ -1965,16 +1945,6 @@ fn overview_statements(conn: &D1Database) -> Vec<D1PreparedStatement> {
 
 fn parse_overview_results(results: &[D1Result]) -> worker::Result<OverviewSnapshot> {
     #[derive(serde::Deserialize)]
-    struct DnsGroupRow {
-        id: i64,
-        name: String,
-        zone_id: String,
-        suffix: String,
-        token_enc: String,
-        created_at: i64,
-        updated_at: i64,
-    }
-    #[derive(serde::Deserialize)]
     struct DnsRecRow {
         account_id: i64,
         scope: String,
@@ -2006,19 +1976,7 @@ fn parse_overview_results(results: &[D1Result]) -> worker::Result<OverviewSnapsh
     }
 
     let accounts: Vec<AccountRow> = results[0].results()?;
-    let dns_groups: Vec<crate::dns::DnsGroup> = results[1]
-        .results::<DnsGroupRow>()?
-        .into_iter()
-        .map(|row| crate::dns::DnsGroup {
-            id: row.id,
-            name: row.name,
-            zone_id: row.zone_id,
-            suffix: row.suffix,
-            token_enc: row.token_enc,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        })
-        .collect();
+    let dns_groups: Vec<crate::dns::DnsGroup> = results[1].results()?;
     let instances: Vec<InstanceRow> = results[2].results()?;
     let rules: Vec<QuotaRuleRow> = results[3].results()?;
     let usage: Vec<UsageCurrentRow> = results[4].results()?;

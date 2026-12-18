@@ -580,9 +580,9 @@ export const api = {
   refreshAll: () => request<AcceptedJob>('/refresh', { method: 'POST' }),
   // DDNS 分组
   createDnsGroup: (input: DnsGroupInput) =>
-    request<{ id: number }>('/dns-groups', json(input)),
+    request<{ id: number; sync_errors?: string[] }>('/dns-groups', json(input)),
   updateDnsGroup: (id: number, input: DnsGroupInput) =>
-    request<{ updated: boolean }>(`/dns-groups/${id}`, {
+    request<{ updated: boolean; sync_errors?: string[] }>(`/dns-groups/${id}`, {
       ...json(input),
       method: 'PUT',
     }),
