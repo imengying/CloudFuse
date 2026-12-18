@@ -31,12 +31,12 @@
     "test": "cargo test --locked && bun run typecheck:web && bun run typecheck:tools && bun test tests/deploy.test.ts && bun run test:web && bun run check:config && bun run lint && bun run test:worker"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20261208.1",
+    "@cloudflare/workers-types": "5.20261216.1",
     "@types/bun": "^1.4.5",
     "@types/node": "^26.6.11",
-    "miniflare": "5.20261208.1",
+    "miniflare": "5.20261216.0",
     "typescript": "^7.0.2",
-    "wrangler": "4.173.1"
+    "wrangler": "4.176.0"
   },
   "overrides": {
     "ws": "8.23.1",

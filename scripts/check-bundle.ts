@@ -15,7 +15,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative } from 'node:path'
+import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 
 /**
@@ -107,7 +107,7 @@ try {
   })
   if (result.error) throw result.error
   if (result.status !== 0) throw new Error('Worker 打包校验失败')
-  report(`Worker 包体（${relative(process.cwd(), outdir) || outdir}）`, directorySize(outdir), WORKER_BUNDLE_MAX_BYTES)
+  report('Worker 包体', directorySize(outdir), WORKER_BUNDLE_MAX_BYTES)
 } finally {
   rmSync(outdir, { recursive: true, force: true })
 }

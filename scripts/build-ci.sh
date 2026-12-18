@@ -96,8 +96,8 @@ bun test tests/deploy.test.ts
 bun run test:web
 
 log "Rust 单元测试与 Clippy"
-cargo test --locked
-cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked
+CARGO_PROFILE_DEV_DEBUG=0 cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
 
 # ---------------------------------------------------------------------------
 # 6. 构建前端与 Worker
