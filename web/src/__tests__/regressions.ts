@@ -168,6 +168,7 @@ globalRecord.window = Object.assign(globalRecord.window ?? {}, {
 const { can, CAPABILITY_BOOLEAN_KEYS, REQUIRED_CAPABILITY_KEYS, assertCapabilitiesShape } =
   await import('@/lib/capabilities')
 const { accountCard } = await import('@/components/AccountCard')
+const { formatTurnstileError } = await import('@/components/LoginModal')
 const { humanBytes } = await import('@/api/client')
 type AccountOverview = import('@/api/client').AccountOverview
 
@@ -868,6 +869,25 @@ test('capabilities.ts 是唯一出现厂商标识的地方之一', () => {
     if (/['"](aws_lightsail|aliyun_cdt)['"]/.test(source)) offenders.push(file)
   }
   assert.deepEqual(offenders, [], `这些文件不应出现厂商标识：${offenders.join(', ')}`)
+})
+
+test('theme-init.ts 不含 ESM 语法，避免普通 script 加载时报 SyntaxError', () => {
+  const source = readFileSync(join(sourceDir(), 'theme-init.ts'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '')
+  assert.ok(!/\b(import|export)\b/.test(source), 'theme-init.ts 不得包含 import 或 export')
+})
+
+test('Turnstile 错误码文案准确且使用小写 zh-cn 且不在 error-callback 里死循环重置', () => {
+  assert.ok(formatTurnstileError('110200').includes('110200') && formatTurnstileError('110200').includes('白名单'))
+  assert.ok(formatTurnstileError('110100').includes('Site Key'))
+  assert.ok(formatTurnstileError('600010').includes('600010') && formatTurnstileError('600010').includes('浏览器环境'))
+  assert.equal(formatTurnstileError(), '人机校验出错，请重试')
+
+  const source = readFileSync(join(componentsDir(), 'LoginModal.ts'), 'utf8')
+  assert.ok(source.includes("language: 'zh-cn'"), 'Turnstile 语言代码应为小写 zh-cn')
+  const errBlock = source.slice(source.indexOf("'error-callback'"), source.indexOf("'unsupported-callback'"))
+  assert.ok(!errBlock.includes('resetWidget()'), 'error-callback 内不得同步调用 resetWidget()')
 })
 
 // ---------------------------------------------------------------------------

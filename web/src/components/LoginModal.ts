@@ -22,7 +22,7 @@ interface TurnstileApi {
       'refresh-expired'?: string
       callback: (token: string) => void
       'expired-callback'?: () => void
-      'error-callback'?: () => void
+      'error-callback'?: (errorCode?: string) => boolean | void
       'timeout-callback'?: () => void
       'unsupported-callback'?: () => void
     },
@@ -40,6 +40,21 @@ declare global {
 
 const TURNSTILE_SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
 const TURNSTILE_TIMEOUT_MS = 10_000
+const TURNSTILE_CONFIG_ERRORS = new Set(['110100', '110110', '110200', '400020'])
+
+export function formatTurnstileError(errorCode?: string): string {
+  const code = String(errorCode ?? '').trim()
+  if (code === '110200') {
+    return '人机校验域名未授权（110200）：请在 Cloudflare Turnstile 控制台将当前域名加入白名单'
+  }
+  if (code === '110100' || code === '110110' || code === '400020') {
+    return `人机校验 Site Key 无效（${code}）：请检查配置`
+  }
+  if (code.startsWith('600')) {
+    return `当前浏览器环境未通过人机校验（${code}），可关闭拦截插件、切换网络或更换浏览器后重试`
+  }
+  return code ? `人机校验出错（${code}），请重试` : '人机校验出错，请重试'
+}
 
 let turnstileScriptPromise: Promise<void> | null = null
 
@@ -88,6 +103,7 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
   }) as HTMLInputElement
 
   let turnstileToken = ''
+  let turnstileFailed = false
   let submitting = false
   let widgetId: string | undefined
   let renderStarted = false
@@ -147,6 +163,7 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
   const resetWidget = (): void => {
     if (disposed || !key) return
     turnstileToken = ''
+    turnstileFailed = false
     widgetSection.hidden = false
     if (widgetId !== undefined && window.turnstile) {
       window.turnstile.reset?.(widgetId)
@@ -173,22 +190,37 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
       sitekey: key,
       theme: currentTheme(),
       size: 'flexible',
-      language: 'zh-CN',
+      language: 'zh-cn',
       appearance: 'always',
       execution: 'render',
-      'refresh-expired': 'manual',
+      'refresh-expired': 'auto',
       callback: (token: string) => {
         turnstileToken = token
+        turnstileFailed = false
         widgetSection.hidden = true
+        hideError()
       },
-      'expired-callback': () => resetWidget(),
-      'timeout-callback': () => resetWidget(),
-      'error-callback': () => {
-        resetWidget()
-        showError('人机校验出错，请重试')
+      'expired-callback': () => {
+        turnstileToken = ''
+        widgetSection.hidden = false
+      },
+      'timeout-callback': () => {
+        turnstileToken = ''
+        turnstileFailed = true
+        widgetSection.hidden = false
+        showError('人机校验已超时，请点击登录重试')
+      },
+      'error-callback': (errorCode?: string) => {
+        // 不在此同步调用 reset()，避免配置错误或环境受限时陷入无限重置死循环
+        turnstileToken = ''
+        turnstileFailed = true
+        widgetSection.hidden = false
+        showError(formatTurnstileError(errorCode))
+        return TURNSTILE_CONFIG_ERRORS.has(String(errorCode ?? '').trim())
       },
       'unsupported-callback': () => {
         turnstileToken = ''
+        turnstileFailed = true
         widgetSection.hidden = false
         showError('当前浏览器不支持人机校验组件，请更换浏览器后重试')
       },
@@ -260,6 +292,11 @@ export function renderLogin(root: HTMLElement, siteKey: string, bootError = ''):
     if (key && !token) {
       if (!renderStarted) {
         void mountWidget()
+        return
+      }
+      if (turnstileFailed) {
+        resetWidget()
+        showError('正在重新加载人机校验，请完成后再登录')
         return
       }
       showError('人机校验尚未完成，请稍候重试')
