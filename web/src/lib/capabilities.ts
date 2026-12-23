@@ -7,7 +7,7 @@
  * `can(caps, 'instance_power')`。这样新增厂商时只需要后端填一张能力表，
  * 前端零改动，也不可能把不支持的功能暴露给用户。
  *
- * `REQUIRED_CAPABILITY_KEYS` 与后端 `/api/v1/providers` 的字段集合做断言，
+ * `REQUIRED_CAPABILITY_KEYS` 与后端 `/api/v1/settings` 下发的 `providers` 字段集合做断言，
  * 防止两边悄悄漂移。
  */
 

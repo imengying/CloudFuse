@@ -12,7 +12,7 @@
 //!
 //! ## 能力矩阵的三道闸门
 //!
-//! 1. **DTO 层**：`/api/v1/providers` 把 `Capabilities` 原样下发，前端只按它渲染。
+//! 1. **DTO 层**：`/api/v1/settings` 把 `Capabilities` 原样下发，前端只按它渲染。
 //! 2. **路由层**：写接口在解析参数前先查能力，不支持直接 403。
 //! 3. **执行层**：`ProviderClient` 对不支持的调用返回 `Unsupported`，
 //!    不会构造任何网络请求。
@@ -722,11 +722,6 @@ fn provider_meta() -> Vec<ProviderMetaOut> {
 // 概览
 // ===========================================================================
 
-async fn build_overview(app: &AppCtx) -> worker::Result<OverviewOut> {
-    // 1 次 D1 `batch()` RPC 替代 O(5N+5) N+1 查询，最大化降低延迟与请求开销。
-    Ok(assemble_overview(app, app.db.load_overview_snapshot().await?))
-}
-
 fn assemble_overview(app: &AppCtx, snapshot: db::OverviewSnapshot) -> OverviewOut {
     let db::OverviewSnapshot {
         accounts,
@@ -1387,12 +1382,8 @@ async fn route_request(
     let resource = segments[2];
 
     // ---- 零 D1 公开路由 ----
-    match (resource, method.clone()) {
-        ("providers", Method::Get) => return ok(&provider_meta()),
-        ("cron", Method::Get) if segments.get(3) == Some(&"preview") => {
-            return handle_cron_preview(&req).await;
-        }
-        _ => {}
+    if resource == "cron" && method == Method::Get && segments.get(3) == Some(&"preview") {
+        return handle_cron_preview(&req).await;
     }
 
     let master = match MasterKey::from_env(&env) {
@@ -1426,9 +1417,7 @@ async fn route_request(
     };
 
     // 高频读路径直连单次 D1 batch：概览页 1 次 RTT，任务轮询免读 settings 1 次 RTT
-    if method == Method::Get
-        && (resource == "overview" || (resource == "accounts" && segments.len() == 3))
-    {
+    if method == Method::Get && resource == "overview" && segments.len() == 3 {
         let (settings_map, last_seen, snapshot) =
             db.load_bootstrap_snapshot(&claims.sid, now).await?;
         let Some(last_seen) = last_seen else {
@@ -1439,13 +1428,13 @@ async fn route_request(
         return ok(&assemble_overview(&app, snapshot));
     }
 
-    if method == Method::Get
-        && resource == "jobs"
-        && segments.len() == 4
-        && !segments[3].is_empty()
-        && segments[3].len() <= 64
-    {
-        let (last_seen, job) = db.load_job_with_session(&claims.sid, segments[3], now).await?;
+    if method == Method::Get && resource == "jobs" && segments.len() == 4 {
+        // 任务 ID 是 UUID，不是数字 ID —— 只校验形状，不做数值解析
+        let job_id = segments[3];
+        if job_id.is_empty() || job_id.len() > 64 {
+            return error_response(400, "任务 ID 无效");
+        }
+        let (last_seen, job) = db.load_job_with_session(&claims.sid, job_id, now).await?;
         let Some(last_seen) = last_seen else {
             return error_with_code(401, "请先登录", "unauthenticated");
         };
@@ -1580,17 +1569,6 @@ async fn route_protected(
             let removed = app.db.clear_events(&filter).await?;
             return ok(&serde_json::json!({ "removed": removed }));
         }
-        ("jobs", Method::Get) if segments.len() == 4 => {
-            // 任务 ID 是 UUID，不是数字 ID —— 只校验形状，不做数值解析
-            let job_id = segments[3];
-            if job_id.is_empty() || job_id.len() > 64 {
-                return error_response(400, "任务 ID 无效");
-            }
-            return match app.db.get_job(job_id).await? {
-                Some(row) => ok(&JobDto::from(&row)),
-                None => error_response(404, "任务不存在"),
-            };
-        }
         ("notify", Method::Post) if segments.get(3) == Some(&"test") => {
             return handle_test_notify(app, req).await;
         }
@@ -1616,7 +1594,6 @@ async fn route_protected(
     match (tail, method.clone()) {
         (None, Method::Put) => handle_update_account(app, account_id, req).await,
         (None, Method::Delete) => handle_delete_account(app, account_id).await,
-        (None, Method::Get) => handle_account_detail(app, account_id).await,
         (Some("refresh"), Method::Post) => {
             submit_job(
                 app,
@@ -1689,21 +1666,8 @@ fn percent_decode_segment(raw: &str) -> Result<String, &'static str> {
     String::from_utf8(out).map_err(|_| "invalid utf-8")
 }
 
-/// 单个账号的概览切片。
 fn parse_id(raw: &str) -> Option<i64> {
     raw.trim().parse::<i64>().ok().filter(|id| *id > 0)
-}
-
-async fn handle_account_detail(app: &AppCtx, account_id: i64) -> worker::Result<Response> {
-    let overview = build_overview(app).await?;
-    match overview
-        .accounts
-        .into_iter()
-        .find(|account| account.id == account_id)
-    {
-        Some(account) => ok(&account),
-        None => error_response(404, "账号不存在"),
-    }
 }
 
 async fn handle_history(app: &AppCtx, req: &Request) -> worker::Result<Response> {

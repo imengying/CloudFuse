@@ -46,19 +46,6 @@ export class ApiError extends Error {
   get isUnauthorized(): boolean {
     return this.status === 401 && this.code !== 'invalid_credentials'
   }
-
-  get isTurnstileIssue(): boolean {
-    return (
-      this.code === 'turnstile_failed' ||
-      this.code === 'turnstile_unavailable' ||
-      this.code === 'turnstile_broken'
-    )
-  }
-
-  /** 能力不支持：界面应直接隐藏入口，这里是兜底提示。 */
-  get isCapabilityError(): boolean {
-    return this.code === 'capability_unsupported'
-  }
 }
 
 // ---------------------------------------------------------------------------
