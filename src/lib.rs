@@ -2116,7 +2116,8 @@ pub async fn queue(
     };
     let gate = scheduler::NotifyGate::from_settings(&app);
     for message in batch.messages()? {
-        match tasks::consume(&app, &gate, message.body()).await {
+        let body = message.body();
+        match tasks::consume(&app, &gate, body).await {
             Ok(()) => message.ack(),
             Err(err) => {
                 let text = err.to_string();
@@ -2124,10 +2125,13 @@ pub async fn queue(
                 // 白烧免费版每天 10,000 次的队列操作额度，还多写一条死信。
                 // 只有瞬时错误（网络抖动、D1 暂时不可用）才值得重试。
                 let retryable = tasks::is_retryable(&text);
+                let (task, target) = body.log_target();
                 log_error!(
                     "{}",
                     serde_json::json!({
                         "event": "queue_task_failed",
+                        "task": task,
+                        "target": target,
                         "error": text,
                         "retry": retryable,
                     })

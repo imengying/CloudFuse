@@ -13,6 +13,8 @@ use crate::scheduler::NotifyGate;
 
 /// 数据保留清理节流周期（6 小时一次，而不是每 5 分钟跑 288 次/天，大幅节省队列与 D1 配额）。
 const CLEANUP_INTERVAL_MS: i64 = 6 * 3_600_000;
+/// 采集互斥锁租约（2 分钟）：覆盖单账号完整采集与超时重试，实例中断或 D1 释放抖动时无需卡满多轮巡检。
+const COLLECTION_LOCK_TTL_MS: i64 = 2 * 60_000;
 
 /// 队列消息体。**不含任何凭据**。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -23,6 +25,17 @@ pub enum TaskMessage {
     Cron { account_id: i64, scheduled_at: i64 },
     /// 维护任务（清理 / 日报）。
     Maintenance { report_due: bool, cleanup_due: bool },
+}
+
+impl TaskMessage {
+    /// 用于结构化错误日志的任务类型与目标标识（不含任何敏感信息）。
+    pub fn log_target(&self) -> (&'static str, String) {
+        match self {
+            Self::Job { id } => ("job", id.clone()),
+            Self::Cron { account_id, .. } => ("cron", format!("account:{account_id}")),
+            Self::Maintenance { .. } => ("maintenance", "system".into()),
+        }
+    }
 }
 
 /// 命令提交失败后取消。只对可以按当前配置重新收敛的任务保留补发资格。
@@ -203,7 +216,7 @@ pub async fn consume(
             let claimed = db.claim_job(id, now, ttl).await;
             if !matches!(claimed, Ok(true)) {
                 if let Some((name, owner)) = lock {
-                    db.release_lock(&name, &owner).await?;
+                    release_collection_lock(db, &name, &owner).await;
                 }
                 claimed?;
                 return Ok(());
@@ -213,7 +226,7 @@ pub async fn consume(
                 None => Err("任务参数无效，请重新提交".to_string()),
             };
             if let Some((name, owner)) = lock {
-                let _ = db.release_lock(&name, &owner).await;
+                release_collection_lock(db, &name, &owner).await;
             }
             match result {
                 Ok(message) => db.finish_job_success(id, &message, now_ms()).await?,
@@ -249,7 +262,7 @@ pub async fn consume(
                 }
                 db.complete_cron(*account_id, *scheduled_at).await
             }.await;
-            db.release_lock(&name, &owner).await?;
+            release_collection_lock(db, &name, &owner).await;
             result
         }
         TaskMessage::Maintenance {
@@ -326,12 +339,12 @@ pub async fn consume(
     }
 }
 
-/// 覆盖 Queue 单次消费最长生命周期，崩溃后自动失效。
+/// 覆盖单账号一次采集周期，实例异常中断后 2 分钟内自动失效。
 async fn collection_lock(db: &Db, account_id: i64) -> Result<(String, String)> {
     let owner = crate::crypto::random_id()?;
     let name = format!("collect:{account_id}");
     if !db
-        .acquire_lock(&name, &owner, now_ms(), 15 * 60_000)
+        .acquire_lock(&name, &owner, now_ms(), COLLECTION_LOCK_TTL_MS)
         .await?
     {
         return Err(worker::Error::RustError(
@@ -341,9 +354,50 @@ async fn collection_lock(db: &Db, account_id: i64) -> Result<(String, String)> {
     Ok((name, owner))
 }
 
+async fn release_collection_lock(db: &Db, name: &str, owner: &str) {
+    if let Err(err) = db.release_lock(name, owner).await {
+        log_warn!("释放采集锁 {name} 失败，等待租约自动过期：{err}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_retryable;
+    use super::{COLLECTION_LOCK_TTL_MS, TaskMessage, is_retryable};
+
+    #[test]
+    fn collection_lock_ttl_recovers_before_next_cron() {
+        const {
+            assert!(COLLECTION_LOCK_TTL_MS == 120_000);
+            assert!(COLLECTION_LOCK_TTL_MS < 5 * 60_000);
+        }
+    }
+
+    #[test]
+    fn task_message_log_target_identifies_variant_without_secrets() {
+        assert_eq!(
+            TaskMessage::Cron {
+                account_id: 7,
+                scheduled_at: 1_700_000_000_000,
+            }
+            .log_target(),
+            ("cron", "account:7".into())
+        );
+        assert_eq!(
+            TaskMessage::Job {
+                id: "job-1".into(),
+            }
+            .log_target(),
+            ("job", "job-1".into())
+        );
+        assert_eq!(
+            TaskMessage::Maintenance {
+                report_due: true,
+                cleanup_due: false,
+            }
+            .log_target(),
+            ("maintenance", "system".into())
+        );
+    }
 
     #[test]
     fn deterministic_failures_are_not_retried() {

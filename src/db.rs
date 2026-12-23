@@ -1762,13 +1762,20 @@ impl Db {
     }
 
     pub async fn release_lock(&self, name: &str, owner: &str) -> worker::Result<bool> {
-        Ok(self
-            .exec(
-                "DELETE FROM locks WHERE name = ? AND owner = ?",
-                &[j_text(name), j_text(owner)],
-            )
-            .await?
-            > 0)
+        for attempt in 0..2 {
+            match self
+                .exec(
+                    "DELETE FROM locks WHERE name = ? AND owner = ?",
+                    &[j_text(name), j_text(owner)],
+                )
+                .await
+            {
+                Ok(changed) => return Ok(changed > 0),
+                Err(_) if attempt == 0 => crate::runtime::sleep(250).await,
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
     }
 
     // =======================================================================
